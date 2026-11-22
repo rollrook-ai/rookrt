@@ -56,7 +56,14 @@ class PaneTyper:
         self._tmux(agent_pane, ["display-message", "-p", "-t", agent_pane.pane, "#{pane_id}"])
         self._tmux(agent_pane, ["send-keys", "-t", agent_pane.pane, key])
 
-    def open_window(self, tmux_socket: str | None, cwd: str, command: str) -> str:
+    def open_window(
+        self,
+        tmux_socket: str | None,
+        cwd: str,
+        command: str,
+        session_name: str = "",
+        window_name: str = "",
+    ) -> str:
         """Open a window in a tmux server, starting one if none runs, that runs a command in the user's login
         shell and then stays at that shell's prompt.
 
@@ -64,6 +71,9 @@ class PaneTyper:
             tmux_socket: the server's socket, or None for the default one
             cwd: the directory the window starts in
             command: the shell command to run
+            session_name: the tmux session to open it in, made when the server has none by that name; empty
+                for the server's current one, else one named `rook`
+            window_name: the window's name; empty for `rook`
 
         Returns:
             the new window's pane id
@@ -76,10 +86,25 @@ class PaneTyper:
         shell_command = f"{shlex.quote(shell)} -lc {shlex.quote(marked_command)}"
         list_socket = ["-S", tmux_socket] if tmux_socket else []
         list_format = ["-P", "-F", "#{pane_id}"]
+        list_target = ["-t", f"{session_name}:"] if session_name else []
+        window = window_name or self.TYPER_WINDOW_NAME
         try:
-            pane = self._run([*list_socket, "new-window", "-d", "-c", cwd, "-n", self.TYPER_WINDOW_NAME, *list_format, shell_command])
+            pane = self._run([*list_socket, "new-window", "-d", *list_target, "-c", cwd, "-n", window, *list_format, shell_command])
         except RookLinkError:
-            pane = self._run([*list_socket, "new-session", "-d", "-c", cwd, "-s", self.TYPER_WINDOW_NAME, *list_format, shell_command])
+            pane = self._run([
+                "-u",
+                *list_socket,
+                "new-session",
+                "-d",
+                "-c",
+                cwd,
+                "-s",
+                session_name or self.TYPER_WINDOW_NAME,
+                "-n",
+                window,
+                *list_format,
+                shell_command,
+            ])
         self._run([*list_socket, "set-option", "-w", "-t", pane.strip(), rook_client.RookConfig.CONFIG_SESSION_MARK, "1"])
         return pane.strip()
 
@@ -456,6 +481,161 @@ class ClaudePrompts:
                 return ""
             return marker
         return ""
+
+
+class BootClock:
+    """When this machine last started."""
+
+    @staticmethod
+    def boot_time() -> float:
+        """The machine's boot time, as a Unix time; 0 when it cannot be read.
+
+        Returns:
+            seconds since the epoch
+        """
+        try:
+            for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+        except OSError:
+            pass
+        try:
+            output = subprocess.run(
+                ["sysctl", "-n", "kern.boottime"],
+                capture_output=True,
+                text=True,
+                timeout=PaneTyper.TYPER_TIMEOUT_SECONDS,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return 0.0
+        match = re.search(r"sec\s*=\s*(\d+)", output)
+        return float(match.group(1)) if match else 0.0
+
+
+class SessionResume:
+    """Starts a session again, as the same session, in a new window of the tmux session it ran in, in its
+    directory and as its account: when the user asks, or for every session the machine's restart stopped."""
+
+    RESUME_COMMANDS = {"claude": ["claude", "--resume"], "codex": ["codex", "resume"]}
+    """What a session that was working when the machine restarted is told as it starts again."""
+    RESUME_AFTER_RESTART_PROMPT = (
+        "The machine restarted while you were working, and rook started this session again. Everything you "
+        "had running stopped with it: background jobs, servers, training and benchmark runs, monitors. Check "
+        "what was running, start again what still matters, and carry on with your task."
+    )
+    """How long a session may have gone quiet before the restart and still be started again after it."""
+    RESUME_QUIET_MAX_SECONDS = 7 * 24 * 3600
+    RESUME_MARKER = "restored-boot"
+
+    @classmethod
+    def command(cls, agent_pane: "rook_client.AgentPane", prompt: str) -> str:
+        """The shell command that starts a session again as it was, telling it a prompt if any.
+
+        Args:
+            agent_pane: the session's record
+            prompt: what it is told as it starts, or empty
+
+        Returns:
+            the command
+
+        Raises:
+            RookLinkError: if its harness cannot be started again
+        """
+        list_words = cls.RESUME_COMMANDS.get(agent_pane.harness)
+        if list_words is None:
+            raise RookLinkError(f"rook does not start {agent_pane.harness} sessions again")
+        list_parts = [f"{name}={shlex.quote(folder)}" for name, folder in sorted(agent_pane.map_account_env.items())]
+        list_parts += [*list_words, shlex.quote(agent_pane.session_id)]
+        if prompt:
+            list_parts.append(shlex.quote(prompt))
+        return " ".join(list_parts)
+
+    @classmethod
+    def resume(cls, typer: PaneTyper, agent_pane: "rook_client.AgentPane", prompt: str) -> str:
+        """Start a session again in a new window of its tmux session, and keep the new pane as its own.
+
+        Args:
+            typer: what opens the window
+            agent_pane: the session's record
+            prompt: what it is told as it starts, or empty
+
+        Returns:
+            the new pane's id
+
+        Raises:
+            RookLinkError: if the session still runs, has no directory, or tmux cannot open the window
+        """
+        if agent_pane.is_current() and typer.runs_agent(agent_pane):
+            raise RookLinkError("the session still runs in its pane")
+        cwd = agent_pane.cwd
+        if not cwd or not os.path.isdir(cwd):
+            raise RookLinkError(f"the session's directory is gone: {cwd or 'not on record'}")
+        FolderTrust.grant(agent_pane.harness, cwd, cls._account_of(agent_pane))
+        pane = typer.open_window(
+            agent_pane.tmux_socket or None,
+            cwd,
+            cls.command(agent_pane, prompt),
+            session_name=agent_pane.tmux_session,
+            window_name=agent_pane.window_name,
+        )
+        agent_pane.pane = pane
+        agent_pane.save()
+        return pane
+
+    @classmethod
+    def restore_after_boot(cls, typer: PaneTyper) -> list[str]:
+        """Start again, once per boot, every session the machine's restart stopped: each still on record as
+        live, started before the machine did, gone quiet no longer than a week, and no longer running. One
+        that was busy is told why it starts again and to carry on.
+
+        Args:
+            typer: what looks into the panes and opens windows
+
+        Returns:
+            a line for each session started again or that could not be
+        """
+        boot_time = BootClock.boot_time()
+        marker = rook_client.RookPaths.state_dir() / cls.RESUME_MARKER
+        if boot_time <= 0:
+            return []
+        try:
+            if float(marker.read_text(encoding="utf-8")) == boot_time:
+                return []
+        except (OSError, ValueError):
+            pass
+        list_lines: list[str] = []
+        for agent_pane in rook_client.AgentPane.list_recorded():
+            state = rook_client.AgentStateMemo.current(agent_pane.session_id)
+            last_heard = max(rook_client.AgentStateMemo.changed_at(agent_pane.session_id), agent_pane.recorded_at())
+            if (
+                state is None
+                or agent_pane.recorded_at() >= boot_time
+                or boot_time - last_heard > cls.RESUME_QUIET_MAX_SECONDS
+                or not agent_pane.is_current()
+                or typer.runs_agent(agent_pane)
+            ):
+                continue
+            prompt = "" if state in DeliveryDesk.DESK_READY_STATES else cls.RESUME_AFTER_RESTART_PROMPT
+            try:
+                pane = cls.resume(typer, agent_pane, prompt)
+            except RookLinkError as err:
+                list_lines.append(f"could not start {agent_pane.session_id} again after the restart: {err.message}")
+                continue
+            list_lines.append(f"started {agent_pane.session_id} again after the restart, in pane {pane}")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(boot_time), encoding="utf-8")
+        return list_lines
+
+    @staticmethod
+    def _account_of(agent_pane: "rook_client.AgentPane") -> str:
+        """The account folder a session started with, as a spawn names it, or empty for the harness's own."""
+        name = CodeAgentAccounts.ACCOUNTS_FOLDER_ENV.get(agent_pane.harness, "")
+        folder = agent_pane.map_account_env.get(name, "")
+        if not folder:
+            return ""
+        home = str(Path.home())
+        return "~" + folder[len(home):] if folder.startswith(home + os.sep) else folder
 
 
 class SessionWatch:
@@ -847,6 +1027,9 @@ class DeliveryDesk:
         if kind == "spawn":
             self._spawn(map_record)
             return
+        if kind == "resume":
+            self._resume(map_record, session_id)
+            return
         agent_pane = rook_client.AgentPane.of(session_id)
         if agent_pane is None:
             self._finish(map_record, "failed", "this rook has no pane on record for the session")
@@ -990,6 +1173,20 @@ class DeliveryDesk:
             self._finish(map_record, "failed", err.message)
             return
         self._finish(map_record, "delivered", "allowed once" if choice == "once" else "declined")
+
+    def _resume(self, map_record: dict[str, object], session_id: str) -> None:
+        """Start a session that ended again, as the same session, where it ran."""
+        agent_pane = rook_client.AgentPane.of(session_id)
+        if agent_pane is None:
+            self._finish(map_record, "failed", "this rook has no record of where the session ran")
+            return
+        map_options = map_record["delivery"].get("options") or {}
+        try:
+            pane = SessionResume.resume(self._typer, agent_pane, str(map_options.get("prompt") or ""))
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        self._finish(map_record, "delivered", f"started again in {agent_pane.cwd}, pane {pane}")
 
     def _spawn(self, map_record: dict[str, object]) -> None:
         map_delivery = map_record["delivery"]
@@ -1173,6 +1370,8 @@ class RookLink:
     def run_forever(self) -> None:
         """Hold the link open while connected, retrying with a growing pause after each failure."""
         retry_seconds = self.LINK_RETRY_MIN_SECONDS
+        for line in SessionResume.restore_after_boot(self._desk.typer):
+            rook_client.EventQueue.log(line)
         while not self._is_stopping:
             connection = rook_client.Connection.load()
             if connection is None:

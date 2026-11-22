@@ -32,6 +32,7 @@ class RecordingTyper:
         self.list_typed: list[str] = []
         self.list_pressed: list[str] = []
         self.list_opened: list[tuple[str, str]] = []
+        self.list_window_places: list[tuple[str, str]] = []
         self.is_pane_running = False
         self.presence_when_stopped = "exited"
         self.screen_text = ""
@@ -39,8 +40,16 @@ class RecordingTyper:
     def press(self, agent_pane: object, key: str) -> None:
         self.list_pressed.append(key)
 
-    def open_window(self, tmux_socket: str | None, cwd: str, command: str) -> str:
+    def open_window(
+        self,
+        tmux_socket: str | None,
+        cwd: str,
+        command: str,
+        session_name: str = "",
+        window_name: str = "",
+    ) -> str:
         self.list_opened.append((cwd, command))
+        self.list_window_places.append((session_name, window_name))
         return "%9"
 
     def type(self, agent_pane: object, buffer_name: str, text: str) -> None:
@@ -389,6 +398,64 @@ class DeliveryRetryTest(AgentInPaneTest):
         self.assertEqual(self.outcome("d-1")["status"], "delivered")
 
 
+class SessionResumeTest(AgentInPaneTest):
+    """A session started again as itself, where it ran: asked for, or after the machine restarted."""
+
+    def record_session(self, session_id: str, state: str | None, cwd: str) -> None:
+        rook_client.AgentPane(
+            session_id=session_id,
+            harness="claude",
+            tmux_socket=TMUX_SOCKET,
+            pane="%1" if session_id == SESSION else "%2",
+            cwd=cwd,
+            map_account_env={"CLAUDE_CONFIG_DIR": str(self.home / ".claude-work")},
+            tmux_session="zhuobin-dev",
+            window_name="xplain",
+        ).save()
+        if state is not None:
+            rook_client.AgentStateMemo.is_new(session_id, state)
+
+    def test_sessions_the_restart_stopped_start_again_once(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.record_session(SESSION, "working", directory)
+        self.record_session("ended-one", None, directory)
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() + 5):
+            list_lines = rook_link.SessionResume.restore_after_boot(self.typer)
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
+        self.assertEqual(len(list_lines), 1)
+        [(cwd, command)] = self.typer.list_opened
+        self.assertEqual(cwd, directory)
+        self.assertTrue(command.startswith(f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'} claude --resume {SESSION} "))
+        self.assertIn("restarted", command)
+        self.assertEqual(self.typer.list_window_places, [("zhuobin-dev", "xplain")])
+        self.assertEqual(rook_client.AgentPane.of(SESSION).pane, "%9")
+
+    def test_a_session_started_since_the_boot_or_still_running_is_left_alone(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.record_session(SESSION, "idle", directory)
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() - 60):
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
+        self.typer.is_pane_running = True
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() + 5):
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
+        self.assertEqual(self.typer.list_opened, [])
+
+    def test_the_user_starts_an_ended_session_again(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.record_session(SESSION, None, directory)
+        self.desk.accept(self.delivery("d-1", "", kind="resume", options={"prompt": "carry on"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertTrue(self.typer.list_opened[0][1].endswith(f"claude --resume {SESSION} 'carry on'"))
+        self.typer.is_pane_running = True
+        self.desk.accept(self.delivery("d-22", "", kind="resume"))
+        self.desk.process(accepts_prompts=True)
+        self.assertIn("still runs", self.outcome("d-22")["reason"])
+
+
 class ClaudePromptsTest(AgentInPaneTest):
     """Claude Code's own panels kept from holding an unattended session up."""
 
@@ -493,6 +560,19 @@ class PaneTyperTest(unittest.TestCase):
         self.assertFalse(rook_link.PaneTyper().runs_agent(shell_pane))
         gone_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane="%99")
         self.assertFalse(rook_link.PaneTyper().runs_agent(gone_pane))
+
+    def test_a_window_opens_in_the_tmux_session_named_making_it_if_need_be(self) -> None:
+        typer = rook_link.PaneTyper()
+        first = typer.open_window(self.socket, self._tmp, "true", session_name="xplain-dev", window_name="xplain")
+        second = typer.open_window(self.socket, self._tmp, "true", session_name="xplain-dev", window_name="again")
+        listing = subprocess.run(
+            [*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{session_name} #{window_name}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        self.assertIn(f"{first} xplain-dev xplain", listing)
+        self.assertIn(f"{second} xplain-dev again", listing)
 
     def test_a_key_is_pressed_in_the_pane(self) -> None:
         agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=self.pane)
