@@ -585,8 +585,16 @@ elif [ "$(uname -s)" = "Darwin" ]; then
 </plist>
 PLIST
   launchctl bootout "gui/$(id -u)/$ROOK_LINK_LABEL" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$ROOK_LINK_PLIST"
-  info "Started launchd agent $ROOK_LINK_LABEL"
+  # bootout returns before the old agent is gone; bootstrap fails with 5 until it is
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl print "gui/$(id -u)/$ROOK_LINK_LABEL" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  if launchctl bootstrap "gui/$(id -u)" "$ROOK_LINK_PLIST"; then
+    info "Started launchd agent $ROOK_LINK_LABEL"
+  else
+    warn "Could not start launchd agent $ROOK_LINK_LABEL; run: launchctl bootstrap gui/$(id -u) $ROOK_LINK_PLIST"
+  fi
 elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   ROOK_LINK_UNIT_DIR="$HOME/.config/systemd/user"
   mkdir -p "$ROOK_LINK_UNIT_DIR"
