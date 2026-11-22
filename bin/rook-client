@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -439,9 +439,9 @@ class HookEventMapper:
             except ValueError:
                 continue
             kind = map_line.get("type") if isinstance(map_line, dict) else None
-            field = self.MAPPER_TITLE_TYPES.get(str(kind))
-            if field and kind not in map_found and map_line.get(field):
-                map_found[str(kind)] = str(map_line[field])
+            title_field = self.MAPPER_TITLE_TYPES.get(str(kind))
+            if title_field and kind not in map_found and map_line.get(title_field):
+                map_found[str(kind)] = str(map_line[title_field])
             if "custom-title" in map_found:
                 break
         return map_found.get("custom-title") or map_found.get("ai-title") or ""
@@ -667,22 +667,32 @@ class AgentStateMemo:
 
 @dataclass
 class AgentPane:
-    """Where an agent session runs: the tmux server and the pane it was started in."""
+    """Where an agent session runs: the tmux server and the pane it was started in, and what it takes to
+    start it again there after the machine restarts: its directory, the account folder its harness started
+    with, and the tmux session and window it was in."""
 
     PANE_AGENT_ENV = "ROOK_AGENT_ID"
+    """The variables naming a harness's account folder, kept so the session starts again as that account."""
+    PANE_ACCOUNT_ENVS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+    PANE_TMUX_TIMEOUT_SECONDS = 2
 
     session_id: str
     harness: str
     tmux_socket: str
     pane: str
+    cwd: str = ""
+    map_account_env: dict[str, str] = field(default_factory=dict)
+    tmux_session: str = ""
+    window_name: str = ""
 
     @classmethod
-    def record(cls, session_id: str, harness: str) -> "AgentPane | None":
+    def record(cls, session_id: str, harness: str, cwd: str = "") -> "AgentPane | None":
         """Note the pane the calling hook runs in as the session's, and the session as the pane's latest.
 
         Args:
             session_id: the session starting
             harness: the code agent running it
+            cwd: the directory it works in, as its hook reports it
 
         Returns:
             the record, or None outside tmux
@@ -691,12 +701,33 @@ class AgentPane:
         pane = os.environ.get("TMUX_PANE", "")
         if not tmux or not pane:
             return None
-        agent_pane = cls(session_id=session_id, harness=harness, tmux_socket=tmux.split(",")[0], pane=pane)
+        tmux_socket = tmux.split(",")[0]
+        agent_pane = cls(
+            session_id=session_id,
+            harness=harness,
+            tmux_socket=tmux_socket,
+            pane=pane,
+            cwd=cwd or os.getcwd(),
+            map_account_env={name: os.environ[name] for name in cls.PANE_ACCOUNT_ENVS if os.environ.get(name)},
+            tmux_session=cls._name_of(tmux_socket, pane, "#{session_name}"),
+            window_name=cls._name_of(tmux_socket, pane, "#{window_name}"),
+        )
+        agent_pane.save()
+        return agent_pane
+
+    def save(self) -> None:
+        """Keep this record as the session's, and the session as its pane's latest."""
         directory = RookPaths.agent_panes_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / RookPaths.key_of(session_id)).write_text(json.dumps(asdict(agent_pane)), encoding="utf-8")
-        (directory / cls._pane_key(agent_pane.tmux_socket, pane)).write_text(session_id, encoding="utf-8")
-        return agent_pane
+        (directory / RookPaths.key_of(self.session_id)).write_text(json.dumps(asdict(self)), encoding="utf-8")
+        (directory / self._pane_key(self.tmux_socket, self.pane)).write_text(self.session_id, encoding="utf-8")
+
+    def recorded_at(self) -> float:
+        """When the session last started in a pane, as a Unix time; 0 when unknown."""
+        try:
+            return (RookPaths.agent_panes_dir() / RookPaths.key_of(self.session_id)).stat().st_mtime
+        except OSError:
+            return 0.0
 
     @classmethod
     def of(cls, session_id: str) -> "AgentPane | None":
@@ -742,6 +773,36 @@ class AgentPane:
     def is_current(self) -> bool:
         """Whether the pane still runs this session, rather than one started in it since."""
         return self.session_in(self.tmux_socket, self.pane) == self.session_id
+
+    @classmethod
+    def list_recorded(cls) -> list["AgentPane"]:
+        """Every session on record with the pane it started in, the most recently started first."""
+        directory = RookPaths.agent_panes_dir()
+        if not directory.is_dir():
+            return []
+        list_paths = [path for path in directory.iterdir() if not path.name.startswith("pane-")]
+        list_panes: list[AgentPane] = []
+        for path in sorted(list_paths, key=lambda path: path.stat().st_mtime, reverse=True):
+            try:
+                list_panes.append(cls(**json.loads(path.read_text(encoding="utf-8"))))
+            except (OSError, ValueError, TypeError):
+                continue
+        return list_panes
+
+    @classmethod
+    def _name_of(cls, tmux_socket: str, pane: str, tmux_format: str) -> str:
+        """What tmux says of a pane in a format, as its session's or its window's name; empty when it does
+        not say."""
+        try:
+            return subprocess.run(
+                ["tmux", "-S", tmux_socket, "display-message", "-p", "-t", pane, tmux_format],
+                capture_output=True,
+                text=True,
+                timeout=cls.PANE_TMUX_TIMEOUT_SECONDS,
+                check=True,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
 
     @staticmethod
     def _pane_key(tmux_socket: str, pane: str) -> str:
@@ -2089,7 +2150,7 @@ class RookClient:
                 and list_events[0]["verb"] == "started"
                 and list_events[0]["actor"]["id"] == mapper.session_id
             ):
-                AgentPane.record(mapper.session_id, harness)
+                AgentPane.record(mapper.session_id, harness, str(map_payload.get("cwd") or ""))
                 AgentStateMemo.is_new(mapper.session_id, "idle")
             if map_payload.get("hook_event_name") == cls.CLIENT_STOP_HOOK and mapper.session_id:
                 list_messages = Mailbox.take(mapper.session_id)
