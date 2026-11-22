@@ -34,6 +34,7 @@ class RecordingTyper:
         self.list_opened: list[tuple[str, str]] = []
         self.is_pane_running = False
         self.presence_when_stopped = "exited"
+        self.screen_text = ""
 
     def press(self, agent_pane: object, key: str) -> None:
         self.list_pressed.append(key)
@@ -47,6 +48,9 @@ class RecordingTyper:
 
     def runs_agent(self, agent_pane: object) -> bool:
         return self.is_pane_running
+
+    def screen(self, agent_pane: object) -> str:
+        return self.screen_text
 
     def agent_presence(self, agent_pane: object) -> str:
         return rook_link.PaneTyper.TYPER_PRESENCE_RUNNING if self.is_pane_running else self.presence_when_stopped
@@ -383,6 +387,40 @@ class DeliveryRetryTest(AgentInPaneTest):
         self.desk.process(accepts_prompts=True)
         self.assertEqual(self.typer.list_typed, ["hello"])
         self.assertEqual(self.outcome("d-1")["status"], "delivered")
+
+
+class ClaudePromptsTest(AgentInPaneTest):
+    """Claude Code's own panels kept from holding an unattended session up."""
+
+    def test_every_account_turns_the_auto_mode_setup_down_for_good_once(self) -> None:
+        (self.home / ".claude.json").write_text(json.dumps({"numStartups": 9, "autoModeEnvSetup": {"denials": 5}}))
+        (self.home / ".claude-work").mkdir()
+        (self.home / ".claude-work" / ".claude.json").write_text(json.dumps({"projects": {}}))
+        changed = rook_link.ClaudePrompts.decline_for_all(self.home)
+        self.assertEqual(len(changed), 2)
+        map_state = json.loads((self.home / ".claude.json").read_text())
+        self.assertEqual(map_state["autoModeEnvSetup"], {"denials": 5, "dismissed": True})
+        self.assertEqual(map_state["numStartups"], 9)
+        self.assertEqual(rook_link.ClaudePrompts.decline_for_all(self.home), [])
+
+    def test_text_waits_for_a_panel_in_the_way_to_close(self) -> None:
+        self.start_session()
+        self.typer.screen_text = "Teach auto mode about your environment?"
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual((self.typer.list_typed, self.typer.list_pressed), ([], ["Escape"]))
+        self.typer.screen_text = ""
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["hello"])
+
+    def test_a_panel_that_shows_anyway_is_closed(self) -> None:
+        self.start_session()
+        self.typer.screen_text = "  ◯ work\n   Teach auto mode about your environment?\n   ←/→ to change · Enter to continue · Esc to cancel"
+        self.assertEqual(len(rook_link.ClaudePrompts.close_panels(self.typer)), 1)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+        self.typer.screen_text = "● Working on the tests"
+        self.assertEqual(rook_link.ClaudePrompts.close_panels(self.typer), [])
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
 
 
 class SessionWatchTest(AgentInPaneTest):

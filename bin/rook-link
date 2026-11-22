@@ -83,6 +83,14 @@ class PaneTyper:
         self._run([*list_socket, "set-option", "-w", "-t", pane.strip(), rook_client.RookConfig.CONFIG_SESSION_MARK, "1"])
         return pane.strip()
 
+    def screen(self, agent_pane: "rook_client.AgentPane") -> str:
+        """What a pane shows now, as text.
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        return self._tmux(agent_pane, ["capture-pane", "-p", "-t", agent_pane.pane])
+
     def current_path(self, agent_pane: "rook_client.AgentPane") -> str:
         """The directory a pane's program works in.
 
@@ -329,6 +337,127 @@ class CodeAgentAccounts:
         return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
 
 
+class ClaudePrompts:
+    """Keeps Claude Code from stopping an unattended session on a panel of its own: each account on this
+    machine is marked as having turned each such panel down for good, and a panel that shows anyway is
+    closed. A session rook watches has no one at its keyboard, and a panel open in it holds back its work,
+    its subagents' reports included, until someone answers it."""
+
+    PROMPTS_STATE = ".claude.json"
+    """What each account's state file holds once each panel was turned down for good: the environment
+    setup auto mode offers after it has blocked enough actions, answered "Don't show again"."""
+    PROMPTS_DECLINED: dict[str, dict[str, object]] = {"autoModeEnvSetup": {"dismissed": True}}
+    """Text only each blocking panel shows, and the key that closes it without taking it up."""
+    PROMPTS_PANELS = (
+        ("Teach auto mode about your environment", "Escape"),
+        ("Auto mode works better when it knows your environment", "Escape"),
+    )
+    PROMPTS_SCREEN_LINES = 40
+
+    @classmethod
+    def decline_for_all(cls, home: Path) -> list[Path]:
+        """Mark every Claude Code account under a home as having turned the panels down.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            the state files changed
+        """
+        list_states = [home / cls.PROMPTS_STATE]
+        list_states += [folder / cls.PROMPTS_STATE for folder in sorted(home.glob(CodeAgentAccounts.ACCOUNTS_CLAUDE_FOLDERS))]
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if config_dir:
+            list_states.append(Path(config_dir) / cls.PROMPTS_STATE)
+        return [state for state in dict.fromkeys(list_states) if cls.decline(state)]
+
+    @classmethod
+    def decline(cls, state: Path) -> bool:
+        """Mark one account's state file as having turned the panels down, leaving the rest as it is.
+
+        Args:
+            state: the account's `.claude.json`
+
+        Returns:
+            True when it changed
+        """
+        try:
+            map_state = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(map_state, dict):
+            return False
+        is_changed = False
+        for key, map_declined in cls.PROMPTS_DECLINED.items():
+            map_current = map_state.get(key)
+            if not isinstance(map_current, dict):
+                map_current = {}
+            if all(map_current.get(field) == value for field, value in map_declined.items()):
+                continue
+            map_state[key] = {**map_current, **map_declined}
+            is_changed = True
+        if is_changed:
+            FolderTrust.replace(state, json.dumps(map_state, indent=2, ensure_ascii=False))
+        return is_changed
+
+    @classmethod
+    def close_panels(cls, typer: PaneTyper) -> list[str]:
+        """Close a blocking panel in any Claude Code session still on record as live.
+
+        Args:
+            typer: what looks into and presses keys in the panes
+
+        Returns:
+            a line for each panel closed: the session and the panel
+        """
+        directory = rook_client.RookPaths.agent_panes_dir()
+        if not directory.is_dir():
+            return []
+        list_closed: list[str] = []
+        for path in directory.iterdir():
+            if path.name.startswith("pane-"):
+                continue
+            try:
+                map_record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            session_id = str(map_record.get("session_id") or "")
+            if map_record.get("harness") != CodeAgentAccounts.ACCOUNTS_CLAUDE or rook_client.AgentStateMemo.current(session_id) is None:
+                continue
+            agent_pane = rook_client.AgentPane.of(session_id)
+            if agent_pane is None or not agent_pane.is_current():
+                continue
+            marker = cls.close_panel_in(typer, agent_pane)
+            if marker:
+                list_closed.append(f"{session_id}: {marker}")
+        return list_closed
+
+    @classmethod
+    def close_panel_in(cls, typer: PaneTyper, agent_pane: "rook_client.AgentPane") -> str:
+        """Close the blocking panel a pane shows, if it shows one.
+
+        Args:
+            typer: what looks into and presses keys in the pane
+            agent_pane: the pane
+
+        Returns:
+            the panel's marker, or empty when it shows none or the pane could not be read
+        """
+        try:
+            screen = "\n".join(typer.screen(agent_pane).splitlines()[-cls.PROMPTS_SCREEN_LINES:])
+        except RookLinkError:
+            return ""
+        for marker, key in cls.PROMPTS_PANELS:
+            if marker not in screen:
+                continue
+            try:
+                typer.press(agent_pane, key)
+            except RookLinkError:
+                return ""
+            return marker
+        return ""
+
+
 class SessionWatch:
     """Notices a session that ended without saying so, its harness gone from its pane, the pane dead or
     closed, or the pane taken by another session, and tells roost it ended and why. A session that ends as
@@ -532,7 +661,7 @@ class FolderTrust:
         if not isinstance(map_project, dict) or map_project.get(cls.TRUST_CLAUDE_KEY) is True:
             return
         map_project[cls.TRUST_CLAUDE_KEY] = True
-        cls._replace(path, json.dumps(map_state, indent=2, ensure_ascii=False))
+        cls.replace(path, json.dumps(map_state, indent=2, ensure_ascii=False))
 
     @classmethod
     def _grant_codex(cls, directory: str, account: str) -> None:
@@ -548,10 +677,10 @@ class FolderTrust:
         if header in text:
             return
         separator = "" if not text or text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
-        cls._replace(path, f'{text}{separator}{header}\ntrust_level = "{cls.TRUST_CODEX_LEVEL}"\n')
+        cls.replace(path, f'{text}{separator}{header}\ntrust_level = "{cls.TRUST_CODEX_LEVEL}"\n')
 
     @staticmethod
-    def _replace(path: Path, text: str) -> None:
+    def replace(path: Path, text: str) -> None:
         """Write a file whole in one step, keeping its permissions."""
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -755,6 +884,11 @@ class DeliveryDesk:
         if map_record["is_mailboxed"] and not rook_client.Mailbox.withdraw(session_id, delivery_id):
             self._finish(map_record, "delivered", "handed over when the agent stopped")
             return
+        if agent_pane.harness == CodeAgentAccounts.ACCOUNTS_CLAUDE and ClaudePrompts.close_panel_in(self._typer, agent_pane):
+            map_record["reason"] = "closed a Claude Code panel in the way first"
+            map_record["is_reported"] = False
+            self._save(map_record)
+            return
         try:
             self._typer.type(agent_pane, f"rook-{delivery_id}", self.framed(map_delivery))
         except RookLinkError as err:
@@ -898,6 +1032,9 @@ class DeliveryDesk:
             hooks = shlex.quote(str(Path.home() / self.DESK_HOOKS_TOOL))
             command = f"{folder_assignment} {hooks} install >/dev/null 2>&1; {command}"
         FolderTrust.grant(harness, cwd, account)
+        if harness == CodeAgentAccounts.ACCOUNTS_CLAUDE:
+            claude_home = Path(map_folder.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())
+            ClaudePrompts.decline(claude_home / ClaudePrompts.PROMPTS_STATE)
         try:
             pane = self._typer.open_window(rook_client.AgentPane.latest_tmux_socket(), cwd, command)
         except RookLinkError as err:
@@ -1116,11 +1253,14 @@ class RookLink:
             self._pruned_at = time.time()
         if time.time() - self._sessions_checked_at > self.LINK_SESSIONS_EVERY_SECONDS:
             self._sessions_checked_at = time.time()
+            for closed in ClaudePrompts.close_panels(self._desk.typer):
+                rook_client.EventQueue.log(f"closed a panel that held a session up: {closed}")
             list_ended = SessionWatch.ended_sessions(self._desk.typer)
             if list_ended:
                 rook_client.EventQueue.append(list_ended)
         if self._desk.is_accounts_stale or time.time() - self._accounts_checked_at > self.LINK_ACCOUNTS_EVERY_SECONDS:
             self._desk.is_accounts_stale = False
+            ClaudePrompts.decline_for_all(Path.home())
             self.report_accounts_if_changed()
 
     def report_accounts_if_changed(self) -> None:
