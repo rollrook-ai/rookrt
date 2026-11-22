@@ -269,6 +269,14 @@ class QueueAndSendTest(RookHomeTest):
         self.hook(self.payload("PreToolUse", tool_name="Bash", tool_input={}))
         self.assertEqual([json.loads(line)["verb"] for line in self.queued()], ["started", "state"])
 
+    def test_a_subagent_ending_leaves_its_parents_state_on_record(self) -> None:
+        self.hook(self.payload("SessionStart", cwd=str(self.home)))
+        self.hook(self.payload("PreToolUse", tool_name="Task", tool_input={}))
+        self.hook(self.payload("SubagentStop", agent_id="explore-1", agent_type="Explore"))
+        self.assertEqual(rook_client.AgentStateMemo.current(SESSION), "working")
+        self.hook(self.payload("SessionEnd"))
+        self.assertIsNone(rook_client.AgentStateMemo.current(SESSION))
+
     def test_a_session_first_seen_partway_is_started_with_its_name(self) -> None:
         self.hook(self.payload("UserPromptSubmit"))
         list_events = [json.loads(line) for line in self.queued()]

@@ -2207,7 +2207,8 @@ class RookClient:
     @staticmethod
     def _is_worth_sending(mapper: HookEventMapper, event: dict[str, object]) -> bool:
         if event["verb"] == "ended":
-            AgentStateMemo.forget(mapper.session_id)
+            if event["actor"]["id"] == mapper.session_id:
+                AgentStateMemo.forget(mapper.session_id)
             return True
         if event["verb"] != "state" or event["actor"]["id"] != mapper.session_id:
             return True
