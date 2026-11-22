@@ -389,6 +389,10 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertTrue(list_rows[1]["rook_online"])
         list_all = json.loads(self.run_client(["agent", "status", "--all", "--json"]))
         self.assertIn("gone", [row["id"] for row in list_all])
+        self.server.roster.dismiss("busy", True)
+        self.assertEqual([row["id"] for row in json.loads(self.run_client(["agent", "status", "--json"]))], ["asking"])
+        map_all = {row["id"]: row for row in json.loads(self.run_client(["agent", "status", "--all", "--json"]))}
+        self.assertEqual(map_all["busy"]["state"], "dismissed")
 
     def test_tail_reads_only_the_end_of_a_long_transcript(self) -> None:
         self.server.store.begin(SessionMeta.from_request(session_id="agent-helper", map_body={"agent": "claude"}))

@@ -1216,6 +1216,9 @@ class AgentCommands:
     AGENT_SUBAGENT_SESSION_PREFIX = "agent-"
     """The rook Rookery's own agents report under, as Raven's conversations, which are no agents of the fleet."""
     AGENT_ROOKERY_ROOK = "rookery"
+    """How an agent the user dismissed in Rookery reads: out of its teams, its session running on."""
+    AGENT_DISMISSED_STATE = "dismissed"
+    SET_AGENT_GONE_STATES = frozenset({"ended", AGENT_DISMISSED_STATE})
 
     @staticmethod
     def build_parser(parser: argparse.ArgumentParser) -> None:
@@ -1275,7 +1278,9 @@ class AgentCommands:
         for agent in list_agents:
             map_attributes = agent["attributes"]
             state = str(map_attributes.get("state") or "")
-            if map_attributes.get("parent") or (state == "ended" and not is_all):
+            if map_attributes.get("dismissed_at"):
+                state = cls.AGENT_DISMISSED_STATE
+            if map_attributes.get("parent") or (state in cls.SET_AGENT_GONE_STATES and not is_all):
                 continue
             if map_attributes.get("rook_name") == cls.AGENT_ROOKERY_ROOK:
                 continue
@@ -1310,7 +1315,7 @@ class AgentCommands:
             return 0
         if row["state"] in cls.AGENT_BUSY_STATES:
             return 1
-        return 3 if row["state"] == "ended" else 2
+        return 3 if row["state"] in cls.SET_AGENT_GONE_STATES else 2
 
     @staticmethod
     def _print_status(list_rows: list[dict[str, object]]) -> None:
