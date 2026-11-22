@@ -321,22 +321,24 @@ class FolderTrust:
     TRUST_CODEX_LEVEL = "trusted"
 
     @classmethod
-    def grant(cls, harness: str, directory: str) -> None:
+    def grant(cls, harness: str, directory: str, account: str = "") -> None:
         """Mark a directory trusted by the code agent about to start in it.
 
         Args:
             harness: the code agent, as `claude` or `codex`
             directory: the absolute directory it starts in
+            account: for Claude Code, the account's folder it starts with (`~/.claude-<name>`); empty for
+                its own
         """
         if harness == "claude":
-            cls._grant_claude(directory)
+            cls._grant_claude(directory, account)
         elif harness == "codex":
             cls._grant_codex(directory)
 
     @classmethod
-    def _grant_claude(cls, directory: str) -> None:
+    def _grant_claude(cls, directory: str, account: str) -> None:
         """Set the directory's project in Claude Code's state file as trusted, leaving the rest as it is."""
-        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        config_dir = os.path.expanduser(account) if account else os.environ.get("CLAUDE_CONFIG_DIR")
         path = Path(config_dir) / cls.TRUST_CLAUDE_FILE if config_dir else Path.home() / cls.TRUST_CLAUDE_FILE
         try:
             map_state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -404,6 +406,8 @@ class DeliveryDesk:
     """Named in a session a launch starts, which the session reports as it starts."""
     DESK_LAUNCH_ENV = "ROOK_LAUNCH"
     DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
+    DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
+    DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
     """How much of a failed playbook load's error the server is told."""
     DESK_ERROR_TAIL_CHARS = 300
 
@@ -675,13 +679,26 @@ class DeliveryDesk:
                 self._finish(map_record, "failed", f"cannot create {cwd} on this rook: {err.strerror or err}")
                 return
         prompt = str(map_delivery.get("text") or "")
-        command = f"{harness} {shlex.quote(prompt)}" if prompt else harness
+        account = str(map_options.get("account") or "") if harness == "claude" else ""
+        model = str(map_options.get("model") or "")
+        list_words = [harness]
+        if model:
+            list_words += [self.DESK_MODEL_FLAGS[harness], shlex.quote(model)]
+        if prompt:
+            list_words.append(shlex.quote(prompt))
+        command = " ".join(list_words)
         launch_id = str(map_options.get("launch") or "")
         if launch_id:
             command = f"{self.DESK_LAUNCH_ENV}={shlex.quote(launch_id)} {command}"
-            if map_options.get("playbook") or map_options.get("skills"):
-                command = f"{self._install_command(launch_id, harness, map_options)}; {command}"
-        FolderTrust.grant(harness, cwd)
+        if account:
+            config_dir = shlex.quote(os.path.expanduser(account))
+            command = f"CLAUDE_CONFIG_DIR={config_dir} {command}"
+        if launch_id and (map_options.get("playbook") or map_options.get("skills")):
+            command = f"{self._install_command(launch_id, harness, map_options)}; {command}"
+        if account:
+            hooks = shlex.quote(str(Path.home() / self.DESK_HOOKS_TOOL))
+            command = f"CLAUDE_CONFIG_DIR={config_dir} {hooks} install >/dev/null 2>&1; {command}"
+        FolderTrust.grant(harness, cwd, account)
         try:
             pane = self._typer.open_window(rook_client.AgentPane.latest_tmux_socket(), cwd, command)
         except RookLinkError as err:

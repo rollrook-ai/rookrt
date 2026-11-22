@@ -288,6 +288,21 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertTrue(os.path.isdir(fresh))
         self.assertIn("created for it", self.outcome("d-333")["reason"])
 
+    def test_a_new_session_starts_as_the_account_and_model_asked_for(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery("d-1", "hi", kind="spawn", options={"cwd": directory, "harness": "claude", "account": "~/.claude-work", "model": "opus"}))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "codex", "model": "gpt-5.5"}))
+        self.desk.process(accepts_prompts=True)
+        config_dir = os.path.expanduser("~/.claude-work")
+        hooks = str(Path.home() / ".local/bin/rook-hooks")
+        self.assertEqual(self.typer.list_opened, [
+            (directory, f"CLAUDE_CONFIG_DIR={config_dir} {hooks} install >/dev/null 2>&1; CLAUDE_CONFIG_DIR={config_dir} claude --model opus hi"),
+            (directory, "codex -m gpt-5.5"),
+        ])
+        map_state = json.loads((Path(config_dir) / ".claude.json").read_text())
+        self.assertIs(map_state["projects"][directory]["hasTrustDialogAccepted"], True)
+
     def test_a_new_session_starts_in_a_directory_its_agent_already_trusts(self) -> None:
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
