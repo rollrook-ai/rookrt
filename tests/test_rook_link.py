@@ -420,6 +420,8 @@ class SessionResumeTest(AgentInPaneTest):
         self.addCleanup(shutil.rmtree, directory, True)
         self.record_session(SESSION, "working", directory)
         self.record_session("ended-one", None, directory)
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() - 3600):
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
         with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() + 5):
             list_lines = rook_link.SessionResume.restore_after_boot(self.typer)
             self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
@@ -435,6 +437,8 @@ class SessionResumeTest(AgentInPaneTest):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
         self.record_session(SESSION, "idle", directory)
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() - 3600):
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
         with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() - 60):
             self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
         self.typer.is_pane_running = True

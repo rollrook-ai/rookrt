@@ -587,7 +587,8 @@ class SessionResume:
     def restore_after_boot(cls, typer: PaneTyper) -> list[str]:
         """Start again, once per boot, every session the machine's restart stopped: each still on record as
         live, started before the machine did, gone quiet no longer than a week, and no longer running. One
-        that was busy is told why it starts again and to carry on.
+        that was busy is told why it starts again and to carry on. The first boot rook-link sees is only
+        noted, as it cannot tell what that boot stopped.
 
         Args:
             typer: what looks into the panes and opens windows
@@ -600,10 +601,15 @@ class SessionResume:
         if boot_time <= 0:
             return []
         try:
-            if float(marker.read_text(encoding="utf-8")) == boot_time:
-                return []
+            seen_boot_time = float(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            pass
+            seen_boot_time = 0.0
+        if seen_boot_time == boot_time:
+            return []
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        if seen_boot_time <= 0:
+            marker.write_text(str(boot_time), encoding="utf-8")
+            return []
         list_lines: list[str] = []
         for agent_pane in rook_client.AgentPane.list_recorded():
             state = rook_client.AgentStateMemo.current(agent_pane.session_id)
