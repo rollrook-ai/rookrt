@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pwd
+import re
 import shlex
 import shutil
 import signal
@@ -12,6 +13,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -204,6 +206,110 @@ class CodeAgentAccounts:
         return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
 
 
+class RookSignIn:
+    """One code agent account signing in on this machine, in a terminal of its own: the page it names, the
+    one-time code to enter there or whether it waits for the code the page gives, and how it ended. As roost
+    reads a sign-in on its own machine, so both read alike."""
+
+    SIGNIN_OUTPUT_MAX_CHARS = 65536
+    SIGNIN_READ_BYTES = 4096
+    SIGNIN_HYPERLINK = re.compile(r"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)")
+    SIGNIN_ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+    SIGNIN_URL = re.compile(r"https://[^\s\x1b\x07]+")
+    SIGNIN_DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
+    SIGNIN_CODE_PROMPTS = ("paste code", "paste the code", "enter the code", "authentication code")
+    SIGNIN_COMMANDS = {"claude": ["auth", "login"], "codex": ["login", "--device-auth"]}
+
+    def __init__(self, harness: str, account: str) -> None:
+        binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
+        if not Path(binary).exists():
+            raise RookLinkError(f"{harness} is not installed on this machine")
+        map_env = dict(os.environ, TERM="xterm-256color")
+        if account:
+            map_env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(account)
+        self._output = ""
+        self._lock = threading.Lock()
+        master_fd, slave_fd = os.openpty()
+        self._master_fd = master_fd
+        try:
+            self._process = subprocess.Popen(
+                [binary, *self.SIGNIN_COMMANDS[harness]],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=map_env,
+                cwd=str(Path.home()),
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as err:
+            os.close(master_fd)
+            raise RookLinkError(f"cannot start {harness}: {err.strerror or err}") from err
+        finally:
+            os.close(slave_fd)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    @property
+    def exit_code(self) -> int | None:
+        """How the sign-in exited, or None while it runs."""
+        return self._process.poll()
+
+    def progress(self) -> dict[str, object]:
+        """How the sign-in stands: the page's `url`, the `device_code` to enter there, and whether it
+        `wants_code` pasted back."""
+        with self._lock:
+            raw = self._output
+        plain = self.plain(raw)
+        url = next((target for target in self.SIGNIN_HYPERLINK.findall(raw) if target.startswith("https://")), "")
+        if not url:
+            match = self.SIGNIN_URL.search(plain)
+            url = match.group(0) if match else ""
+        code = self.SIGNIN_DEVICE_CODE.search(plain)
+        return {
+            "url": url,
+            "device_code": code.group(0) if code else "",
+            "wants_code": bool(url) and any(prompt in plain.lower() for prompt in self.SIGNIN_CODE_PROMPTS),
+        }
+
+    def last_line(self) -> str:
+        """The last line the sign-in printed, as why it failed."""
+        with self._lock:
+            list_lines = [line.strip() for line in self.plain(self._output).splitlines() if line.strip()]
+        return list_lines[-1] if list_lines else ""
+
+    def submit(self, code: str) -> None:
+        """Paste the code the sign-in page gave."""
+        if self.exit_code is None:
+            os.write(self._master_fd, (code.strip() + "\r").encode("utf-8"))
+
+    def cancel(self) -> None:
+        """Stop the sign-in, if it still runs."""
+        if self.exit_code is None:
+            try:
+                os.killpg(self._process.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                return
+
+    @classmethod
+    def plain(cls, raw: str) -> str:
+        """Printed text without terminal escapes or carriage returns."""
+        return cls.SIGNIN_ESCAPE.sub("", raw).replace("\r", "")
+
+    def _read(self) -> None:
+        try:
+            while True:
+                try:
+                    chunk = os.read(self._master_fd, self.SIGNIN_READ_BYTES)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                with self._lock:
+                    self._output = (self._output + chunk.decode("utf-8", errors="replace"))[-self.SIGNIN_OUTPUT_MAX_CHARS:]
+        finally:
+            os.close(self._master_fd)
+
+
 class FolderTrust:
     """The answer to the question a code agent asks the first time it starts in a directory, whether the
     user trusts the files there, given ahead for a session Rookery or Raven starts, which no one is at the
@@ -294,6 +400,7 @@ class DeliveryDesk:
     DESK_UNKNOWN_STATE = "idle"
     DESK_KEEP_FINISHED_SECONDS = 2 * 24 * 3600
     DESK_OPEN = "open"
+    DESK_SIGNIN_KINDS = frozenset({"signin", "signin_code", "signin_cancel"})
     """Named in a session a launch starts, which the session reports as it starts."""
     DESK_LAUNCH_ENV = "ROOK_LAUNCH"
     DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
@@ -304,6 +411,8 @@ class DeliveryDesk:
         self._typer = typer
         self._map_typed_at: dict[str, float] = {}
         self._map_loads: dict[str, subprocess.Popen[str]] = {}
+        self._map_signins: dict[str, RookSignIn] = {}
+        self.is_accounts_stale = False
 
     def accept(self, map_delivery: dict[str, object]) -> None:
         """Take a delivery the server handed over; one already held keeps its own state, and is reported
@@ -340,12 +449,15 @@ class DeliveryDesk:
         for map_record in self._records():
             if map_record["is_reported"]:
                 continue
-            list_reports.append({
+            map_report = {
                 "type": "delivery",
                 "id": map_record["delivery"]["id"],
                 "status": "waiting" if map_record["status"] == self.DESK_OPEN else map_record["status"],
                 "reason": map_record["reason"],
-            })
+            }
+            if "progress" in map_record:
+                map_report["progress"] = map_record["progress"]
+            list_reports.append(map_report)
         return list_reports
 
     def mark_reported(self, delivery_id: str) -> None:
@@ -399,6 +511,9 @@ class DeliveryDesk:
         delivery_id = str(map_delivery["id"])
         kind = str(map_delivery.get("kind") or "prompt")
         session_id = str(map_delivery["agent_id"]).split("~")[0]
+        if kind in self.DESK_SIGNIN_KINDS:
+            self._sign_in(map_record)
+            return
         if not accepts_prompts:
             self._finish(map_record, "failed", "this rook does not take prompts (rook link prompts on)")
             return
@@ -594,6 +709,53 @@ class DeliveryDesk:
             "--quiet",
         ])
 
+    def _sign_in(self, map_record: dict[str, object]) -> None:
+        """Move a sign-in step on: start an account signing in and tell roost how it stands until it ends,
+        paste a code into one, or stop one."""
+        map_delivery = map_record["delivery"]
+        delivery_id = str(map_delivery["id"])
+        map_options = map_delivery.get("options") or {}
+        kind = str(map_delivery.get("kind"))
+        if kind != "signin":
+            signin = self._map_signins.get(str(map_options.get("signin") or ""))
+            if signin is None:
+                self._finish(map_record, "failed", "no such sign-in is under way on this rook")
+                return
+            if kind == "signin_code":
+                signin.submit(str(map_options.get("code") or ""))
+                self._finish(map_record, "delivered", "pasted into the sign-in")
+            else:
+                signin.cancel()
+                self._finish(map_record, "delivered", "stopped the sign-in")
+            return
+        signin = self._map_signins.get(delivery_id)
+        if signin is None:
+            if map_record.get("is_started"):
+                self._finish(map_record, "failed", "rook-link restarted while it signed in")
+                return
+            try:
+                signin = RookSignIn(str(map_options.get("harness") or ""), str(map_options.get("account") or ""))
+            except RookLinkError as err:
+                self._finish(map_record, "failed", err.message)
+                return
+            self._map_signins[delivery_id] = signin
+            map_record["is_started"] = True
+        exit_code = signin.exit_code
+        if exit_code is None:
+            progress = signin.progress()
+            if progress != map_record.get("progress"):
+                map_record["progress"] = progress
+                map_record["reason"] = "signing in"
+                map_record["is_reported"] = False
+                self._save(map_record)
+            return
+        del self._map_signins[delivery_id]
+        self.is_accounts_stale = True
+        if exit_code == 0:
+            self._finish(map_record, "delivered", "signed in")
+        else:
+            self._finish(map_record, "failed", signin.last_line() or f"the sign-in exited with status {exit_code}")
+
     def _finish(self, map_record: dict[str, object], status: str, reason: str) -> None:
         map_record["status"] = status
         map_record["reason"] = reason
@@ -734,7 +896,8 @@ class RookLink:
         if time.time() - self._pruned_at > self.LINK_PRUNE_EVERY_SECONDS:
             self._desk.prune()
             self._pruned_at = time.time()
-        if time.time() - self._accounts_checked_at > self.LINK_ACCOUNTS_EVERY_SECONDS:
+        if self._desk.is_accounts_stale or time.time() - self._accounts_checked_at > self.LINK_ACCOUNTS_EVERY_SECONDS:
+            self._desk.is_accounts_stale = False
             self.report_accounts_if_changed()
 
     def report_accounts_if_changed(self) -> None:

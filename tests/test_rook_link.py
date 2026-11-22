@@ -484,3 +484,54 @@ class CodeAgentAccountsTest(unittest.TestCase):
             self.assertEqual(rook_link.CodeAgentAccounts.discover(home), [
                 {"harness": "claude", "account": "", "email": "", "installed": False, "logged_in": False},
             ])
+
+
+FAKE_SIGNIN_CLAUDE = """#!/bin/sh
+printf 'If the browser did not open, visit:\\r\\nhttps://claude.ai/oauth/authorize?x=1\\r\\nPaste code here if prompted > '
+read code
+if [ "$code" = "good-code" ] && [ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-work" ]; then echo "Login successful."; exit 0; fi
+echo "OAuth error: Invalid code"
+exit 1
+"""
+
+
+class RookSignInTest(AgentInPaneTest):
+    """Signing an account in on the rook's machine, step by step, as roost carries the steps."""
+
+    TEST_TIMEOUT_SECONDS = 10
+
+    def setUp(self) -> None:
+        super().setUp()
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        claude = bin_dir / "claude"
+        claude.write_text(FAKE_SIGNIN_CLAUDE)
+        claude.chmod(0o755)
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def process_until(self, delivery_id: str, is_done: object) -> dict[str, object]:
+        deadline = time.time() + self.TEST_TIMEOUT_SECONDS
+        while time.time() < deadline:
+            self.desk.process(accepts_prompts=False)
+            map_reports = {report["id"]: report for report in self.desk.unreported()}
+            if delivery_id in map_reports and is_done(map_reports[delivery_id]):
+                return map_reports[delivery_id]
+            time.sleep(0.05)
+        self.fail(f"{delivery_id} never got there")
+
+    def test_an_account_signs_in_with_the_code_pasted_through_roost(self) -> None:
+        self.desk.accept(self.delivery("d-1", "", kind="signin", options={"harness": "claude", "account": "~/.claude-work"}))
+        waiting = self.process_until("d-1", lambda report: (report.get("progress") or {}).get("wants_code"))
+        self.assertEqual((waiting["status"], waiting["progress"]["url"]), ("waiting", "https://claude.ai/oauth/authorize?x=1"))
+        self.desk.mark_reported("d-1")
+        self.desk.accept(self.delivery("d-22", "", kind="signin_code", options={"signin": "d-1", "code": "good-code"}))
+        self.assertEqual(self.process_until("d-22", lambda report: report["status"] != "waiting")["status"], "delivered")
+        self.assertEqual(self.process_until("d-1", lambda report: report["status"] != "waiting")["status"], "delivered")
+        self.assertTrue(self.desk.is_accounts_stale)
+
+    def test_a_code_for_no_sign_in_under_way_fails(self) -> None:
+        self.desk.accept(self.delivery("d-1", "", kind="signin_code", options={"signin": "d-9", "code": "x"}))
+        self.desk.process(accepts_prompts=False)
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
