@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import importlib.machinery
 import importlib.util
 import json
@@ -145,14 +146,26 @@ class PaneTyper:
 
 class CodeAgentAccounts:
     """The code agent accounts on this machine, as roost shows them: Claude Code's own and each folder
-    `~/.claude-<name>` that holds a sign-in of its own, and Codex's; each with who it is signed in as, as
-    the account's own files say, and whether its harness is installed."""
+    `~/.claude-<name>` that holds a sign-in of its own, and Codex's own and each `~/.codex-<name>` likewise;
+    each with who it is signed in as, as the account's own files say, and whether its harness is installed.
+    An account's folder is the harness's configuration folder, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names
+    it."""
 
     ACCOUNTS_CLAUDE = "claude"
     ACCOUNTS_CODEX = "codex"
     ACCOUNTS_CLAUDE_STATE = ".claude.json"
     ACCOUNTS_CLAUDE_FOLDERS = ".claude-*"
-    ACCOUNTS_CODEX_AUTH = Path(".codex") / "auth.json"
+    ACCOUNTS_CODEX_HOME = ".codex"
+    ACCOUNTS_CODEX_FOLDERS = ".codex-*"
+    ACCOUNTS_CODEX_AUTH = "auth.json"
+    ACCOUNTS_CODEX_CONFIG = "config.toml"
+    """The variable naming an account's folder to its harness."""
+    ACCOUNTS_FOLDER_ENV = {ACCOUNTS_CLAUDE: "CLAUDE_CONFIG_DIR", ACCOUNTS_CODEX: "CODEX_HOME"}
+    """An account's folder as a delivery names it, for each harness."""
+    ACCOUNTS_FOLDER_PATTERN = {
+        ACCOUNTS_CLAUDE: re.compile(r"~/\.claude-[A-Za-z0-9._-]+"),
+        ACCOUNTS_CODEX: re.compile(r"~/\.codex-[A-Za-z0-9._-]+"),
+    }
 
     @classmethod
     def discover(cls, home: Path) -> list[dict[str, object]]:
@@ -172,16 +185,62 @@ class CodeAgentAccounts:
             if folder.is_dir() and state.exists():
                 list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed))
         is_codex_installed = cls._is_installed(cls.ACCOUNTS_CODEX, home)
-        is_codex_signed_in = (home / cls.ACCOUNTS_CODEX_AUTH).exists()
-        if is_codex_installed or is_codex_signed_in:
-            list_accounts.append({
-                "harness": cls.ACCOUNTS_CODEX,
-                "account": "",
-                "email": "",
-                "installed": is_codex_installed,
-                "logged_in": is_codex_signed_in,
-            })
+        codex_own = cls._codex_account(home / cls.ACCOUNTS_CODEX_HOME, "", is_codex_installed)
+        if is_codex_installed or codex_own["logged_in"]:
+            list_accounts.append(codex_own)
+        for folder in sorted(home.glob(cls.ACCOUNTS_CODEX_FOLDERS)):
+            if folder.is_dir() and ((folder / cls.ACCOUNTS_CODEX_AUTH).exists() or (folder / cls.ACCOUNTS_CODEX_CONFIG).exists()):
+                list_accounts.append(cls._codex_account(folder, f"~/{folder.name}", is_codex_installed))
         return list_accounts
+
+    @classmethod
+    def folder_env(cls, harness: str, account: str) -> dict[str, str]:
+        """The variable that starts a harness as an account, by its folder.
+
+        Args:
+            harness: `claude` or `codex`
+            account: the account's folder as a delivery names it; empty for the harness's own
+
+        Returns:
+            the variable and the folder it names, or nothing for the harness's own
+
+        Raises:
+            RookLinkError: if the folder is not one of the harness's accounts
+        """
+        if not account:
+            return {}
+        pattern = cls.ACCOUNTS_FOLDER_PATTERN.get(harness)
+        if pattern is None or not pattern.fullmatch(account):
+            raise RookLinkError(f"not an account of {harness}: {account!r}")
+        return {cls.ACCOUNTS_FOLDER_ENV[harness]: os.path.expanduser(account)}
+
+    @classmethod
+    def _codex_account(cls, folder: Path, account: str, is_installed: bool) -> dict[str, object]:
+        """A Codex account from its folder: signed in when it holds its sign-in, as the email its id token
+        names."""
+        auth = folder / cls.ACCOUNTS_CODEX_AUTH
+        email = ""
+        try:
+            map_auth = json.loads(auth.read_text(encoding="utf-8")) if auth.exists() else {}
+        except (OSError, ValueError):
+            map_auth = {}
+        map_tokens = map_auth.get("tokens") if isinstance(map_auth, dict) else None
+        id_token = map_tokens.get("id_token") if isinstance(map_tokens, dict) else None
+        if isinstance(id_token, str) and id_token.count(".") == 2:
+            payload = id_token.split(".")[1]
+            try:
+                map_claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            except (ValueError, UnicodeDecodeError):
+                map_claims = {}
+            if isinstance(map_claims, dict) and isinstance(map_claims.get("email"), str):
+                email = map_claims["email"]
+        return {
+            "harness": cls.ACCOUNTS_CODEX,
+            "account": account,
+            "email": email,
+            "installed": is_installed,
+            "logged_in": auth.exists(),
+        }
 
     @classmethod
     def _claude_account(cls, state: Path, account: str, is_installed: bool) -> dict[str, object]:
@@ -224,9 +283,10 @@ class RookSignIn:
         binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
         if not Path(binary).exists():
             raise RookLinkError(f"{harness} is not installed on this machine")
-        map_env = dict(os.environ, TERM="xterm-256color")
-        if account:
-            map_env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(account)
+        map_folder = CodeAgentAccounts.folder_env(harness, account)
+        for folder in map_folder.values():
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+        map_env = dict(os.environ, TERM="xterm-256color", **map_folder)
         self._output = ""
         self._lock = threading.Lock()
         master_fd, slave_fd = os.openpty()
@@ -327,13 +387,13 @@ class FolderTrust:
         Args:
             harness: the code agent, as `claude` or `codex`
             directory: the absolute directory it starts in
-            account: for Claude Code, the account's folder it starts with (`~/.claude-<name>`); empty for
+            account: the account's folder it starts with (`~/.claude-<name>`, `~/.codex-<name>`); empty for
                 its own
         """
         if harness == "claude":
             cls._grant_claude(directory, account)
         elif harness == "codex":
-            cls._grant_codex(directory)
+            cls._grant_codex(directory, account)
 
     @classmethod
     def _grant_claude(cls, directory: str, account: str) -> None:
@@ -356,9 +416,10 @@ class FolderTrust:
         cls._replace(path, json.dumps(map_state, indent=2, ensure_ascii=False))
 
     @classmethod
-    def _grant_codex(cls, directory: str) -> None:
+    def _grant_codex(cls, directory: str, account: str) -> None:
         """Add the directory to Codex's configuration as a trusted project, unless it names it already."""
-        path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / cls.TRUST_CODEX_FILE
+        codex_home = os.path.expanduser(account) if account else os.environ.get("CODEX_HOME")
+        path = Path(codex_home or Path.home() / ".codex") / cls.TRUST_CODEX_FILE
         quoted = directory.replace("\\", "\\\\").replace('"', '\\"')
         header = f'[projects."{quoted}"]'
         try:
@@ -679,7 +740,13 @@ class DeliveryDesk:
                 self._finish(map_record, "failed", f"cannot create {cwd} on this rook: {err.strerror or err}")
                 return
         prompt = str(map_delivery.get("text") or "")
-        account = str(map_options.get("account") or "") if harness == "claude" else ""
+        account = str(map_options.get("account") or "")
+        try:
+            map_folder = CodeAgentAccounts.folder_env(harness, account)
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        folder_assignment = " ".join(f"{name}={shlex.quote(folder)}" for name, folder in map_folder.items())
         model = str(map_options.get("model") or "")
         list_words = [harness]
         if model:
@@ -690,14 +757,13 @@ class DeliveryDesk:
         launch_id = str(map_options.get("launch") or "")
         if launch_id:
             command = f"{self.DESK_LAUNCH_ENV}={shlex.quote(launch_id)} {command}"
-        if account:
-            config_dir = shlex.quote(os.path.expanduser(account))
-            command = f"CLAUDE_CONFIG_DIR={config_dir} {command}"
+        if folder_assignment:
+            command = f"{folder_assignment} {command}"
         if launch_id and (map_options.get("playbook") or map_options.get("skills")):
             command = f"{self._install_command(launch_id, harness, map_options)}; {command}"
-        if account:
+        if folder_assignment:
             hooks = shlex.quote(str(Path.home() / self.DESK_HOOKS_TOOL))
-            command = f"CLAUDE_CONFIG_DIR={config_dir} {hooks} install >/dev/null 2>&1; {command}"
+            command = f"{folder_assignment} {hooks} install >/dev/null 2>&1; {command}"
         FolderTrust.grant(harness, cwd, account)
         try:
             pane = self._typer.open_window(rook_client.AgentPane.latest_tmux_socket(), cwd, command)

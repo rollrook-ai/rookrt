@@ -1,3 +1,4 @@
+import base64
 import importlib.machinery
 import importlib.util
 import io
@@ -293,13 +294,19 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.addCleanup(shutil.rmtree, directory, True)
         self.desk.accept(self.delivery("d-1", "hi", kind="spawn", options={"cwd": directory, "harness": "claude", "account": "~/.claude-work", "model": "opus"}))
         self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "codex", "model": "gpt-5.5"}))
+        self.desk.accept(self.delivery("d-333", "", kind="spawn", options={"cwd": directory, "harness": "codex", "account": "~/.codex-team"}))
+        self.desk.accept(self.delivery("d-4444", "", kind="spawn", options={"cwd": directory, "harness": "codex", "account": "~/.claude-work"}))
         self.desk.process(accepts_prompts=True)
+        codex_home = os.path.expanduser("~/.codex-team")
         config_dir = os.path.expanduser("~/.claude-work")
         hooks = str(Path.home() / ".local/bin/rook-hooks")
         self.assertEqual(self.typer.list_opened, [
             (directory, f"CLAUDE_CONFIG_DIR={config_dir} {hooks} install >/dev/null 2>&1; CLAUDE_CONFIG_DIR={config_dir} claude --model opus hi"),
             (directory, "codex -m gpt-5.5"),
+            (directory, f"CODEX_HOME={codex_home} {hooks} install >/dev/null 2>&1; CODEX_HOME={codex_home} codex"),
         ])
+        self.assertEqual(self.outcome("d-4444")["status"], "failed")
+        self.assertIn(f'[projects."{directory}"]', (Path(codex_home) / "config.toml").read_text())
         map_state = json.loads((Path(config_dir) / ".claude.json").read_text())
         self.assertIs(map_state["projects"][directory]["hasTrustDialogAccepted"], True)
 
@@ -481,6 +488,12 @@ class CodeAgentAccountsTest(unittest.TestCase):
         (home / ".local" / "bin" / "claude").write_text("")
         (home / ".codex").mkdir()
         (home / ".codex" / "auth.json").write_text("{}")
+        claims = base64.urlsafe_b64encode(json.dumps({"email": "team@example.com"}).encode()).decode().rstrip("=")
+        (home / ".codex-team").mkdir()
+        (home / ".codex-team" / "auth.json").write_text(json.dumps({"tokens": {"id_token": f"h.{claims}.s"}}))
+        (home / ".codex-fresh").mkdir()
+        (home / ".codex-fresh" / "config.toml").write_text("")
+        (home / ".codex-junk").mkdir()
         with mock.patch.object(rook_link.shutil, "which", return_value=None):
             list_accounts = rook_link.CodeAgentAccounts.discover(home)
         self.assertEqual(
@@ -489,6 +502,8 @@ class CodeAgentAccountsTest(unittest.TestCase):
                 ("claude", "", "me@example.com", True, True),
                 ("claude", "~/.claude-work", "work@example.com", True, True),
                 ("codex", "", "", False, True),
+                ("codex", "~/.codex-fresh", "", False, False),
+                ("codex", "~/.codex-team", "team@example.com", False, True),
             ],
         )
 
