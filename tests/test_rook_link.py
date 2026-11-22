@@ -449,3 +449,38 @@ class RookLinkTest(QueueAndSendTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodeAgentAccountsTest(unittest.TestCase):
+    """The code agent accounts a rook reports: Claude Code's own and each `~/.claude-<name>` holding a
+    sign-in, and Codex's, each with who it is signed in as."""
+
+    def test_each_account_is_found_with_who_it_is_signed_in_as(self) -> None:
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "me@example.com"}}))
+        (home / ".claude-work").mkdir()
+        (home / ".claude-work" / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "work@example.com"}}))
+        (home / ".claude-empty").mkdir()
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "claude").write_text("")
+        (home / ".codex").mkdir()
+        (home / ".codex" / "auth.json").write_text("{}")
+        with mock.patch.object(rook_link.shutil, "which", return_value=None):
+            list_accounts = rook_link.CodeAgentAccounts.discover(home)
+        self.assertEqual(
+            [(account["harness"], account["account"], account["email"], account["installed"], account["logged_in"]) for account in list_accounts],
+            [
+                ("claude", "", "me@example.com", True, True),
+                ("claude", "~/.claude-work", "work@example.com", True, True),
+                ("codex", "", "", False, True),
+            ],
+        )
+
+    def test_a_machine_without_claude_still_reports_its_own_account_signed_out(self) -> None:
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        with mock.patch.object(rook_link.shutil, "which", return_value=None):
+            self.assertEqual(rook_link.CodeAgentAccounts.discover(home), [
+                {"harness": "claude", "account": "", "email": "", "installed": False, "logged_in": False},
+            ])

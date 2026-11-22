@@ -8,6 +8,10 @@ rook link prompts off        # stop prompts reaching agents here; `on` again to 
 rook message <agent> <text>  # send another agent a message, as the agent in this pane
 ```
 
+## Accounts
+
+`rook-link` tells roost the code agent accounts on its machine as it connects, and again whenever they change, looking every two minutes (`CodeAgentAccounts`): Claude Code's own, with its state in `~/.claude.json`, and each folder `~/.claude-<name>` holding a `.claude.json` of its own, the configuration folder a session takes with `CLAUDE_CONFIG_DIR`; and Codex's, signed in once `~/.codex/auth.json` exists. Each is told with who it is signed in as, from its own files, and whether its harness is installed. Rookery shows them on the host's page.
+
 ## How text reaches an agent
 
 An agent is a session, and rook notes the tmux pane each session starts in. A delivery for an agent:

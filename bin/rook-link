@@ -6,6 +6,7 @@ import json
 import os
 import pwd
 import shlex
+import shutil
 import signal
 import socket
 import ssl
@@ -138,6 +139,69 @@ class PaneTyper:
         if completed.returncode != 0:
             raise RookLinkError(f"tmux {list_arguments[0]}: {completed.stderr.strip() or 'failed'}")
         return completed.stdout
+
+
+class CodeAgentAccounts:
+    """The code agent accounts on this machine, as roost shows them: Claude Code's own and each folder
+    `~/.claude-<name>` that holds a sign-in of its own, and Codex's; each with who it is signed in as, as
+    the account's own files say, and whether its harness is installed."""
+
+    ACCOUNTS_CLAUDE = "claude"
+    ACCOUNTS_CODEX = "codex"
+    ACCOUNTS_CLAUDE_STATE = ".claude.json"
+    ACCOUNTS_CLAUDE_FOLDERS = ".claude-*"
+    ACCOUNTS_CODEX_AUTH = Path(".codex") / "auth.json"
+
+    @classmethod
+    def discover(cls, home: Path) -> list[dict[str, object]]:
+        """Every code agent account under a home folder.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            each account's `harness`, its `account` folder (`~/...`, empty for the harness's own), the
+            `email` it is signed in as, and whether its harness is `installed` and it is `logged_in`
+        """
+        is_claude_installed = cls._is_installed(cls.ACCOUNTS_CLAUDE, home)
+        list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed)]
+        for folder in sorted(home.glob(cls.ACCOUNTS_CLAUDE_FOLDERS)):
+            state = folder / cls.ACCOUNTS_CLAUDE_STATE
+            if folder.is_dir() and state.exists():
+                list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed))
+        is_codex_installed = cls._is_installed(cls.ACCOUNTS_CODEX, home)
+        is_codex_signed_in = (home / cls.ACCOUNTS_CODEX_AUTH).exists()
+        if is_codex_installed or is_codex_signed_in:
+            list_accounts.append({
+                "harness": cls.ACCOUNTS_CODEX,
+                "account": "",
+                "email": "",
+                "installed": is_codex_installed,
+                "logged_in": is_codex_signed_in,
+            })
+        return list_accounts
+
+    @classmethod
+    def _claude_account(cls, state: Path, account: str, is_installed: bool) -> dict[str, object]:
+        email = ""
+        try:
+            map_state = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_state = {}
+        map_account = map_state.get("oauthAccount") if isinstance(map_state, dict) else None
+        if isinstance(map_account, dict) and isinstance(map_account.get("emailAddress"), str):
+            email = map_account["emailAddress"]
+        return {
+            "harness": cls.ACCOUNTS_CLAUDE,
+            "account": account,
+            "email": email,
+            "installed": is_installed,
+            "logged_in": bool(email),
+        }
+
+    @staticmethod
+    def _is_installed(harness: str, home: Path) -> bool:
+        return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
 
 
 class FolderTrust:
@@ -574,6 +638,7 @@ class RookLink:
     LINK_RETRY_MAX_SECONDS = 30.0
     LINK_ANSWER_TIMEOUT_SECONDS = 30.0
     LINK_PRUNE_EVERY_SECONDS = 3600.0
+    LINK_ACCOUNTS_EVERY_SECONDS = 120.0
 
     def __init__(self, desk: DeliveryDesk) -> None:
         self._desk = desk
@@ -581,6 +646,8 @@ class RookLink:
         self._ref_count = 0
         self._connect_stamp = 0.0
         self._pruned_at = 0.0
+        self._accounts_checked_at = 0.0
+        self._list_accounts: list[dict[str, object]] = []
 
     def stop(self) -> None:
         """Leave the link at the next tick."""
@@ -624,6 +691,7 @@ class RookLink:
                     "arch": os.uname().machine,
                 },
                 "accepts_prompts": rook_client.RookConfig.accepts_prompts(),
+                "accounts": self._reported_accounts(),
             }))
             map_welcome = self._receive(websocket, self.LINK_ANSWER_TIMEOUT_SECONDS)
             if map_welcome.get("type") != "welcome":
@@ -666,6 +734,27 @@ class RookLink:
         if time.time() - self._pruned_at > self.LINK_PRUNE_EVERY_SECONDS:
             self._desk.prune()
             self._pruned_at = time.time()
+        if time.time() - self._accounts_checked_at > self.LINK_ACCOUNTS_EVERY_SECONDS:
+            self.report_accounts_if_changed()
+
+    def report_accounts_if_changed(self) -> None:
+        """Tell roost the code agent accounts on this machine again, if they changed since last told."""
+        self._accounts_checked_at = time.time()
+        list_accounts = CodeAgentAccounts.discover(Path.home())
+        if list_accounts == self._list_accounts:
+            return
+        self._list_accounts = list_accounts
+        rook_client.EventQueue.append([{
+            "actor": {"kind": "rook", "id": rook_client.RookConfig.name()},
+            "verb": "accounts",
+            "detail": {"accounts": list_accounts},
+        }])
+
+    def _reported_accounts(self) -> list[dict[str, object]]:
+        """The accounts told in the link's hello, remembered so a later change alone is told again."""
+        self._list_accounts = CodeAgentAccounts.discover(Path.home())
+        self._accounts_checked_at = time.time()
+        return self._list_accounts
 
     def _send_events(self, websocket: ClientConnection, list_batch: list[object]) -> None:
         self._ref_count += 1
