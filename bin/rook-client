@@ -1298,6 +1298,12 @@ class ProposeCommands:
         spawn_parser.add_argument("--skill", action="append", default=[], help="a further skill to install; repeatable")
         spawn_parser.add_argument("--role", default="", help="who the new agent is to its teammates")
         spawn_parser.add_argument(
+            "--account",
+            default="",
+            help="for claude, the account it starts as, ~/.claude-<name>, among those the rook reports",
+        )
+        spawn_parser.add_argument("--model", default="", help="the model it starts with, as its harness names it")
+        spawn_parser.add_argument(
             "--team",
             action="append",
             default=[],
@@ -1387,6 +1393,15 @@ class ProposeCommands:
                 raise RookClientError(f"rook {args.rook} is offline; it cannot start a session now")
             if not args.cwd.startswith("/"):
                 raise RookClientError("--cwd must be an absolute path on the rook")
+            if args.account:
+                if args.harness != "claude":
+                    raise RookClientError("--account names one of Claude Code's accounts; codex starts as its own")
+                list_accounts = (rook.get("attributes") or {}).get("accounts") or []
+                if not any(map_account.get("account") == args.account for map_account in list_accounts):
+                    raise RookClientError(f"rook {args.rook} reports no account {args.account}")
+                proposal["account"] = args.account
+            if args.model:
+                proposal["model"] = args.model
             proposal.update({
                 "rook": args.rook,
                 "cwd": args.cwd,
@@ -1529,6 +1544,7 @@ class HostCommands:
             rook = map_host.get("rook")
             state = "no rook" if not rook else f"rook {rook}, {'online' if map_host.get('online') else 'offline'}"
             print(f"{map_host.get('alias')} ({map_host.get('address')}): {state}")
+            cls._print_accounts(map_host.get("accounts") or [])
             for map_workdir in map_host.get("workdirs") or []:
                 list_parts = [f"  workdir {map_workdir.get('name')}: {map_workdir.get('path')}, {map_workdir.get('harness')}"]
                 if map_workdir.get("is_parent"):
@@ -1539,12 +1555,30 @@ class HostCommands:
                     list_parts.append("skills " + " ".join(map_workdir["skills"]))
                 if map_workdir.get("role"):
                     list_parts.append(f"role {map_workdir['role']!r}")
+                if map_workdir.get("account"):
+                    list_parts.append(f"account {map_workdir['account']}")
+                if map_workdir.get("model"):
+                    list_parts.append(f"model {map_workdir['model']}")
                 for map_team in map_workdir.get("teams") or []:
                     list_parts.append(f"team {map_team.get('team')}" + (f":{map_team['duty']}" if map_team.get("duty") else ""))
                 print(", ".join(list_parts))
         for map_rook in map_hosts.get("rooks_without_host") or []:
             print(f"rook {map_rook.get('rook')} (no ssh host here): {'online' if map_rook.get('online') else 'offline'}")
+            cls._print_accounts(map_rook.get("accounts") or [])
         return 0
+
+    @staticmethod
+    def _print_accounts(list_accounts: list[dict[str, object]]) -> None:
+        """One line per code agent account a rook reports: its harness, folder and who it is signed in as."""
+        for map_account in list_accounts:
+            if not map_account.get("installed"):
+                continue
+            folder = map_account.get("account") or "its own"
+            if map_account.get("logged_in"):
+                who = f"signed in as {map_account['email']}" if map_account.get("email") else "signed in"
+            else:
+                who = "not signed in"
+            print(f"  account {map_account.get('harness')} {folder}: {who}")
 
 
 class MessageCommands:

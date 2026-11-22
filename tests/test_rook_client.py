@@ -425,6 +425,18 @@ class AgentCommandsTest(QueueAndSendTest):
             self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src/api"]), 1)
         self.assertIn("offline", stderr.getvalue())
 
+    def test_a_new_session_is_proposed_as_an_account_the_rook_reports(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected", "detail": {"accounts": [
+            {"harness": "claude", "account": "~/.claude-work", "email": "", "installed": True, "logged_in": True},
+        ]}}])
+        output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src", "--account", "~/.claude-work", "--model", "opus"])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual((proposal["account"], proposal["model"]), ("~/.claude-work", "opus"))
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--account", "~/.claude-home"]), 1)
+        self.assertIn("no account", stderr.getvalue())
+
     def test_a_playbook_is_proposed_for_a_running_agent_and_sent_directly_by_a_person(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
         stderr = io.StringIO()
