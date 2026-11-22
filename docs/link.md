@@ -20,7 +20,9 @@ An agent is a session, and rook notes the tmux pane each session starts in. A de
 |---|---|
 | idle, done, stopped on an error or a usage limit | pastes the text into its pane and presses Enter |
 | thinking, working, compacting, or waiting on an approval or a question | holds it in the agent's mailbox; the agent's Stop hook hands it over and keeps the agent going, or, if the agent stops without taking it, rook-link types it then |
-| ended, or its pane now runs another session | gives up, and says why |
+| ended, or its pane now runs another session | gives up, and says why; roost keeps it and hands it over again once the agent is heard from |
+
+Whether a session still runs is read from its pane's process tree: the harness running anywhere under the pane's shell (`PaneTyper.agent_presence`), not tmux's `pane_current_command`, which for a session rook started names the shell, as the harness runs in the shell's process group. A session whose state went unrecorded counts as idle while its harness runs. Every 30 seconds rook-link looks at each session still on record as live (`SessionWatch`) and, when its harness has left the pane, the pane died or was closed, or the pane runs another session, tells roost it `ended` with that reason; a session that ends through its own SessionEnd hook is not watched after. A subagent's end leaves its parent's recorded state alone. A delivery roost hands over again after it failed carries a higher `detail.attempt`, and rook-link takes it afresh rather than repeat the failure.
 
 Two deliveries never land in one prompt: after typing one, rook-link waits for the agent to change state before typing the next. A message from another agent arrives with the sender's id and title, its team and thread, and the `rook message` line that answers it in that thread, or a note that no answer is wanted; a person's prompt arrives as written. Agents message only teammates; see [teams](teams.md).
 

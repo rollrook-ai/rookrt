@@ -33,6 +33,7 @@ class RecordingTyper:
         self.list_pressed: list[str] = []
         self.list_opened: list[tuple[str, str]] = []
         self.is_pane_running = False
+        self.presence_when_stopped = "exited"
 
     def press(self, agent_pane: object, key: str) -> None:
         self.list_pressed.append(key)
@@ -44,8 +45,11 @@ class RecordingTyper:
     def type(self, agent_pane: object, buffer_name: str, text: str) -> None:
         self.list_typed.append(text)
 
-    def runs_program(self, agent_pane: object) -> bool:
+    def runs_agent(self, agent_pane: object) -> bool:
         return self.is_pane_running
+
+    def agent_presence(self, agent_pane: object) -> str:
+        return rook_link.PaneTyper.TYPER_PRESENCE_RUNNING if self.is_pane_running else self.presence_when_stopped
 
     def current_path(self, agent_pane: object) -> str:
         return "/src/api"
@@ -365,6 +369,43 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertEqual(self.outcome("d-1")["status"], "delivered")
 
 
+class DeliveryRetryTest(AgentInPaneTest):
+    def test_a_delivery_tried_again_after_it_failed_is_taken_afresh(self) -> None:
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+        self.desk.mark_reported("d-1")
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+        self.desk.mark_reported("d-1")
+        self.start_session()
+        self.desk.accept({**self.delivery("d-1", "hello"), "detail": {"attempt": 1}})
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["hello"])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+
+
+class SessionWatchTest(AgentInPaneTest):
+    """A session that ended without its hook saying so, told to roost once, with why."""
+
+    def test_a_session_whose_agent_left_its_pane_is_told_ended_once(self) -> None:
+        self.start_session()
+        self.typer.is_pane_running = True
+        self.assertEqual(rook_link.SessionWatch.ended_sessions(self.typer), [])
+        self.typer.is_pane_running = False
+        [event] = rook_link.SessionWatch.ended_sessions(self.typer)
+        self.assertEqual((event["actor"]["id"], event["verb"]), (SESSION, "ended"))
+        self.assertIn("exited", event["detail"]["reason"])
+        self.assertIsNone(rook_client.AgentStateMemo.current(SESSION))
+        self.assertEqual(rook_link.SessionWatch.ended_sessions(self.typer), [])
+
+    def test_a_closed_pane_is_told_as_closed(self) -> None:
+        self.start_session()
+        self.typer.presence_when_stopped = rook_link.PaneTyper.TYPER_PRESENCE_GONE
+        [event] = rook_link.SessionWatch.ended_sessions(self.typer)
+        self.assertIn("closed", event["detail"]["reason"])
+
+
 @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
 class PaneTyperTest(unittest.TestCase):
     """Typing into a pane of a tmux server of the test's own, never the user's."""
@@ -396,11 +437,24 @@ class PaneTyperTest(unittest.TestCase):
         ).stdout
         self.assertGreaterEqual(screen.count("hello from rookery"), 2)
 
-    def test_a_pane_tells_a_program_from_its_shell(self) -> None:
-        agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=self.pane)
-        self.assertTrue(rook_link.PaneTyper().runs_program(agent_pane))
+    def test_a_pane_tells_whether_its_agent_still_runs_under_its_shell(self) -> None:
+        fake_claude = os.path.join(self._tmp, "claude")
+        with open(fake_claude, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nwhile :; do sleep 1; done\n")
+        os.chmod(fake_claude, 0o755)
+        agent_pane_id = subprocess.run(
+            [*self.tmux, "new-window", "-d", "-P", "-F", "#{pane_id}", f"sh -c '{fake_claude}; exec cat'"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        time.sleep(0.3)
+        agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=agent_pane_id)
+        self.assertTrue(rook_link.PaneTyper().runs_agent(agent_pane))
+        shell_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=self.pane)
+        self.assertFalse(rook_link.PaneTyper().runs_agent(shell_pane))
         gone_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane="%99")
-        self.assertFalse(rook_link.PaneTyper().runs_program(gone_pane))
+        self.assertFalse(rook_link.PaneTyper().runs_agent(gone_pane))
 
     def test_a_key_is_pressed_in_the_pane(self) -> None:
         agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=self.pane)
@@ -456,6 +510,7 @@ class RookLinkTest(QueueAndSendTest):
         with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
             self.hook(self.payload("SessionStart", cwd=str(self.home)))
         typer = RecordingTyper()
+        typer.is_pane_running = True
         link = rook_link.RookLink(rook_link.DeliveryDesk(typer))
         thread = threading.Thread(target=link.run_once, args=(rook_client.Connection.load(),), daemon=True)
         thread.start()

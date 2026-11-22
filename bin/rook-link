@@ -42,6 +42,10 @@ class PaneTyper:
     TYPER_SHELLS = frozenset({"bash", "zsh", "sh", "dash", "fish", "ksh", "tcsh", "csh"})
     TYPER_WINDOW_NAME = "rook"
     TYPER_FALLBACK_SHELL = "/bin/sh"
+    TYPER_PRESENCE_RUNNING = "running"
+    TYPER_PRESENCE_EXITED = "exited"
+    TYPER_PRESENCE_DEAD = "dead"
+    TYPER_PRESENCE_GONE = "gone"
 
     def press(self, agent_pane: "rook_client.AgentPane", key: str) -> None:
         """Press one key in a pane, as tmux names it (`Escape`, `1`).
@@ -87,24 +91,84 @@ class PaneTyper:
         """
         return self._tmux(agent_pane, ["display-message", "-p", "-t", agent_pane.pane, "#{pane_current_path}"]).strip()
 
-    def runs_program(self, agent_pane: "rook_client.AgentPane") -> bool:
-        """Whether the pane is still there and runs something other than its shell, as an agent does.
+    def runs_agent(self, agent_pane: "rook_client.AgentPane") -> bool:
+        """Whether the pane is still there and its harness still runs in it, anywhere under the pane's shell.
 
         Args:
             agent_pane: where the agent started
 
         Returns:
-            False when the pane is gone or back at its shell prompt
+            False when the pane is gone or dead, or nothing under it runs the harness
+        """
+        return self.agent_presence(agent_pane) == self.TYPER_PRESENCE_RUNNING
+
+    def agent_presence(self, agent_pane: "rook_client.AgentPane") -> str:
+        """How an agent's pane stands: its harness still running under the pane's shell, exited back to the
+        shell, the pane dead, or gone. The pane's current command does not tell: a session rook starts runs
+        in its shell's process group, which tmux names after the shell.
+
+        Args:
+            agent_pane: where the agent started
+
+        Returns:
+            one of the `TYPER_PRESENCE_*` values
         """
         try:
-            command = self._tmux(
+            pane_pid = self._tmux(
                 agent_pane,
-                ["display-message", "-p", "-t", agent_pane.pane, "#{?pane_dead,,#{pane_current_command}}"],
-            )
+                ["display-message", "-p", "-t", agent_pane.pane, "#{?pane_dead,dead,#{pane_pid}}"],
+            ).strip()
         except RookLinkError:
-            return False
-        program = command.strip().lstrip("-")
-        return bool(program) and program not in self.TYPER_SHELLS
+            return self.TYPER_PRESENCE_GONE
+        if pane_pid == "dead":
+            return self.TYPER_PRESENCE_DEAD
+        if not pane_pid.isdigit():
+            return self.TYPER_PRESENCE_GONE
+        if self.is_running_under(int(pane_pid), agent_pane.harness):
+            return self.TYPER_PRESENCE_RUNNING
+        return self.TYPER_PRESENCE_EXITED
+
+    @staticmethod
+    def is_running_under(root_pid: int, harness: str) -> bool:
+        """Whether a process or one of its descendants runs a harness, as its program or a script it runs.
+
+        Args:
+            root_pid: the process at the top
+            harness: `claude` or `codex`
+
+        Returns:
+            True when one of them runs it
+        """
+        try:
+            listing = subprocess.run(
+                ["ps", "-Ao", "pid=,ppid=,args="],
+                capture_output=True,
+                text=True,
+                timeout=PaneTyper.TYPER_TIMEOUT_SECONDS,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return True
+        map_children: dict[int, list[int]] = {}
+        map_args: dict[int, list[str]] = {}
+        for line in listing.splitlines():
+            list_fields = line.split(None, 2)
+            if len(list_fields) < 3 or not list_fields[0].isdigit() or not list_fields[1].isdigit():
+                continue
+            pid = int(list_fields[0])
+            map_children.setdefault(int(list_fields[1]), []).append(pid)
+            map_args[pid] = list_fields[2].split()[:2]
+        list_pending = [root_pid]
+        set_seen: set[int] = set()
+        while list_pending:
+            pid = list_pending.pop()
+            if pid in set_seen:
+                continue
+            set_seen.add(pid)
+            if any(os.path.basename(word).lstrip("-") == harness for word in map_args.get(pid, [])):
+                return True
+            list_pending.extend(map_children.get(pid, []))
+        return False
 
     def type(self, agent_pane: "rook_client.AgentPane", buffer_name: str, text: str) -> None:
         """Paste text into a pane and submit it.
@@ -263,6 +327,61 @@ class CodeAgentAccounts:
     @staticmethod
     def _is_installed(harness: str, home: Path) -> bool:
         return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
+
+
+class SessionWatch:
+    """Notices a session that ended without saying so, its harness gone from its pane, the pane dead or
+    closed, or the pane taken by another session, and tells roost it ended and why. A session that ends as
+    it should says so through its own hook, and is not watched after."""
+
+    WATCH_REASONS = {
+        PaneTyper.TYPER_PRESENCE_EXITED: "its process exited, leaving its pane at the shell",
+        PaneTyper.TYPER_PRESENCE_DEAD: "its pane died",
+        PaneTyper.TYPER_PRESENCE_GONE: "its pane was closed",
+    }
+
+    @staticmethod
+    def ended_sessions(typer: PaneTyper) -> list[dict[str, object]]:
+        """The `ended` events of the sessions still on record as live whose agent no longer runs, each with
+        why; their state is forgotten, so each is told once.
+
+        Args:
+            typer: what looks into the panes
+
+        Returns:
+            the events to send
+        """
+        directory = rook_client.RookPaths.agent_panes_dir()
+        if not directory.is_dir():
+            return []
+        list_events: list[dict[str, object]] = []
+        for path in directory.iterdir():
+            if path.name.startswith("pane-"):
+                continue
+            try:
+                map_record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            session_id = str(map_record.get("session_id") or "")
+            if not session_id or rook_client.AgentStateMemo.current(session_id) is None:
+                continue
+            agent_pane = rook_client.AgentPane.of(session_id)
+            if agent_pane is None:
+                continue
+            if not agent_pane.is_current():
+                reason = "its pane runs another session now"
+            else:
+                reason = SessionWatch.WATCH_REASONS.get(typer.agent_presence(agent_pane), "")
+            if not reason:
+                continue
+            rook_client.AgentStateMemo.forget(session_id)
+            list_events.append({
+                "actor": {"kind": "agent", "id": session_id},
+                "verb": "ended",
+                "at": rook_client.HookEventMapper.now(),
+                "detail": {"reason": reason},
+            })
+        return list_events
 
 
 class RookSignIn:
@@ -479,15 +598,21 @@ class DeliveryDesk:
         self._map_signins: dict[str, RookSignIn] = {}
         self.is_accounts_stale = False
 
+    @property
+    def typer(self) -> PaneTyper:
+        """What types into and looks into the agents' panes."""
+        return self._typer
+
     def accept(self, map_delivery: dict[str, object]) -> None:
         """Take a delivery the server handed over; one already held keeps its own state, and is reported
-        again so a server that lost the outcome learns it."""
+        again so a server that lost the outcome learns it, unless the server tries it again after it failed."""
         path = self._path(str(map_delivery["id"]))
         if path.exists():
             map_record = json.loads(path.read_text(encoding="utf-8"))
-            map_record["is_reported"] = map_record["status"] == self.DESK_OPEN
-            self._save(map_record)
-            return
+            if self._attempt(map_delivery) <= self._attempt(map_record["delivery"]):
+                map_record["is_reported"] = map_record["status"] == self.DESK_OPEN
+                self._save(map_record)
+                return
         self._save({
             "delivery": map_delivery,
             "status": self.DESK_OPEN,
@@ -496,6 +621,14 @@ class DeliveryDesk:
             "is_reported": True,
             "updated_at": time.time(),
         })
+
+    @staticmethod
+    def _attempt(map_delivery: dict[str, object]) -> int:
+        """How many times roost handed the delivery over before, which it counts up each time it tries a
+        delivery that could not reach its agent again."""
+        map_detail = map_delivery.get("detail") or {}
+        attempt = map_detail.get("attempt") if isinstance(map_detail, dict) else 0
+        return attempt if isinstance(attempt, int) else 0
 
     def process(self, accepts_prompts: bool) -> None:
         """Move every open delivery on: type it, hold it in the mailbox, or give it up."""
@@ -603,7 +736,7 @@ class DeliveryDesk:
             return
         state = rook_client.AgentStateMemo.current(session_id)
         if state is None:
-            if not self._typer.runs_program(agent_pane):
+            if not self._typer.runs_agent(agent_pane):
                 rook_client.Mailbox.withdraw(session_id, delivery_id)
                 self._finish(map_record, "failed", "the session has ended")
                 return
@@ -635,7 +768,7 @@ class DeliveryDesk:
         if state in self.DESK_READY_STATES:
             self._finish(map_record, "delivered", f"nothing to interrupt: the agent is {state}")
             return
-        if state is None and not self._typer.runs_program(agent_pane):
+        if state is None and not self._typer.runs_agent(agent_pane):
             self._finish(map_record, "failed", "the session has ended")
             return
         try:
@@ -884,6 +1017,7 @@ class RookLink:
     LINK_ANSWER_TIMEOUT_SECONDS = 30.0
     LINK_PRUNE_EVERY_SECONDS = 3600.0
     LINK_ACCOUNTS_EVERY_SECONDS = 120.0
+    LINK_SESSIONS_EVERY_SECONDS = 30.0
 
     def __init__(self, desk: DeliveryDesk) -> None:
         self._desk = desk
@@ -892,6 +1026,7 @@ class RookLink:
         self._connect_stamp = 0.0
         self._pruned_at = 0.0
         self._accounts_checked_at = 0.0
+        self._sessions_checked_at = 0.0
         self._list_accounts: list[dict[str, object]] = []
 
     def stop(self) -> None:
@@ -979,6 +1114,11 @@ class RookLink:
         if time.time() - self._pruned_at > self.LINK_PRUNE_EVERY_SECONDS:
             self._desk.prune()
             self._pruned_at = time.time()
+        if time.time() - self._sessions_checked_at > self.LINK_SESSIONS_EVERY_SECONDS:
+            self._sessions_checked_at = time.time()
+            list_ended = SessionWatch.ended_sessions(self._desk.typer)
+            if list_ended:
+                rook_client.EventQueue.append(list_ended)
         if self._desk.is_accounts_stale or time.time() - self._accounts_checked_at > self.LINK_ACCOUNTS_EVERY_SECONDS:
             self._desk.is_accounts_stale = False
             self.report_accounts_if_changed()
