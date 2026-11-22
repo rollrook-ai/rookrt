@@ -958,7 +958,12 @@ class TranscriptLines:
     @classmethod
     def _claude(cls, map_line: dict[str, object]) -> list[str]:
         role = map_line.get("type")
-        if role not in ("user", "assistant") or map_line.get("isSidechain") or map_line.get("isMeta"):
+        if (
+            role not in ("user", "assistant")
+            or map_line.get("isSidechain")
+            or map_line.get("parent_tool_use_id")
+            or map_line.get("isMeta")
+        ):
             return []
         message = map_line.get("message")
         content = message.get("content") if isinstance(message, dict) else None
