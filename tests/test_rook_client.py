@@ -35,6 +35,7 @@ class RookHomeTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.home = Path(self._tmp.name)
         patcher = mock.patch.dict(os.environ, {
+            "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / "config"),
             "XDG_STATE_HOME": str(self.home / "state"),
             "CLAUDE_CONFIG_DIR": str(self.home / "claude"),
