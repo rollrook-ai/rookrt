@@ -1378,6 +1378,11 @@ class ProposeCommands:
         )
         spawn_parser.add_argument("--model", default="", help="the model it starts with, as its harness names it")
         spawn_parser.add_argument(
+            "--debug",
+            action="store_true",
+            help="start it under rook-gdb, its playbook's program stopping at breakpoints; needs --playbook",
+        )
+        spawn_parser.add_argument(
             "--team",
             action="append",
             default=[],
@@ -1500,6 +1505,10 @@ class ProposeCommands:
                 proposal["account"] = args.account
             if args.model:
                 proposal["model"] = args.model
+            if args.debug:
+                if not args.playbook:
+                    raise RookClientError("--debug debugs a playbook's program; name it with --playbook")
+                proposal["debug"] = True
             proposal.update({
                 "rook": args.rook,
                 "cwd": args.cwd,

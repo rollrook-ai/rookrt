@@ -480,6 +480,9 @@ class AgentCommandsTest(QueueAndSendTest):
         with mock.patch.object(sys, "stderr", stderr):
             self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--account", "~/.claude-home"]), 1)
         self.assertIn("no claude account", stderr.getvalue())
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--debug"]), 1)
+        self.assertIn("--playbook", stderr.getvalue())
 
     def test_a_playbook_is_proposed_for_a_running_agent_and_sent_directly_by_a_person(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
