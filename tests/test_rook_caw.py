@@ -27,7 +27,7 @@ def load_rook_caw() -> object:
 rook_caw = load_rook_caw()
 
 ISSUES = '''
-rule "be brief"
+rule "be brief, and leave \\\\cite\\{\\} empty"
 task fix
   let issues = ask list "Which issues are open?"
   for issue in issues
@@ -73,7 +73,7 @@ class CawRunTest(RookHomeTest):
         self.assertEqual(run.map_state["status"], "done")
         self.assertEqual(self.trace_kinds()[:4], ["started", "asked", "answered", "set"])
         self.assertIn("finished", self.trace_kinds())
-        self.assertEqual(run.rules, ["be brief"])
+        self.assertEqual(run.rules, ["be brief, and leave \\cite{} empty"])
 
     def test_a_question_left_unanswered_is_asked_again_then_given_up(self) -> None:
         run = self.run_of('task t\n  if ask "Ready?"\n    do "Go."\nstart t\n')
@@ -213,7 +213,7 @@ class CawHookTest(RookHomeTest):
 
     def test_the_rules_come_with_a_prompt_and_the_steps_with_each_stop(self) -> None:
         output = json.loads(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))
-        self.assertIn("- be brief", output["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("- be brief, and leave \\cite{} empty", output["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "again"}), "")
         output = json.loads(self.hook({"hook_event_name": "SessionStart", "source": "compact"}))
         self.assertIn("- be brief", output["hookSpecificOutput"]["additionalContext"])

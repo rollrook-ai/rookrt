@@ -136,8 +136,8 @@ class CawRun:
 
     @property
     def rules(self) -> list[str]:
-        """The program's standing rules."""
-        return [str(rule["text"]) for rule in self.map_state["program"].get("rules") or []]
+        """The program's standing rules, as the agent reads them."""
+        return [self._interpolate(str(rule["text"])) for rule in self.map_state["program"].get("rules") or []]
 
     def note_tool(self, tool_name: str, map_input: dict[str, object]) -> None:
         """Queue the handlers a tool call the agent made sets off: an edit of a file, a command run.
