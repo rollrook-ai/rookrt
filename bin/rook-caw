@@ -267,7 +267,7 @@ class CawRun:
                     return self._ask_pending_if_any()
                 continue
             statement = body[frame["index"]]
-            if self._is_breakpoint(statement):
+            if self._is_breakpoint(frame, statement):
                 self.map_state["status"] = "paused"
                 self.trace("paused", statement["line"], {"at": statement["kind"]})
                 return None
@@ -552,11 +552,16 @@ class CawRun:
             if frame["kind"] in ("call", "handler"):
                 return
 
-    def _is_breakpoint(self, statement: dict[str, object]) -> bool:
+    def _is_breakpoint(self, frame: dict[str, object], statement: dict[str, object]) -> bool:
+        """Whether the run stops before a statement: under the debugger, at a breakpoint or while stepping,
+        unless the run already stopped there and went on, as it comes back to a statement that asked."""
         if self.map_state["mode"] != self.RUN_MODE_DEBUG:
+            return False
+        if frame.get("passed") == frame["index"]:
             return False
         if self.map_state.get("is_resuming"):
             self.map_state["is_resuming"] = False
+            frame["passed"] = frame["index"]
             return False
         if self.map_state.get("is_stepping"):
             return True
@@ -779,8 +784,8 @@ class CawDebugger:
             if map_state["status"] == "paused":
                 map_state["status"] = "running"
                 map_state["is_resuming"] = True
+                run.trace("resumed", 0, {"by": command})
                 instruction = run.next_step() or ""
-            run.trace("resumed", 0, {"by": command})
         elif command == "set":
             if len(list_args) != 2 or not list_args[0]:
                 raise CawError("set takes a name and a JSON value")

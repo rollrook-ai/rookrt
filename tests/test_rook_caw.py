@@ -156,6 +156,15 @@ class CawDebuggerTest(RookHomeTest):
         self.assertIsNone(self.run.next_step())
         self.assertEqual(self.run.map_state["status"], "done")
 
+    def test_a_statement_that_asks_stops_at_its_breakpoint_once(self) -> None:
+        program = CawProgram.parse('task t\n  if ask "Ready?"\n    do "Go."\nstart t\n')
+        self.run = rook_caw.CawRun.start(SESSION, "pb", program, self.project, "debug")
+        self.command("break", "2")
+        self.assertIsNone(self.run.next_step())
+        self.assertIn("Ready?", self.command("continue")["instruction"])
+        self.run.answer({"value": True, "why": "yes"})
+        self.assertIn("Go.", self.run.next_step())
+
     def test_a_run_in_use_mode_refuses_the_debugger_but_shows_itself(self) -> None:
         self.run.map_state["mode"] = "use"
         self.assertEqual(self.command("inspect")["state"]["mode"], "use")
