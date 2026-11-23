@@ -482,6 +482,21 @@ class AgentCommandsTest(QueueAndSendTest):
             self.assertEqual(rook_client.main(["propose", "spawn", "nowhere", "--cwd", "/src/api"]), 1)
         self.assertIn("no rook nowhere", stderr.getvalue())
 
+    def test_rook_is_proposed_for_a_host_without_one_online(self) -> None:
+        (self.home / "config" / "rook" / "hosts.json").write_text(json.dumps({
+            "hosts": [
+                {"alias": "hacc", "address": "xacchead", "rook": None, "online": False, "workdirs": []},
+                {"alias": "b300", "address": "47.0.0.1", "rook": "alibaba-b300-0", "online": True, "workdirs": []},
+            ],
+        }))
+        proposal = json.loads(self.run_client(["propose", "install-rook", "hacc"]).splitlines()[0])["proposal"]
+        self.assertEqual((proposal["action"], proposal["host"], proposal["rook"]), ("install_rook", "hacc", "hacc"))
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "install-rook", "b300"]), 1)
+            self.assertEqual(rook_client.main(["propose", "install-rook", "hacc", "--name", "bad name"]), 1)
+        self.assertIn("already", stderr.getvalue())
+
     def test_a_parent_workdir_is_proposed_for_a_host_rookery_knows(self) -> None:
         (self.home / "config" / "rook" / "hosts.json").write_text(json.dumps({
             "hosts": [{"alias": "b300", "address": "47.0.0.1", "rook": "alibaba-b300-0", "online": True, "workdirs": []}],

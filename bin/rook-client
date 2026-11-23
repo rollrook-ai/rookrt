@@ -1402,6 +1402,12 @@ class ProposeCommands:
             help="a parent: each agent started in it gets a new directory of its own, <path>/<MMDD-name>",
         )
         workdir_parser.add_argument("--harness", choices=ProposeCommands.PROPOSE_HARNESSES, default="claude")
+        install_parser = commands.add_parser(
+            "install-rook",
+            help="propose setting rook up on one of the user's hosts, which Rookery does over ssh with the user's roost token",
+        )
+        install_parser.add_argument("host", help="the host's alias, as rook-client host list names it")
+        install_parser.add_argument("--name", default="", help="the name its rook goes by on roost; the host's alias by default")
         for subparser in commands.choices.values():
             subparser.add_argument("--as-agent", help="accepted for symmetry; a proposal changes nothing, so it is logged as no one's")
 
@@ -1415,7 +1421,10 @@ class ProposeCommands:
         Raises:
             RookClientError: if the agent or the rook cannot take it
         """
-        action = {"create-team": "create_team", "workdir": "add_workdir"}.get(args.action, args.action)
+        action = {"create-team": "create_team", "workdir": "add_workdir", "install-rook": "install_rook"}.get(
+            args.action,
+            args.action,
+        )
         proposal: dict[str, object] = {"id": "p-" + secrets.token_hex(cls.PROPOSE_ID_BYTES), "action": action}
         if args.action == "create-team":
             if not re.match(r"^[a-z0-9][a-z0-9-]{0,62}$", args.team):
@@ -1456,6 +1465,20 @@ class ProposeCommands:
                 "agent_title": f"{name} on {map_host.get('alias') or args.host}",
                 "text": "",
                 "payload": {"name": name},
+            })
+        elif args.action == "install-rook":
+            map_host = HostCommands.host(args.host)
+            alias = str(map_host.get("alias") or args.host)
+            name = args.name.strip() or alias
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", name):
+                raise RookClientError(f"not a name a rook goes by: {name!r}")
+            if map_host.get("rook") and map_host.get("online"):
+                raise RookClientError(f"{alias} runs rook {map_host['rook']} already, and it is online")
+            proposal.update({
+                "host": alias,
+                "rook": name,
+                "agent_title": f"rook {name} on {alias}",
+                "text": "",
             })
         elif args.action == "spawn":
             args.rook = cls._rook_name(connection, args.rook)
