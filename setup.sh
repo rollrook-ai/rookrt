@@ -556,6 +556,24 @@ fi
 
 ROOK_LINK_LABEL="io.github.zobinhuang.rookery.rook-link"
 ROOK_LINK_LOG="$HOME/.local/state/rook/link.log"
+# A user cron keeps rook-link up where no service manager can keep it past
+# logout or a reboot: at boot, and every two minutes, it starts rook-link,
+# which leaves at once when one already runs. Its lines carry a marker, so
+# a re-run replaces them.
+_rook_cron_keeper() {
+  command -v crontab >/dev/null 2>&1 || return 1
+  ROOK_CRON_MARK="# rook-link keeper"
+  ROOK_CRON_RUN="$ROOK_VENV/bin/python $HOME/.local/bin/rook-link run >> $ROOK_LINK_LOG 2>&1"
+  ROOK_CRON_KEPT="$(crontab -l 2>/dev/null | grep -v "$ROOK_CRON_MARK")"
+  { [ -n "$ROOK_CRON_KEPT" ] && printf '%s\n' "$ROOK_CRON_KEPT"
+    echo "@reboot $ROOK_CRON_RUN $ROOK_CRON_MARK"
+    echo "*/2 * * * * $ROOK_CRON_RUN $ROOK_CRON_MARK"
+  } | crontab - || return 1
+  mkdir -p "$(dirname "$ROOK_LINK_LOG")"
+  nohup "$ROOK_VENV/bin/python" "$HOME/.local/bin/rook-link" run >> "$ROOK_LINK_LOG" 2>&1 < /dev/null &
+  info "Started rook-link, kept up by your crontab at boot and every two minutes"
+}
+
 if [ "$ROOK_LINK_READY" -eq 0 ]; then
   :
 elif [ "$ROOK_DO_SERVICE" -eq 0 ]; then
@@ -615,19 +633,25 @@ WantedBy=default.target
 UNIT
   # By its full path: the user manager looks for units under the home it
   # knows, which is not $HOME where a machine moves home elsewhere.
-  if systemctl --user daemon-reload &&
+  loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
+  if loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q "=yes" &&
+    systemctl --user daemon-reload &&
     systemctl --user enable "$ROOK_LINK_UNIT_DIR/rook-link.service" >/dev/null 2>&1 &&
     systemctl --user restart rook-link.service; then
-    loginctl enable-linger "$(id -un)" >/dev/null 2>&1 ||
-      warn "Could not enable lingering; rook-link stops when you log out."
     info "Started systemd user unit rook-link.service"
   else
-    warn "Could not start rook-link as a systemd user unit; start it by hand:"
-    warn "  nohup $ROOK_VENV/bin/python $HOME/.local/bin/rook-link run >> $ROOK_LINK_LOG 2>&1 &"
+    # Without lingering the user manager, and the unit with it, stops at logout.
+    systemctl --user disable --now rook-link.service >/dev/null 2>&1 || true
+    _rook_cron_keeper || {
+      warn "Could not keep rook-link up past logout; start it by hand:"
+      warn "  nohup $ROOK_VENV/bin/python $HOME/.local/bin/rook-link run >> $ROOK_LINK_LOG 2>&1 &"
+    }
   fi
 else
-  warn "No launchd or systemd; start the link by hand:"
-  warn "  nohup $ROOK_VENV/bin/python $HOME/.local/bin/rook-link run >> $ROOK_LINK_LOG 2>&1 &"
+  _rook_cron_keeper || {
+    warn "No launchd, systemd or cron; start the link by hand:"
+    warn "  nohup $ROOK_VENV/bin/python $HOME/.local/bin/rook-link run >> $ROOK_LINK_LOG 2>&1 &"
+  }
 fi
 
 # ─── 6. hot reload ───────────────────────────────────────────────────
