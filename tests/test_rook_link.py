@@ -299,7 +299,7 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": "/no-such-root-dir/x", "harness": "claude"}))
         self.desk.accept(self.delivery("d-333", "", kind="spawn", options={"cwd": fresh, "harness": "claude"}))
         self.desk.process(accepts_prompts=True)
-        self.assertEqual(self.typer.list_opened, [(directory, "claude 'fix the flaky test'"), (fresh, "claude")])
+        self.assertEqual(self.typer.list_opened, [(directory, "claude -- 'fix the flaky test'"), (fresh, "claude")])
         self.assertEqual(self.outcome("d-1")["status"], "delivered")
         self.assertEqual(self.outcome("d-22")["status"], "failed")
         self.assertIn("cannot create", self.outcome("d-22")["reason"])
@@ -318,7 +318,7 @@ class DeliveryDeskTest(AgentInPaneTest):
         config_dir = os.path.expanduser("~/.claude-work")
         hooks = str(Path.home() / ".local/bin/rook-hooks")
         self.assertEqual(self.typer.list_opened, [
-            (directory, f"CLAUDE_CONFIG_DIR={config_dir} {hooks} install >/dev/null 2>&1; CLAUDE_CONFIG_DIR={config_dir} claude --model opus hi"),
+            (directory, f"CLAUDE_CONFIG_DIR={config_dir} {hooks} install >/dev/null 2>&1; CLAUDE_CONFIG_DIR={config_dir} claude --model opus -- hi"),
             (directory, "codex -m gpt-5.5"),
             (directory, f"CODEX_HOME={codex_home} {hooks} install >/dev/null 2>&1; CODEX_HOME={codex_home} codex"),
         ])
@@ -428,7 +428,7 @@ class SessionResumeTest(AgentInPaneTest):
         self.assertEqual(len(list_lines), 1)
         [(cwd, command)] = self.typer.list_opened
         self.assertEqual(cwd, directory)
-        self.assertTrue(command.startswith(f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'} claude --resume {SESSION} "))
+        self.assertTrue(command.startswith(f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'} claude --resume {SESSION} -- "))
         self.assertIn("restarted", command)
         self.assertEqual(self.typer.list_window_places, [("zhuobin-dev", "xplain")])
         self.assertEqual(rook_client.AgentPane.of(SESSION).pane, "%9")
@@ -453,7 +453,7 @@ class SessionResumeTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-1", "", kind="resume", options={"prompt": "carry on"}))
         self.desk.process(accepts_prompts=True)
         self.assertEqual(self.outcome("d-1")["status"], "delivered")
-        self.assertTrue(self.typer.list_opened[0][1].endswith(f"claude --resume {SESSION} 'carry on'"))
+        self.assertTrue(self.typer.list_opened[0][1].endswith(f"claude --resume {SESSION} -- 'carry on'"))
         self.typer.is_pane_running = True
         self.desk.accept(self.delivery("d-22", "", kind="resume"))
         self.desk.process(accepts_prompts=True)

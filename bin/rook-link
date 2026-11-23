@@ -548,7 +548,7 @@ class SessionResume:
         list_parts = [f"{name}={shlex.quote(folder)}" for name, folder in sorted(agent_pane.map_account_env.items())]
         list_parts += [*list_words, shlex.quote(agent_pane.session_id)]
         if prompt:
-            list_parts.append(shlex.quote(prompt))
+            list_parts += [DeliveryDesk.DESK_END_OF_OPTIONS, shlex.quote(prompt)]
         return " ".join(list_parts)
 
     @classmethod
@@ -903,6 +903,8 @@ class DeliveryDesk:
     DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
     DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
     DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
+    """What ends a harness's options, so a first prompt that starts with a dash is read as text."""
+    DESK_END_OF_OPTIONS = "--"
     """How much of a failed playbook load's error the server is told."""
     DESK_ERROR_TAIL_CHARS = 300
 
@@ -1222,7 +1224,7 @@ class DeliveryDesk:
         if model:
             list_words += [self.DESK_MODEL_FLAGS[harness], shlex.quote(model)]
         if prompt:
-            list_words.append(shlex.quote(prompt))
+            list_words += [self.DESK_END_OF_OPTIONS, shlex.quote(prompt)]
         command = " ".join(list_words)
         launch_id = str(map_options.get("launch") or "")
         if launch_id:
