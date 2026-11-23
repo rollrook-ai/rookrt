@@ -50,11 +50,29 @@ rule """
 |---|---|
 | `rule <text>` | a standing rule, told to the agent once a session, as it starts or at its first prompt, and again whenever it starts over, as after its context is compacted |
 | `on <event> [<pattern>] [if <condition>]` | a handler: when the event happens, and the condition holds, its body runs |
-| `task <name>` | a procedure, run by `start`, by `run` from another block, or by the user |
-| `start <name>` | the task run as the playbook is loaded into a session; at most one |
+| `task <name>` | a procedure, run by `start`, by `run` from another block, or by the user; it may hold rules and tasks of its own (below) |
+| `start <name>` | the task, at the top level, run as the playbook is loaded into a session; at most one |
 | `let <name> = <text or list>` | a constant every block can read |
 
 A name is letters, digits, `_` and `-`, starting with a letter or `_`.
+
+### Rules and tasks inside a task
+
+A task's body may begin, or carry anywhere at its first level, `rule` and `task` statements of its own. They are not steps: the task's statements run in order around them.
+
+```
+task release
+  rule "Never tag on a dirty tree."
+  task check
+    rule "Run the slow tests too."
+    do "Run every test."
+  run check
+  do "Tag the release."
+```
+
+A rule inside a task is in force from the moment the task starts until it ends, however it ends, the tasks it runs and the handlers that fire meanwhile included. rook tells the agent as the task starts, with its first step, and again as it ends that the rule no longer applies; after the agent's context is compacted it is told the program's rules and those of every task still running.
+
+A task inside a task is seen only inside the task around it. `run <name>` looks for the name in the innermost task around the statement first, then each task around that, then the top level, and runs the first it finds; roost refuses a `run` that finds none, a task inside a task named as one already seen there, and a `rule` or a `task` inside an `if`, a loop, a handler or a defer. `start` names a task at the top level. A task needs at least one statement besides its rules and tasks.
 
 ### Events
 
@@ -77,9 +95,34 @@ A handler's body runs between the agent's turns, never inside one. While a task 
 | `if <condition>` / `elif <condition>` / `else` | runs the first body whose condition holds |
 | `for <name> in <list>` | runs its body once for each item, the item in `<name>` |
 | `while <condition> [max <n>]` | runs its body while the condition holds, at most `n` times (100 when not given) |
-| `run <task>` | runs a task, then comes back |
+| `run <task>` | runs the nearest task of that name seen from here (above), then comes back |
 | `break` / `continue` | leaves the innermost loop, or goes on to its next round |
 | `stop` | ends the task, or the handler, it is in |
+| `fail <text>` | ends the task, or the handler, it is in as failed, the text the reason |
+| `defer <do or run>`, or `defer` and a block | runs that as the task, or the handler, it is in ends (below) |
+
+### Defer and fail
+
+A task or a handler ends in one of four ways: its statements run out, `stop`, `fail <text>`, or an error as it runs (a variable not set, `for` over what is not a list, a question unanswered three turns over). Its `error` is the reason: empty when it ran out or stopped, the text for `fail`, what went wrong for an error.
+
+```
+task release
+  defer do "Delete the branch tmp-release."
+  defer
+    if error
+      do "Tell the user the release failed: {error}"
+  do "Cut tmp-release and build it."
+  if not ask "Do the tests pass?"
+    fail "the tests failed"
+  do "Tag the release."
+
+task main
+  run release
+  if error
+    do "Write up what failed in release.md."
+```
+
+A `defer` reached as the task runs is kept with the task; one in a branch not taken is never kept. As the task ends, however it ends, its defers run, the one kept last first, each able to read the task's variables and `error`. A defer that fails or errs is left for the next one. Then the one that ran the task goes on from the statement after its `run`, with `error` set to the task's: a task that fails ends only itself. `error` is empty until a task fails or one it runs does. A defer holds no `defer`, `fail`, `stop`, `break` or `continue`.
 
 ### Values
 
@@ -93,7 +136,7 @@ A handler's body runs between the agent's turns, never inside one. While a task 
 | `sh <command>` | a command rook runs in the project, without the agent: the result's `ok` is whether it exited 0, `out` what it printed, `code` its exit status |
 | `<name>`, `<name>.<field>` | a variable, or one of its fields |
 
-An `ask` is a step of its own: rook hands the agent the question, and the agent answers with `rook-caw answer` (`yes` or `no`, `--item` for each item of a list or `--none`, `--text`, and always `--why`), which records the answer and the reason the trace and the debugger show. A question left unanswered is asked again at each of the agent's next three turns, then the run stops on an error. A `sh` command runs as the agent's user in the project's directory, with a time limit of ten minutes.
+An `ask` is a step of its own: rook hands the agent the question, and the agent answers with `rook-caw answer` (`yes` or `no`, `--item` for each item of a list or `--none`, `--text`, and always `--why`), which records the answer and the reason the trace and the debugger show. A question left unanswered is asked again at each of the agent's next three turns, then the task asking it ends on an error, through its defers. A `sh` command runs as the agent's user in the project's directory, with a time limit of ten minutes.
 
 ### Conditions
 

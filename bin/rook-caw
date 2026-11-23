@@ -46,11 +46,18 @@ class CawRun:
     `rook-caw answer`.
 
     A run is a stack of frames, the innermost last: a task or a handler called, a block being walked, a
-    loop's round. Each frame names the block it walks by its path in the program, the next statement in
-    it, and the variables the block set.
+    loop's round, a defer running. Each frame names the block it walks by its path in the program, the
+    next statement in it, and the variables the block set.
+
+    A task or a handler ends by running to its end, at `stop`, at `fail`, or on an error; its `error` is
+    the reason, empty when it ran to its end or stopped. As it ends, the defers it reached run, the last
+    first, with `error` theirs to read, and then the one that ran it reads the same `error`. A task's own
+    rules are in force from its start to its end, told to the agent as it starts and as it ends.
     """
 
     RUN_MODE_USE = "use"
+    """What a task or handler ended with, empty until one fails, as its defers and its caller read it."""
+    RUN_ERROR_NAME = "error"
     RUN_MODE_DEBUG = "debug"
     RUN_SH_TIMEOUT_SECONDS = 600
     RUN_SH_OUTPUT_MAX_CHARS = 20000
@@ -98,10 +105,11 @@ class CawRun:
             "is_idle_fired": False,
             "breakpoints": [],
             "is_stepping": False,
+            "notices": [],
         })
         start = program.get("start")
         if start:
-            run.map_state["stack"].append(run._call_frame(["tasks", start["task"], "body"], f"task {start['task']}"))
+            run._enter_task([start["task"]], int(start["line"]))
         for index, handler in enumerate(program.get("handlers") or []):
             if handler["event"] == "start":
                 run.map_state["queue"].append({"handler": index, "subject": ""})
@@ -138,6 +146,24 @@ class CawRun:
     def rules(self) -> list[str]:
         """The program's standing rules, as the agent reads them."""
         return [self._interpolate(str(rule["text"])) for rule in self.map_state["program"].get("rules") or []]
+
+    def rules_in_force(self) -> str:
+        """Every rule in force now, as the agent is told them: the program's, then those of each task
+        running, outermost first; empty when there are none."""
+        list_parts: list[str] = []
+        if self.rules:
+            list_parts.append("\n".join(f"- {rule}" for rule in self.rules))
+        for frame in self.map_state["stack"]:
+            list_task_rules = self._task_rules(frame)
+            if list_task_rules:
+                list_parts.append(f"While task {'.'.join(frame['task'])} runs:\n" + "\n".join(f"- {rule}" for rule in list_task_rules))
+        return "\n".join(list_parts)
+
+    def take_notices(self) -> str:
+        """What changed in the rules in force since the agent last heard, said once; empty for nothing."""
+        list_notices = self.map_state.get("notices") or []
+        self.map_state["notices"] = []
+        return "\n\n".join(list_notices)
 
     def note_tool(self, tool_name: str, map_input: dict[str, object]) -> None:
         """Queue the handlers a tool call the agent made sets off: an edit of a file, a command run.
@@ -176,9 +202,10 @@ class CawRun:
             if pending["key"] not in self.map_state["answers"]:
                 if self.map_state["reminders"] >= self.RUN_REMINDERS_MAX:
                     self.trace("unanswered", pending["line"], {"question": pending["question"]})
-                    self.map_state["status"] = "error"
                     self.map_state["pending"] = None
-                    return None
+                    self.map_state["reminders"] = 0
+                    self._end_call(f"the question on line {pending['line']} went unanswered")
+                    return self._advance()
                 self.map_state["reminders"] += 1
                 return self._ask_text(pending, is_reminder=True)
         elif pending is not None and pending["kind"] == "do":
@@ -277,7 +304,7 @@ class CawRun:
                 return self._wait_for(need, frame)
             except CawError as err:
                 self.trace("error", statement["line"], {"error": err.message})
-                self._unwind_to_call()
+                self._end_call(err.message)
                 continue
             if instruction is not None:
                 return instruction
@@ -340,16 +367,31 @@ class CawRun:
                 return None
         elif kind == "run":
             frame["index"] += 1
-            self.map_state["stack"].append(self._call_frame(["tasks", statement["task"], "body"], f"task {statement['task']}"))
-            self.trace("run", line, {"task": statement["task"]})
+            frame["memo"] = {}
+            list_names = [str(name) for name in statement.get("path") or [statement["task"]]]
+            self.trace("run", line, {"task": ".".join(list_names)})
+            self._enter_task(list_names, line)
+            return None
+        elif kind == "defer":
+            frame["index"] += 1
+            frame["memo"] = {}
+            owner = self._innermost_call()
+            if owner is not None:
+                owner.setdefault("defers", []).append(frame["path"] + [frame["index"] - 1, "body"])
+            self.trace("defer", line, {})
+            return None
+        elif kind == "fail":
+            reason = self._interpolate(str(statement["text"]))
+            self.trace("failed", line, {"error": reason})
+            self._end_call(reason)
             return None
         elif kind in ("break", "continue"):
             self._jump(kind)
             self.trace(kind, line, {})
             return None
         elif kind == "stop":
-            self._unwind_to_call()
             self.trace("stop", line, {})
+            self._end_call("")
             return None
         frame["index"] += 1
         frame["memo"] = {}
@@ -378,8 +420,78 @@ class CawRun:
                 frame["memo"] = {}
                 self.trace("loop", statement["line"], {"round": frame["count"]})
                 return True
+        if frame["kind"] in ("call", "handler"):
+            self._leave_call(frame)
+            return True
         self.map_state["stack"].pop()
         return True
+
+    def _enter_task(self, list_names: list[str], line: int) -> None:
+        """Call a task by its path from the top level, telling the agent the rules it brings."""
+        path: list[object] = []
+        for name in list_names:
+            path += ["tasks", name]
+        frame = self._call_frame(path + ["body"], f"task {'.'.join(list_names)}")
+        frame["task"] = list_names
+        self.map_state["stack"].append(frame)
+        list_task_rules = self._task_rules(frame)
+        if list_task_rules:
+            self.map_state.setdefault("notices", []).append(
+                f"Task {'.'.join(list_names)} begins; until it ends, also keep to:\n" + "\n".join(f"- {rule}" for rule in list_task_rules)
+            )
+
+    def _leave_call(self, frame: dict[str, object]) -> None:
+        """Run the next defer of a task or handler at its end, or, with none left, leave it: its rules
+        lifted, its `error` handed to the one that ran it."""
+        if frame.get("exit") is None:
+            frame["exit"] = {"error": ""}
+        list_defers = frame.get("defers") or []
+        if list_defers:
+            deferred = self._block_frame(list_defers.pop())
+            deferred["kind"] = "deferred"
+            deferred["label"] = "defer"
+            self.map_state["stack"].append(deferred)
+            return
+        self.map_state["stack"].pop()
+        error = str(frame["exit"]["error"])
+        list_task_rules = self._task_rules(frame)
+        if list_task_rules:
+            self.map_state.setdefault("notices", []).append(
+                f"Task {'.'.join(frame['task'])} has ended; these rules no longer apply:\n" + "\n".join(f"- {rule}" for rule in list_task_rules)
+            )
+        caller = self._innermost_call()
+        if caller is not None and frame["kind"] == "call":
+            caller["scope"]["error"] = error
+
+    def _end_call(self, error: str) -> None:
+        """End the innermost task or handler now: leave the blocks inside it, and go to its end, where its
+        defers run, with `error` the reason; within a defer, leave that defer for the next one."""
+        while self.map_state["stack"]:
+            frame = self.map_state["stack"][-1]
+            if frame["kind"] in ("call", "handler"):
+                if frame.get("exit") is None:
+                    frame["exit"] = {"error": error}
+                    frame["scope"]["error"] = error
+                frame["index"] = len(self._node(frame["path"]))
+                frame["memo"] = {}
+                return
+            self.map_state["stack"].pop()
+
+    def _innermost_call(self) -> dict[str, object] | None:
+        """The task or handler the run is in, innermost."""
+        for frame in reversed(self.map_state["stack"]):
+            if frame["kind"] in ("call", "handler"):
+                return frame
+        return None
+
+    def _task_rules(self, frame: dict[str, object]) -> list[str]:
+        """The rules of the task a frame calls; none for any other frame."""
+        if frame["kind"] != "call" or not frame.get("task"):
+            return []
+        node: object = self.map_state["program"]
+        for name in frame["task"]:
+            node = node["tasks"][name]
+        return [self._interpolate(str(rule["text"])) for rule in node.get("rules") or []]
 
     def _ask_pending_if_any(self) -> str | None:
         pending = self.map_state["pending"]
@@ -505,6 +617,9 @@ class CawRun:
                 break
             if frame["kind"] in ("call", "handler"):
                 break
+        if not is_found and name == self.RUN_ERROR_NAME and name not in (self.map_state["program"].get("constants") or {}):
+            value = ""
+            is_found = True
         if not is_found:
             map_constants = self.map_state["program"].get("constants") or {}
             if name not in map_constants:
@@ -544,13 +659,6 @@ class CawRun:
                     frame["index"] = len(self._node(frame["path"]))
                 return
             self.map_state["stack"].pop()
-
-    def _unwind_to_call(self) -> None:
-        """Leave every block up to and including the innermost task or handler."""
-        while self.map_state["stack"]:
-            frame = self.map_state["stack"].pop()
-            if frame["kind"] in ("call", "handler"):
-                return
 
     def _is_breakpoint(self, frame: dict[str, object], statement: dict[str, object]) -> bool:
         """Whether the run stops before a statement: under the debugger, at a breakpoint or while stepping,
@@ -613,20 +721,26 @@ class CawRun:
 
     def _do_text(self, text: str, line: int) -> str:
         return (
-            f"[playbook {self.map_state['playbook_id']}, line {line}] {text}\n\n"
+            self._notices_first()
+            + f"[playbook {self.map_state['playbook_id']}, line {line}] {text}\n\n"
             "When this is done, end your turn; rook hands you the playbook's next step."
         )
+
+    def _notices_first(self) -> str:
+        notices = self.take_notices()
+        return notices + "\n\n" if notices else ""
 
     def _ask_text(self, pending: dict[str, object], is_reminder: bool) -> str:
         lead = "You have not answered yet. " if is_reminder else ""
         return (
-            f"[playbook {self.map_state['playbook_id']}, line {pending['line']}] {lead}Judge this, from what you know "
+            self._notices_first()
+            + f"[playbook {self.map_state['playbook_id']}, line {pending['line']}] {lead}Judge this, from what you know "
             f"and can check now: {pending['question']}\n\n"
             f"Answer with: {self.RUN_ANSWER_HINTS[pending['form']]}\nThen end your turn."
         )
 
     def _call_frame(self, path: list[object], label: str) -> dict[str, object]:
-        return {"kind": "call", "path": path, "index": 0, "scope": {}, "memo": {}, "label": label}
+        return {"kind": "call", "path": path, "index": 0, "scope": {}, "memo": {}, "label": label, "defers": [], "exit": None}
 
     def _block_frame(self, path: list[object]) -> dict[str, object]:
         return {"kind": "block", "path": path, "index": 0, "scope": {}, "memo": {}}
@@ -856,13 +970,16 @@ class CawHook:
             run.note_prompt(prompt)
         is_told = bool(run.map_state.get("is_ruled"))
         run.map_state["is_ruled"] = True
+        if is_told and not is_session_start:
+            notices = run.take_notices()
+            run.save()
+            return notices
+        rules = run.rules_in_force()
+        run.take_notices()
         run.save()
-        if not run.rules or (is_told and not is_session_start):
+        if not rules:
             return ""
-        return "Standing rules of playbook {}:\n{}".format(
-            run.map_state["playbook_id"],
-            "\n".join(f"- {rule}" for rule in run.rules),
-        )
+        return f"Standing rules of playbook {run.map_state['playbook_id']}:\n{rules}"
 
     @staticmethod
     def tool(session_id: str, project: str, tool_name: str, map_input: dict[str, object]) -> None:

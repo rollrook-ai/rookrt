@@ -81,7 +81,95 @@ class CawRunTest(RookHomeTest):
         for _ in range(rook_caw.CawRun.RUN_REMINDERS_MAX):
             self.assertIn("You have not answered yet", run.next_step())
         self.assertIsNone(run.next_step())
-        self.assertEqual(run.map_state["status"], "error")
+        self.assertEqual(run.map_state["status"], "done")
+        self.assertIn("unanswered", self.trace_kinds())
+
+    def test_a_task_brings_its_rules_and_its_inner_tasks_for_as_long_as_it_runs(self) -> None:
+        run = self.run_of(
+            'rule "top"\n'
+            'task release\n'
+            '  rule "no dirty tags"\n'
+            '  task check\n'
+            '    rule "slow tests too"\n'
+            '    do "Run the tests."\n'
+            '  run check\n'
+            '  do "Tag it."\n'
+            'start release\n'
+        )
+        step = run.next_step()
+        self.assertIn("Task release begins; until it ends, also keep to:\n- no dirty tags", step)
+        self.assertIn("Task release.check begins; until it ends, also keep to:\n- slow tests too", step)
+        self.assertIn("Run the tests.", step)
+        in_force = run.rules_in_force()
+        self.assertIn("- top", in_force)
+        self.assertIn("While task release runs:\n- no dirty tags", in_force)
+        self.assertIn("While task release.check runs:\n- slow tests too", in_force)
+        step = run.next_step()
+        self.assertIn("Task release.check has ended; these rules no longer apply:\n- slow tests too", step)
+        self.assertIn("Tag it.", step)
+        self.assertNotIn("slow tests too", run.rules_in_force())
+        self.assertIsNone(run.next_step())
+        self.assertIn("Task release has ended", run.take_notices())
+        self.assertEqual(run.rules_in_force(), "- top")
+
+    def test_defers_run_last_first_as_a_task_ends_and_its_caller_reads_the_error(self) -> None:
+        source = (
+            'let stage = "rc1"\n'
+            'task release\n'
+            '  defer do "Delete tmp."\n'
+            '  defer\n'
+            '    if error\n'
+            '      do "Report: {error}"\n'
+            '  if not ask "Do the tests pass?"\n'
+            '    fail "the tests failed on {stage}"\n'
+            '  do "Tag it."\n'
+            'task main\n'
+            '  run release\n'
+            '  if error\n'
+            '    do "The release failed: {error}"\n'
+            '  do "Done."\n'
+            'start main\n'
+        )
+        run = self.run_of(source)
+        self.assertIn("Do the tests pass?", run.next_step())
+        run.answer({"value": False, "why": "two fail"})
+        self.assertIn("Report: the tests failed on rc1", run.next_step())
+        self.assertIn("Delete tmp.", run.next_step())
+        self.assertIn("The release failed: the tests failed on rc1", run.next_step())
+        self.assertIn("Done.", run.next_step())
+        self.assertIsNone(run.next_step())
+        self.assertIn("failed", self.trace_kinds())
+        rook_caw.CawRun.trace_path_of(SESSION).unlink()
+        run = self.run_of(source)
+        run.next_step()
+        run.answer({"value": True, "why": "all pass"})
+        self.assertIn("Tag it.", run.next_step())
+        self.assertIn("Delete tmp.", run.next_step())
+        self.assertIn("Done.", run.next_step())
+        self.assertIsNone(run.next_step())
+
+    def test_an_error_or_a_stop_ends_its_task_through_its_defers(self) -> None:
+        run = self.run_of(
+            'task broken\n'
+            '  defer do "Clean up after {error}."\n'
+            '  for item in "not a list"\n'
+            '    do "{item}"\n'
+            '  do "Never."\n'
+            'task stopping\n'
+            '  defer do "Clean up the stop."\n'
+            '  if true\n'
+            '    stop\n'
+            '  do "Never either."\n'
+            'task main\n'
+            '  run broken\n'
+            '  run stopping\n'
+            '  do "Error now: [{error}]"\n'
+            'start main\n'
+        )
+        self.assertIn("Clean up after for walks a list", run.next_step())
+        self.assertIn("Clean up the stop.", run.next_step())
+        self.assertIn("Error now: []", run.next_step())
+        self.assertIsNone(run.next_step())
 
     def test_commands_decide_and_an_edit_sets_a_handler_off(self) -> None:
         source = '''
