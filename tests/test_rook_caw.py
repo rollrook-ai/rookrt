@@ -127,6 +127,67 @@ start t
         self.assertEqual(run.map_state["status"], "paused")
 
 
+class CawDebuggerTest(RookHomeTest):
+    """rook-gdb's commands on a run, and rook-link carrying them out from roost."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.project = tempfile.mkdtemp()
+        program = CawProgram.parse('task t\n  let n = "1"\n  do "One {n}."\n  do "Two."\nstart t\n')
+        self.run = rook_caw.CawRun.start(SESSION, "pb", program, self.project, "debug")
+
+    def command(self, name: str, *list_args: str) -> dict[str, object]:
+        result = rook_caw.CawDebugger.run_command(self.run, name, list(list_args))
+        self.run.save()
+        return result
+
+    def test_breakpoints_stop_the_run_and_step_and_continue_move_it_on(self) -> None:
+        self.command("break", "3")
+        self.assertIsNone(self.run.next_step())
+        state = self.command("inspect")["state"]
+        self.assertEqual((state["status"], state["frames"][0]["line"], state["frames"][0]["scope"]), ("paused", 3, {"n": "1"}))
+        self.command("set", "n", '"9"')
+        result = self.command("step")
+        self.assertIn("One 9.", result["instruction"])
+        self.assertIsNone(self.run.next_step())
+        self.assertEqual(self.run.map_state["status"], "paused")
+        self.command("clear", "3")
+        self.assertIn("Two.", self.command("continue")["instruction"])
+        self.assertIsNone(self.run.next_step())
+        self.assertEqual(self.run.map_state["status"], "done")
+
+    def test_a_run_in_use_mode_refuses_the_debugger_but_shows_itself(self) -> None:
+        self.run.map_state["mode"] = "use"
+        self.assertEqual(self.command("inspect")["state"]["mode"], "use")
+        with self.assertRaises(rook_caw.CawError):
+            self.command("break", "3")
+
+    def test_rook_link_carries_a_command_out_and_types_the_next_step(self) -> None:
+        from rook.tests.test_rook_link import RecordingTyper, rook_link
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "claude", self.project)
+        self.command("break", "3")
+        self.assertIsNone(self.run.next_step())
+        self.run.save()
+        typer = RecordingTyper()
+        desk = rook_link.DeliveryDesk(typer)
+        desk.accept({
+            "id": "d-1",
+            "agent_id": SESSION,
+            "text": "",
+            "sender": {"kind": "person", "id": "user"},
+            "created_at": "2026-11-23T00:00:00.000+00:00",
+            "kind": "caw",
+            "options": {"command": "continue", "args": []},
+        })
+        desk.process(accepts_prompts=True)
+        [report] = desk.unreported()
+        self.assertEqual(report["status"], "delivered")
+        self.assertEqual(report["result"]["state"]["status"], "running")
+        self.assertEqual(len(typer.list_typed), 1)
+        self.assertIn("One 1.", typer.list_typed[0])
+
+
 class CawHookTest(RookHomeTest):
     """The session's hooks moving its program on, and the agent answering from its pane."""
 

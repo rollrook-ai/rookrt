@@ -426,6 +426,11 @@ if _rook_install_or_fail bin/rook-caw "$HOME/.local/bin/rook-caw" "rook-caw"; th
   info "Installed rook-caw"
 fi
 
+if _rook_install_or_fail bin/rook-gdb "$HOME/.local/bin/rook-gdb" "rook-gdb"; then
+  chmod +x "$HOME/.local/bin/rook-gdb"
+  info "Installed rook-gdb"
+fi
+
 if _rook_install_or_fail bin/rook-link "$HOME/.local/bin/rook-link" "rook-link"; then
   chmod +x "$HOME/.local/bin/rook-link"
   info "Installed rook-link"

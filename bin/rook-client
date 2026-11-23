@@ -1715,6 +1715,114 @@ class MessageCommands:
         return 0
 
 
+class GdbCommands:
+    """`rook-gdb`: debug the CawLang program a session's playbook runs, from anywhere roost reaches. It
+    starts a session under the debugger on a rook, and carries each command to the session's rook through
+    roost, waiting for what it shows: where the run is, its variables, what it waits on, its breakpoints
+    and its latest trace. A person debugs any session; an agent, as Raven, only one started under rook-gdb."""
+
+    GDB_COMMANDS = ("inspect", "break", "clear", "continue", "step", "pause", "set", "answer")
+    GDB_WAIT_SECONDS = 30.0
+    GDB_POLL_SECONDS = 0.5
+    GDB_TRACE_SHOWN = 12
+
+    @staticmethod
+    def build_parser(parser: argparse.ArgumentParser) -> None:
+        """Add the debugger's arguments to a parser."""
+        commands = parser.add_subparsers(dest="gdb_command", required=True)
+        start_parser = commands.add_parser("start", help="start a session under the debugger on a rook")
+        start_parser.add_argument("playbook", help="the playbook whose program to debug")
+        start_parser.add_argument("--rook", required=True, help="the rook to start it on")
+        start_parser.add_argument("--cwd", required=True, help="the directory there, an absolute path")
+        start_parser.add_argument("--harness", choices=("claude", "codex"), default="claude")
+        start_parser.add_argument("prompt", nargs="*", help="the session's first prompt")
+        for name in GdbCommands.GDB_COMMANDS:
+            command_parser = commands.add_parser(name, help=f"{name} on a session's run")
+            command_parser.add_argument("agent", help="the session's agent id")
+            command_parser.add_argument("args", nargs="*")
+            command_parser.add_argument("--as-agent", help="the agent sending it; ROOK_AGENT_ID by default")
+            command_parser.add_argument("--json", action="store_true", help="print what it shows as JSON")
+
+    @classmethod
+    def run(cls, args: argparse.Namespace, connection: "Connection") -> int:
+        """Carry the command out and print what it shows.
+
+        Returns:
+            the process exit status
+
+        Raises:
+            RookClientError: if roost or the rook refuses it, or it is not carried out in time
+        """
+        if args.gdb_command == "start":
+            map_delivery = connection.request("POST", "/v1/messages", {
+                "kind": "spawn",
+                "rook": args.rook,
+                "text": " ".join(args.prompt),
+                "options": {"cwd": args.cwd, "harness": args.harness, "playbook": args.playbook, "debug": True},
+            })
+            print(f"asked {args.rook} to start {args.harness} under the debugger in {args.cwd}: {map_delivery['id']}")
+            print("Once it reports itself, rook-gdb inspect <agent id> shows where its program is.")
+            return 0
+        map_body: dict[str, object] = {
+            "kind": "caw",
+            "to": args.agent,
+            "options": {"command": args.gdb_command, "args": list(args.args)},
+        }
+        session_id = args.as_agent or os.environ.get(AgentPane.PANE_AGENT_ENV) or AgentPane.session_here()
+        if session_id:
+            map_body["actor"] = {"kind": "agent", "id": session_id}
+        map_delivery = connection.request("POST", "/v1/messages", map_body)
+        map_done = cls._wait(connection, str(map_delivery["id"]))
+        map_detail = map_done.get("detail") or {}
+        if map_done.get("status") != "delivered":
+            raise RookClientError(str(map_detail.get("reason") or f"the rook did not carry it out ({map_done.get('status')})"))
+        map_result = map_detail.get("result") or {}
+        if args.json:
+            print(json.dumps(map_result, indent=2, ensure_ascii=False))
+        else:
+            cls._print(map_result)
+        return 0
+
+    @classmethod
+    def _wait(cls, connection: "Connection", delivery_id: str) -> dict[str, object]:
+        deadline = time.monotonic() + cls.GDB_WAIT_SECONDS
+        while True:
+            map_delivery = connection.request("GET", f"/v1/messages/{urllib.parse.quote(delivery_id, safe='')}")
+            if map_delivery.get("status") in ("delivered", "failed", "expired", "cancelled"):
+                return map_delivery
+            if time.monotonic() > deadline:
+                raise RookClientError("the session's rook did not answer in time; is it online?")
+            time.sleep(cls.GDB_POLL_SECONDS)
+
+    @classmethod
+    def _print(cls, map_result: dict[str, object]) -> None:
+        state = map_result.get("state") or {}
+        print(f"playbook {state.get('playbook')}, {state.get('mode')} mode, {state.get('status')}")
+        for frame in state.get("frames") or []:
+            print(f"  {frame.get('kind'):<7} {frame.get('label') or '':<24} line {frame.get('line')}")
+            for name, value in (frame.get("scope") or {}).items():
+                print(f"      {name} = {json.dumps(value, ensure_ascii=False)[:200]}")
+        pending = state.get("pending")
+        if pending:
+            print(f"  waiting on: {pending.get('kind')} at line {pending.get('line')}: {pending.get('question') or pending.get('text')}")
+        print(f"  breakpoints: {', '.join(str(line) for line in state.get('breakpoints') or []) or 'none'}")
+        list_trace = state.get("trace") or []
+        if list_trace:
+            print("  latest:")
+        for event in list_trace[-cls.GDB_TRACE_SHOWN:]:
+            summary = event.get("question") or event.get("text") or event.get("command") or event.get("error") or ""
+            extra = ""
+            if "answer" in event:
+                extra = f" -> {json.dumps(event['answer'], ensure_ascii=False)} because {event.get('why') or ''}"
+            elif "taken" in event:
+                extra = " -> taken" if event["taken"] else " -> not taken"
+            elif "ok" in event:
+                extra = f" -> exit {event.get('code')}"
+            print(f"    #{event.get('seq')} line {event.get('line')} {event.get('kind')}: {str(summary)[:120]}{extra}")
+        if map_result.get("typing_error"):
+            print(f"  could not hand the agent its next step: {map_result['typing_error']}")
+
+
 class PlaybookCommands:
     """`rook playbook`: load a playbook into another agent's project in place of the one it follows, as the
     agent in this pane, or as a person outside one; the agent is told on its next turn, or at once by text
@@ -2247,6 +2355,11 @@ class RookClient:
         return []
 
     @classmethod
+    def caw_module(cls) -> object:
+        """rook-caw, which runs playbooks' programs, as a module sharing this one."""
+        return cls._caw()
+
+    @classmethod
     def _caw(cls) -> object:
         """rook-caw, which runs playbooks' programs, as a module sharing this one."""
         if "rook_client" not in sys.modules:
@@ -2386,6 +2499,7 @@ def main(list_argv: list[str] | None = None) -> int:
     MeCommands.build_parser(commands.add_parser("me"))
     InboxCommands.build_parser(commands.add_parser("inbox"))
     HostCommands.build_parser(commands.add_parser("host"))
+    GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's playbook runs"))
     args = parser.parse_args(list_argv)
     if args.command == "event":
         if args.event_command == "hook":
@@ -2420,6 +2534,8 @@ def main(list_argv: list[str] | None = None) -> int:
             return MeCommands.run(args, connection)
         if args.command == "inbox":
             return InboxCommands.run(args, connection)
+        if args.command == "gdb":
+            return GdbCommands.run(args, connection)
         return ResourceCommands.run(args, connection)
     except RookClientError as err:
         sys.stderr.write(f"rook: {err.message}\n")

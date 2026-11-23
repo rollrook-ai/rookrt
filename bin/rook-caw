@@ -676,6 +676,8 @@ class CawSession:
 
     SESSION_PANE_OPTION = "@rook-playbook-pane"
     SESSION_NO_PLAYBOOK = "-"
+    """Set to `debug` in a session rook-gdb starts, whose program runs under the debugger."""
+    SESSION_MODE_ENV = "ROOK_CAW_MODE"
 
     @classmethod
     def playbook_of_pane(cls, tmux_socket: str, pane: str) -> str:
@@ -726,8 +728,112 @@ class CawSession:
         program = cls.program_of(playbook_id)
         if program is None:
             return None
-        mode = run.map_state["mode"] if run is not None else CawRun.RUN_MODE_USE
+        if run is not None:
+            mode = run.map_state["mode"]
+        else:
+            mode = CawRun.RUN_MODE_DEBUG if os.environ.get(cls.SESSION_MODE_ENV) == CawRun.RUN_MODE_DEBUG else CawRun.RUN_MODE_USE
         return CawRun.start(session_id, playbook_id, program, project or agent_pane.cwd or os.getcwd(), mode)
+
+
+class CawDebugger:
+    """rook-gdb's commands on a session's run: where it is and how it got there, breakpoints, stepping and
+    going on, and setting a variable or answering a question in the agent's place. Each returns what the
+    user, or Raven, is shown; going on returns the step to hand the agent, which rook-link types into its
+    pane, as an agent stopped at a breakpoint is waiting for no one."""
+
+    DEBUG_TRACE_SHOWN = 40
+    DEBUG_COMMANDS = frozenset({"inspect", "break", "clear", "continue", "step", "pause", "set", "answer"})
+
+    @classmethod
+    def run_command(cls, run: CawRun, command: str, list_args: list[str]) -> dict[str, object]:
+        """Carry out one debugger command.
+
+        Args:
+            run: the session's run
+            command: one of `DEBUG_COMMANDS`
+            list_args: its arguments: a line for break and clear; a name and a JSON value for set; a JSON
+                value for answer
+
+        Returns:
+            `state`, the run as `inspect` shows it, and, after continue or step, `instruction`, the step
+            to hand the agent, empty when it has none
+
+        Raises:
+            CawError: if the command or its arguments are unusable, or the run is not under the debugger
+        """
+        if command not in cls.DEBUG_COMMANDS:
+            raise CawError(f"no such debugger command: {command}")
+        map_state = run.map_state
+        if command != "inspect" and map_state["mode"] != CawRun.RUN_MODE_DEBUG:
+            raise CawError("this session's program runs in use mode; start one under rook-gdb to debug it")
+        instruction = ""
+        if command in ("break", "clear"):
+            line = cls._line(list_args)
+            set_lines = set(map_state.get("breakpoints") or [])
+            set_lines = set_lines | {line} if command == "break" else set_lines - {line}
+            map_state["breakpoints"] = sorted(set_lines)
+        elif command == "pause":
+            map_state["is_stepping"] = True
+        elif command in ("continue", "step"):
+            map_state["is_stepping"] = command == "step"
+            if map_state["status"] == "paused":
+                map_state["status"] = "running"
+                map_state["is_resuming"] = True
+                instruction = run.next_step() or ""
+            run.trace("resumed", 0, {"by": command})
+        elif command == "set":
+            if len(list_args) != 2 or not list_args[0]:
+                raise CawError("set takes a name and a JSON value")
+            if not map_state["stack"]:
+                raise CawError("nothing is running to set a variable in")
+            value = cls._json(list_args[1])
+            map_state["stack"][-1]["scope"][list_args[0]] = value
+            run.trace("set", 0, {"name": list_args[0], "value": value, "by": "debugger"})
+        elif command == "answer":
+            if len(list_args) != 1:
+                raise CawError("answer takes one JSON value")
+            run.answer({"value": cls._json(list_args[0]), "why": "answered from the debugger"})
+        return {"state": cls.inspect(run), "instruction": instruction}
+
+    @classmethod
+    def inspect(cls, run: CawRun) -> dict[str, object]:
+        """The run as the debugger shows it: where it is, every frame's variables, what it waits on, its
+        breakpoints and its latest trace."""
+        map_state = run.map_state
+        try:
+            list_lines = CawRun.trace_path_of(str(map_state["session_id"])).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            list_lines = []
+        list_trace = []
+        for line in list_lines[-cls.DEBUG_TRACE_SHOWN:]:
+            try:
+                list_trace.append(json.loads(line))
+            except ValueError:
+                continue
+        return {
+            "playbook": map_state["playbook_id"],
+            "mode": map_state["mode"],
+            "status": map_state["status"],
+            "frames": run.where(),
+            "pending": map_state["pending"],
+            "breakpoints": map_state.get("breakpoints") or [],
+            "is_stepping": bool(map_state.get("is_stepping")),
+            "queue": map_state["queue"],
+            "trace": list_trace,
+        }
+
+    @staticmethod
+    def _line(list_args: list[str]) -> int:
+        if len(list_args) != 1 or not list_args[0].isdigit():
+            raise CawError("break and clear take a line number")
+        return int(list_args[0])
+
+    @staticmethod
+    def _json(text: str) -> object:
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
 
 
 class CawHook:
@@ -829,10 +935,22 @@ def main(list_argv: list[str] | None = None) -> int:
     answer_parser.add_argument("--why", required=True, help="the reason for the answer")
     status_parser = commands.add_parser("status", help="where the playbook's program stands")
     status_parser.add_argument("--session", help="the session; this pane's by default")
+    debug_parser = commands.add_parser("debug", help="a debugger command on a session's run, on this machine")
+    debug_parser.add_argument("session", help="the session")
+    debug_parser.add_argument("debug_command", choices=sorted(CawDebugger.DEBUG_COMMANDS))
+    debug_parser.add_argument("args", nargs="*")
     args = parser.parse_args(list_argv)
     try:
         if args.command == "answer":
             return CawCli.answer(args)
+        if args.command == "debug":
+            run = CawRun.load(args.session)
+            if run is None:
+                raise CawError("that session runs no playbook program here")
+            result = CawDebugger.run_command(run, args.debug_command, args.args)
+            run.save()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         return CawCli.status(args)
     except rook_client.RookClientError as err:
         sys.stderr.write(f"rook-caw: {err.message}\n")

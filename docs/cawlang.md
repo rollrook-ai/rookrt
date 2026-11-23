@@ -113,3 +113,20 @@ A condition is any of these, combined with `not`, `and`, `or` and parentheses, `
 ## Running a program
 
 In use mode, rook keeps where the program is and its variables for each session (`rook-caw`, `~/.local/state/rook/caw/`), started the first time one of the session's hooks finds its pane following a playbook with a program, and begun again when the pane moves to another. The session's hooks move it on: a prompt queues its `on prompt` handlers, a tool call its `on edit` and `on command` handlers, and as the agent finishes a turn its Stop hook takes the step it was on as done, runs what needs no agent, a handler due before the task's next statement, and hands the agent the next step or question as the reason to keep going, beside any message held for it. With nothing left the run is done until a handler is set off again. Every step, judgement, answer with its reason, command with what it printed, branch taken and loop round is a line of the session's trace file and a `caw` event on roost, which Rookery and Raven read; `rook-caw status` shows where the run is. Under rook-gdb the same run stops at breakpoints, on a line, on every `ask`, or on an event, and shows where it is, its variables, and every judgement with its reason; it steps, continues, and lets the user, or Raven, set a variable or override a judgement.
+
+## rook-gdb
+
+`rook-gdb start <playbook> --rook <rook> --cwd <dir> [--harness codex] [prompt]` starts a session on a rook under the debugger: its rook starts the harness with `ROOK_CAW_MODE=debug`, and the playbook's program runs in debug mode. Every other command names the session and goes through roost to the session's rook, which carries it out on the run and answers with what it shows:
+
+| Command | Does |
+|---|---|
+| `rook-gdb inspect <agent>` | shows where the run is, each frame's variables, what it waits on, its breakpoints and its latest trace |
+| `rook-gdb break <agent> <line>`, `clear <agent> <line>` | sets or clears a breakpoint: the run stops before the statement on that line |
+| `rook-gdb step <agent>` | runs one statement and stops again |
+| `rook-gdb continue <agent>` | goes on to the next breakpoint |
+| `rook-gdb pause <agent>` | stops before the next statement |
+| `rook-gdb set <agent> <name> <value>` | sets a variable in the innermost frame; the value is JSON, or text |
+| `rook-gdb answer <agent> <value>` | answers the question the run waits on in the agent's place, as JSON: `true`, `["a", "b"]`, `"text"` |
+
+A run stopped at a breakpoint leaves the agent idle; stepping or going on hands it the next step by typing it into its pane. A person debugs any session, and `inspect` shows any run, debug or not; an agent, as Raven, only debugs a session started under rook-gdb, which roost tells from where its program last was (the agent's `caw` attribute). `rook-caw debug <session> <command>` runs the same commands on the rook's own machine, without roost.
+

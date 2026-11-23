@@ -900,6 +900,8 @@ class DeliveryDesk:
     DESK_SIGNIN_KINDS = frozenset({"signin", "signin_code", "signin_cancel"})
     """Named in a session a launch starts, which the session reports as it starts."""
     DESK_LAUNCH_ENV = "ROOK_LAUNCH"
+    """Named in a session rook-gdb starts, whose playbook's program runs under the debugger."""
+    DESK_DEBUG_ENV = "ROOK_CAW_MODE"
     DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
     DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
     DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
@@ -972,6 +974,8 @@ class DeliveryDesk:
             }
             if "progress" in map_record:
                 map_report["progress"] = map_record["progress"]
+            if "result" in map_record:
+                map_report["result"] = map_record["result"]
             list_reports.append(map_report)
         return list_reports
 
@@ -1037,6 +1041,9 @@ class DeliveryDesk:
             return
         if kind == "resume":
             self._resume(map_record, session_id)
+            return
+        if kind == "caw":
+            self._debug(map_record, session_id)
             return
         agent_pane = rook_client.AgentPane.of(session_id)
         if agent_pane is None:
@@ -1182,6 +1189,32 @@ class DeliveryDesk:
             return
         self._finish(map_record, "delivered", "allowed once" if choice == "once" else "declined")
 
+    def _debug(self, map_record: dict[str, object], session_id: str) -> None:
+        """Carry out a rook-gdb command on the session's run, reporting what it shows; going on from a
+        breakpoint types the next step into the agent's pane, as the agent waits for no one there."""
+        caw = rook_client.RookClient.caw_module()
+        run = caw.CawRun.load(session_id)
+        if run is None:
+            self._finish(map_record, "failed", "the session runs no playbook program on this rook")
+            return
+        map_options = map_record["delivery"].get("options") or {}
+        list_args = [str(arg) for arg in map_options.get("args") or []]
+        try:
+            result = caw.CawDebugger.run_command(run, str(map_options.get("command") or ""), list_args)
+        except rook_client.RookClientError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        run.save()
+        instruction = str(result.pop("instruction") or "")
+        agent_pane = rook_client.AgentPane.of(session_id)
+        if instruction and agent_pane is not None and agent_pane.is_current():
+            try:
+                self._typer.type(agent_pane, f"rook-{map_record['delivery']['id']}", instruction)
+            except RookLinkError as err:
+                result["typing_error"] = err.message
+        map_record["result"] = result
+        self._finish(map_record, "delivered", f"ran {map_options.get('command')}")
+
     def _resume(self, map_record: dict[str, object], session_id: str) -> None:
         """Start a session that ended again, as the same session, where it ran."""
         agent_pane = rook_client.AgentPane.of(session_id)
@@ -1229,6 +1262,8 @@ class DeliveryDesk:
         launch_id = str(map_options.get("launch") or "")
         if launch_id:
             command = f"{self.DESK_LAUNCH_ENV}={shlex.quote(launch_id)} {command}"
+        if map_options.get("debug"):
+            command = f"{self.DESK_DEBUG_ENV}=debug {command}"
         if folder_assignment:
             command = f"{folder_assignment} {command}"
         if launch_id and (map_options.get("playbook") or map_options.get("skills")):

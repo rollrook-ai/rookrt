@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -393,6 +394,36 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertEqual([row["id"] for row in json.loads(self.run_client(["agent", "status", "--json"]))], ["asking"])
         map_all = {row["id"]: row for row in json.loads(self.run_client(["agent", "status", "--all", "--json"]))}
         self.assertEqual(map_all["busy"]["state"], "dismissed")
+
+    def test_rook_gdb_carries_a_command_to_the_rook_and_shows_what_it_answers(self) -> None:
+        self.start_agent("debugged", "idle", "2026-11-23T01:00:00.000+00:00")
+        self.report([{"actor": {"kind": "agent", "id": "debugged"}, "verb": "caw", "detail": {"playbook": "pb", "mode": "debug", "kind": "paused", "line": 3}}])
+
+        def answer_as_the_rook() -> None:
+            for _ in range(100):
+                list_open = self.server.deliveries.open_for_rook("studio")
+                if list_open:
+                    self.server.deliveries.report("studio", list_open[0].id, "delivered", "ran inspect", None, {"state": {
+                        "playbook": "pb",
+                        "mode": "debug",
+                        "status": "paused",
+                        "frames": [{"kind": "call", "label": "task t", "line": 3, "scope": {"n": "1"}}],
+                        "pending": None,
+                        "breakpoints": [3],
+                        "trace": [{"seq": 4, "line": 2, "kind": "answered", "question": "Ready?", "answer": True, "why": "tests pass"}],
+                    }})
+                    return
+                time.sleep(0.05)
+
+        thread = threading.Thread(target=answer_as_the_rook)
+        thread.start()
+        with mock.patch.object(rook_client.GdbCommands, "GDB_POLL_SECONDS", 0.05):
+            output = self.run_client(["gdb", "inspect", "debugged", "--as-agent", "raven"])
+        thread.join(5)
+        self.assertIn("paused", output)
+        self.assertIn("n = \"1\"", output)
+        self.assertIn("breakpoints: 3", output)
+        self.assertIn("answered: Ready? -> true because tests pass", output)
 
     def test_tail_reads_only_the_end_of_a_long_transcript(self) -> None:
         self.server.store.begin(SessionMeta.from_request(session_id="agent-helper", map_body={"agent": "claude"}))
