@@ -841,14 +841,18 @@ class CawHook:
     tool call sets off, and the next step as the agent finishes a turn."""
 
     @staticmethod
-    def context(session_id: str, project: str, prompt: str) -> str:
-        """The rules to tell the agent as its turn starts, noting the prompt's handlers; empty for none."""
+    def context(session_id: str, project: str, prompt: str, is_session_start: bool) -> str:
+        """The rules to tell the agent, once a session and again whenever it starts over, as after its
+        context is compacted, noting a prompt's handlers; empty when there is nothing to tell."""
         run = CawSession.run_for_hook(session_id, project)
         if run is None:
             return ""
-        run.note_prompt(prompt)
+        if not is_session_start:
+            run.note_prompt(prompt)
+        is_told = bool(run.map_state.get("is_ruled"))
+        run.map_state["is_ruled"] = True
         run.save()
-        if not run.rules:
+        if not run.rules or (is_told and not is_session_start):
             return ""
         return "Standing rules of playbook {}:\n{}".format(
             run.map_state["playbook_id"],

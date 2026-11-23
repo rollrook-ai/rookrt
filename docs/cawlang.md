@@ -48,7 +48,7 @@ rule """
 
 | Statement | Meaning |
 |---|---|
-| `rule <text>` | a standing rule, told to the agent as its session starts and with every prompt the user sends it |
+| `rule <text>` | a standing rule, told to the agent once a session, as it starts or at its first prompt, and again whenever it starts over, as after its context is compacted |
 | `on <event> [<pattern>] [if <condition>]` | a handler: when the event happens, and the condition holds, its body runs |
 | `task <name>` | a procedure, run by `start`, by `run` from another block, or by the user |
 | `start <name>` | the task run as the playbook is loaded into a session; at most one |

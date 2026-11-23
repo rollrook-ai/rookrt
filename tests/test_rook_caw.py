@@ -214,6 +214,9 @@ class CawHookTest(RookHomeTest):
     def test_the_rules_come_with_a_prompt_and_the_steps_with_each_stop(self) -> None:
         output = json.loads(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))
         self.assertIn("- be brief", output["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "again"}), "")
+        output = json.loads(self.hook({"hook_event_name": "SessionStart", "source": "compact"}))
+        self.assertIn("- be brief", output["hookSpecificOutput"]["additionalContext"])
         output = json.loads(self.hook({"hook_event_name": "Stop"}))
         self.assertEqual(output["decision"], "block")
         self.assertIn("Which issues are open?", output["reason"])

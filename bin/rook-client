@@ -2349,7 +2349,12 @@ class RookClient:
         caw = cls._caw()
         try:
             if hook in (cls.CLIENT_START_HOOK, cls.CLIENT_PROMPT_HOOK):
-                context = caw.CawHook.context(session_id, project, str(map_payload.get("prompt") or ""))
+                context = caw.CawHook.context(
+                    session_id,
+                    project,
+                    str(map_payload.get("prompt") or ""),
+                    is_session_start=hook == cls.CLIENT_START_HOOK,
+                )
                 if context:
                     list_contexts.append(context)
             elif hook == cls.CLIENT_TOOL_DONE_HOOK:
