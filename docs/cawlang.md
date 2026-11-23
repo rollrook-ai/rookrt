@@ -48,7 +48,7 @@ rule """
 
 | Statement | Meaning |
 |---|---|
-| `rule <text>` | a standing rule, told to the agent at the start of every turn it works under the playbook |
+| `rule <text>` | a standing rule, told to the agent as its session starts and with every prompt the user sends it |
 | `on <event> [<pattern>] [if <condition>]` | a handler: when the event happens, and the condition holds, its body runs |
 | `task <name>` | a procedure, run by `start`, by `run` from another block, or by the user |
 | `start <name>` | the task run as the playbook is loaded into a session; at most one |
@@ -93,7 +93,7 @@ A handler's body runs between the agent's turns, never inside one. While a task 
 | `sh <command>` | a command rook runs in the project, without the agent: the result's `ok` is whether it exited 0, `out` what it printed, `code` its exit status |
 | `<name>`, `<name>.<field>` | a variable, or one of its fields |
 
-An `ask` is a step of its own: rook hands the agent the question, and the agent answers with `rook caw answer`, which records the answer and the reason the trace and the debugger show. A `sh` command runs as the agent's user in the project's directory, with a time limit of ten minutes.
+An `ask` is a step of its own: rook hands the agent the question, and the agent answers with `rook-caw answer` (`yes` or `no`, `--item` for each item of a list or `--none`, `--text`, and always `--why`), which records the answer and the reason the trace and the debugger show. A question left unanswered is asked again at each of the agent's next three turns, then the run stops on an error. A `sh` command runs as the agent's user in the project's directory, with a time limit of ten minutes.
 
 ### Conditions
 
@@ -112,4 +112,4 @@ A condition is any of these, combined with `not`, `and`, `or` and parentheses, `
 
 ## Running a program
 
-In use mode, rook keeps where the program is and its variables for each session, hands the agent each step through its Stop hook, and records a trace event for every step, judgement and command, which roost keeps and Rookery and Raven read. Under rook-gdb the same run stops at breakpoints, on a line, on every `ask`, or on an event, and shows where it is, its variables, and every judgement with its reason; it steps, continues, and lets the user, or Raven, set a variable or override a judgement.
+In use mode, rook keeps where the program is and its variables for each session (`rook-caw`, `~/.local/state/rook/caw/`), started the first time one of the session's hooks finds its pane following a playbook with a program, and begun again when the pane moves to another. The session's hooks move it on: a prompt queues its `on prompt` handlers, a tool call its `on edit` and `on command` handlers, and as the agent finishes a turn its Stop hook takes the step it was on as done, runs what needs no agent, a handler due before the task's next statement, and hands the agent the next step or question as the reason to keep going, beside any message held for it. With nothing left the run is done until a handler is set off again. Every step, judgement, answer with its reason, command with what it printed, branch taken and loop round is a line of the session's trace file and a `caw` event on roost, which Rookery and Raven read; `rook-caw status` shows where the run is. Under rook-gdb the same run stops at breakpoints, on a line, on every `ask`, or on an event, and shows where it is, its variables, and every judgement with its reason; it steps, continues, and lets the user, or Raven, set a variable or override a judgement.

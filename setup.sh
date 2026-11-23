@@ -421,6 +421,11 @@ if _rook_install_or_fail bin/rook-client "$HOME/.local/bin/rook-client" "rook-cl
   info "Installed rook-client"
 fi
 
+if _rook_install_or_fail bin/rook-caw "$HOME/.local/bin/rook-caw" "rook-caw"; then
+  chmod +x "$HOME/.local/bin/rook-caw"
+  info "Installed rook-caw"
+fi
+
 if _rook_install_or_fail bin/rook-link "$HOME/.local/bin/rook-link" "rook-link"; then
   chmod +x "$HOME/.local/bin/rook-link"
   info "Installed rook-link"
