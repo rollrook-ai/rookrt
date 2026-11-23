@@ -499,6 +499,29 @@ class AgentCommandsTest(QueueAndSendTest):
         list_sent = self.server.deliveries.list_recent(agent_id="busy", limit=10)
         self.assertEqual([(delivery.kind, delivery.map_options) for delivery in list_sent], [("playbook", {"playbook": "review"})])
 
+    def test_an_edit_to_a_playbook_is_proposed_only_when_the_program_still_parses(self) -> None:
+        source = 'rule "be brief"\ntask go\n  do "Go."\nstart go\n'
+        self.server.catalog.create("playbook", {"id": "review", "name": "Review", "source": source})
+        output = self.run_client([
+            "propose", "edit-playbook", "review", "--lines", "3",
+            "--text", '  do "Read the diff."\n  do "Go."', "--summary", "read first",
+        ])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual((proposal["action"], proposal["playbook"], proposal["agent_title"], proposal["text"]), ("edit_playbook", "review", "Review", "read first"))
+        self.assertEqual(proposal["payload"], {
+            "start_line": 3,
+            "end_line": 3,
+            "original": '  do "Go."\n',
+            "replacement": '  do "Read the diff."\n  do "Go."\n',
+        })
+        self.assertEqual(self.server.playbooks.get("review").source, source)
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "edit-playbook", "review", "--lines", "3", "--text", "  dance"]), 1)
+            self.assertEqual(rook_client.main(["propose", "edit-playbook", "review", "--lines", "4-9", "--text", "x"]), 1)
+        self.assertIn("would not parse", stderr.getvalue())
+        self.assertIn("lines 1 to 4", stderr.getvalue())
+
     def test_a_proposal_is_kept_for_rookery_however_its_output_is_passed_on(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
         kept = self.home / "proposals.jsonl"

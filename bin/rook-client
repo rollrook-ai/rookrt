@@ -1416,6 +1416,14 @@ class ProposeCommands:
         )
         install_parser.add_argument("host", help="the host's alias, as rook-client host list names it")
         install_parser.add_argument("--name", default="", help="the name its rook goes by on roost; the host's alias by default")
+        edit_parser = commands.add_parser(
+            "edit-playbook",
+            help="propose replacing lines of a playbook's CawLang program, which Rookery saves once the user takes it",
+        )
+        edit_parser.add_argument("playbook", help="the playbook's id")
+        edit_parser.add_argument("--lines", required=True, help="the lines replaced, from 1: N or N-M")
+        edit_parser.add_argument("--text", default=None, help="what replaces them; read from standard input without it")
+        edit_parser.add_argument("--summary", default="", help="the change in one line, for the user")
         for subparser in commands.choices.values():
             subparser.add_argument("--as-agent", help="accepted for symmetry; a proposal changes nothing, so it is logged as no one's")
 
@@ -1429,7 +1437,12 @@ class ProposeCommands:
         Raises:
             RookClientError: if the agent or the rook cannot take it
         """
-        action = {"create-team": "create_team", "workdir": "add_workdir", "install-rook": "install_rook"}.get(
+        action = {
+            "create-team": "create_team",
+            "workdir": "add_workdir",
+            "install-rook": "install_rook",
+            "edit-playbook": "edit_playbook",
+        }.get(
             args.action,
             args.action,
         )
@@ -1488,6 +1501,8 @@ class ProposeCommands:
                 "agent_title": f"rook {name} on {alias}",
                 "text": "",
             })
+        elif args.action == "edit-playbook":
+            proposal.update(cls._playbook_edit(connection, args))
         elif args.action == "spawn":
             args.rook = cls._rook_name(connection, args.rook)
             rook = connection.request("GET", f"/v1/resources/rook/{urllib.parse.quote(args.rook, safe='')}")
@@ -1550,6 +1565,51 @@ class ProposeCommands:
         sys.stdout.write(line)
         sys.stdout.write("\nProposed. The user decides in Rookery; nothing was done. Do not do it another way.\n")
         return 0
+
+    @classmethod
+    def _playbook_edit(cls, connection: Connection, args: argparse.Namespace) -> dict[str, object]:
+        """The fields of a proposed edit to a playbook's program, checked against the program as roost holds
+        it and parsed whole by roost, so the user is only ever offered a program that runs.
+
+        Raises:
+            RookClientError: if the playbook has no program, the lines are not in it, or the result does not
+                parse
+        """
+        playbook = connection.request("GET", f"/v1/playbooks/{urllib.parse.quote(args.playbook, safe='')}")
+        source = str(playbook.get("source") or "")
+        if not source.strip():
+            raise RookClientError(f"playbook {args.playbook} is written as steps, not a program")
+        match = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+))?\s*", args.lines)
+        if not match:
+            raise RookClientError(f"--lines takes N or N-M: {args.lines!r}")
+        start_line = int(match.group(1))
+        end_line = int(match.group(2) or start_line)
+        list_lines = source.splitlines(keepends=True)
+        if not 1 <= start_line <= end_line <= len(list_lines):
+            raise RookClientError(f"the program has lines 1 to {len(list_lines)}, not {start_line} to {end_line}")
+        replacement = args.text if args.text is not None else sys.stdin.read()
+        if replacement and not replacement.endswith("\n"):
+            replacement += "\n"
+        original = "".join(list_lines[start_line - 1:end_line])
+        edited = "".join(list_lines[:start_line - 1]) + replacement + "".join(list_lines[end_line:])
+        try:
+            connection.request("POST", "/v1/playbooks/check", {"source": edited})
+        except RookClientError as err:
+            raise RookClientError(
+                f"the program would not parse once lines {start_line}-{end_line} are replaced "
+                f"(lines counted in the edited program): {err}"
+            ) from err
+        return {
+            "playbook": args.playbook,
+            "agent_title": str(playbook.get("name") or args.playbook),
+            "text": args.summary,
+            "payload": {
+                "start_line": start_line,
+                "end_line": end_line,
+                "original": original,
+                "replacement": replacement,
+            },
+        }
 
     @classmethod
     def _keep(cls, line: str) -> None:

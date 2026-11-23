@@ -31,6 +31,12 @@ pane it goes as that agent, which may do it only to a teammate. Raven proposes i
 (`rook-client propose playbook`) for the user to approve in Rookery. The load runs on
 the rook in the background, so fetching skills never holds up other deliveries.
 
+`rook-client propose edit-playbook <playbook> --lines N-M` proposes replacing lines of a
+playbook's CawLang program with the text on its standard input (or `--text`). It checks
+the lines against the program roost holds and has roost parse the edited program
+(`POST /v1/playbooks/check`), refusing one that does not parse, so the user is only
+offered a program that runs; Rookery saves it once they take it.
+
 ## Where skills are installed
 
 Per project, never globally, because the agents disagree about where to look and
