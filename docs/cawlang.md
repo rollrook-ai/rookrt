@@ -100,6 +100,9 @@ A handler's body runs between the agent's turns, never inside one. While a task 
 | `stop` | ends the task, or the handler, it is in |
 | `fail <text>` | ends the task, or the handler, it is in as failed, the text the reason |
 | `defer <do or run>`, or `defer` and a block | runs that as the task, or the handler, it is in ends (below) |
+| `async run <task>`, `let <name> = async run <task>` | runs a task beside this one, in a subagent; the name holds it (below) |
+| `wait [<name> ...]` | waits for those tasks run beside to end; with no name, for every one this task started |
+| `return [<value>]` | ends the task, its value the result a `wait` on it reads |
 
 ### Defer and fail
 
@@ -152,6 +155,29 @@ A condition is any of these, combined with `not`, `and`, `or` and parentheses, `
 | `<value> == <text>`, `<value> != <text>` | the value's text is, or is not, the text |
 | `<value> contains <text>` | the value's text, or one of its items, contains the text |
 | `true`, `false` | always, never |
+
+### Tasks beside: async, wait and return
+
+```
+task ship
+  let check = async run check
+  async run lint
+  do "Write the changelog while they run."
+  wait check
+  if check.error
+    fail "the check failed: {check.error}"
+  do "The check says: {check.result}"
+
+task check
+  do "Run every test."
+  return "all pass"
+```
+
+`async run` starts a task beside the one running, in a subagent of the agent's, and goes on at once. rook hands the agent a step to start the subagent in the background with a prompt naming the job; the first time the subagent ends a turn rook finds the job in its prompt, and from then hands it the task's steps one at a time as it ends each turn, as it does the agent's own: its questions it answers with `rook-caw answer --job <id>`, its handlers run in its job as it edits files or runs commands, and it keeps the program's rules and the task's own. A name set by `async run` holds the job: `{name.result}` is what the task returned, or the subagent's last reply when it returned nothing, and `{name.error}` why it failed, empty when it did not.
+
+`wait` with names waits for those jobs; with none, for every job the task started that is not done. While one runs, rook tells the agent to end its turn and does not wake it again until the jobs are done, which the harness does as a background subagent finishes. A task that reaches its end, however it ends, first waits for the jobs it started, then runs its defers. A subagent cannot start one of its own, and Codex starts none rook can drive: there `async run` runs the task in turn, as `run` would, its name holding the job all the same. A subagent that stops before its task ends fails its job.
+
+`return` ends the task as running out would, its value the result a `wait` reads; in a task run with plain `run` it only ends the task.
 
 ## Running a program
 

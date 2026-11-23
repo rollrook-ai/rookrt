@@ -386,6 +386,11 @@ class HookEventMapper:
         self._hook = str(map_payload.get("hook_event_name") or "")
 
     @property
+    def harness(self) -> str:
+        """The harness the hook fired in: claude or codex."""
+        return self._harness
+
+    @property
     def session_id(self) -> str:
         """The session the payload belongs to, which is the agent's id."""
         return self._session_id
@@ -2296,6 +2301,7 @@ class RookClient:
     CLIENT_START_HOOK = "SessionStart"
     CLIENT_PROMPT_HOOK = "UserPromptSubmit"
     CLIENT_TOOL_DONE_HOOK = "PostToolUse"
+    CLIENT_SUBAGENT_STOP_HOOK = "SubagentStop"
     """The harnesses whose hooks take context to add to the conversation, as rook tells an agent of its teams."""
     CLIENT_CONTEXT_HARNESSES = frozenset({"claude"})
     CLIENT_MESSAGE_SEPARATOR = "\n\n---\n\n"
@@ -2370,6 +2376,8 @@ class RookClient:
             if list_reasons:
                 json.dump({"decision": "block", "reason": cls.CLIENT_MESSAGE_SEPARATOR.join(list_reasons)}, sys.stdout)
                 list_events = [cls._still_thinking(event) for event in list_events]
+                if hook == cls.CLIENT_SUBAGENT_STOP_HOOK:
+                    list_events = [event for event in list_events if event["verb"] != "ended"]
             list_events = [event for event in list_events if cls._is_worth_sending(mapper, event)]
             briefing = cls._brief(harness, mapper, map_payload)
             if briefing:
@@ -2414,14 +2422,31 @@ class RookClient:
                     project,
                     str(map_payload.get("prompt") or ""),
                     is_session_start=hook == cls.CLIENT_START_HOOK,
+                    harness=mapper.harness,
                 )
                 if context:
                     list_contexts.append(context)
             elif hook == cls.CLIENT_TOOL_DONE_HOOK:
                 map_input = map_payload.get("tool_input")
-                caw.CawHook.tool(session_id, project, str(map_payload.get("tool_name") or ""), map_input if isinstance(map_input, dict) else {})
+                caw.CawHook.tool(
+                    session_id,
+                    project,
+                    str(map_payload.get("tool_name") or ""),
+                    map_input if isinstance(map_input, dict) else {},
+                    agent_id=str(map_payload.get("agent_id") or ""),
+                )
             elif hook == cls.CLIENT_STOP_HOOK:
-                instruction = caw.CawHook.stop(session_id, project)
+                instruction = caw.CawHook.stop(session_id, project, harness=mapper.harness)
+                if instruction:
+                    return [instruction]
+            elif hook == cls.CLIENT_SUBAGENT_STOP_HOOK:
+                instruction = caw.CawHook.subagent_stop(
+                    session_id,
+                    project,
+                    str(map_payload.get("agent_id") or ""),
+                    str(map_payload.get("agent_transcript_path") or ""),
+                    str(map_payload.get("last_assistant_message") or ""),
+                )
                 if instruction:
                     return [instruction]
         except (RookClientError, OSError, ValueError, KeyError, TypeError) as err:

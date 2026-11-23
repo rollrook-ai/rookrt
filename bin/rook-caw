@@ -56,6 +56,14 @@ class CawRun:
     """
 
     RUN_MODE_USE = "use"
+    """The key a handle to a task run beside, in a subagent, carries its job's id under."""
+    RUN_JOB_KEY = "job"
+    """What marks a subagent's prompt as a job of the run, its id after it."""
+    RUN_JOB_MARK = "[rook job "
+    RUN_JOB_PATTERN = re.compile(r"\[rook job (j[0-9]+) of playbook ")
+    RUN_JOB_TRANSCRIPT_HEAD_BYTES = 64 * 1024
+    """The harness whose agents start subagents rook can drive; elsewhere a task run beside runs in turn."""
+    RUN_SUBAGENT_HARNESS = "claude"
     """What a task or handler ended with, empty until one fails, as its defers and its caller read it."""
     RUN_ERROR_NAME = "error"
     RUN_MODE_DEBUG = "debug"
@@ -72,8 +80,15 @@ class CawRun:
         "text": 'rook-caw answer --text "<your answer>" --why "<your reason>"',
     }
 
-    def __init__(self, map_state: dict[str, object]) -> None:
+    def __init__(self, map_state: dict[str, object], root: "CawRun | None" = None, job_id: str | None = None) -> None:
         self.map_state = map_state
+        self.root = root or self
+        self.job_id = job_id
+
+    @property
+    def program(self) -> dict[str, object]:
+        """The program the run, or the job it is, walks."""
+        return self.root.map_state["program"]
 
     @classmethod
     def start(cls, session_id: str, playbook_id: str, program: dict[str, object], project: str, mode: str) -> "CawRun":
@@ -125,7 +140,10 @@ class CawRun:
             return None
 
     def save(self) -> None:
-        """Keep the run."""
+        """Keep the run, a job's within the run it belongs to."""
+        if self.root is not self:
+            self.root.save()
+            return
         path = self.path_of(str(self.map_state["session_id"]))
         path.parent.mkdir(parents=True, exist_ok=True)
         staging = path.with_name(path.name + ".tmp")
@@ -145,7 +163,7 @@ class CawRun:
     @property
     def rules(self) -> list[str]:
         """The program's standing rules, as the agent reads them."""
-        return [self._interpolate(str(rule["text"])) for rule in self.map_state["program"].get("rules") or []]
+        return [self._interpolate(str(rule["text"])) for rule in self.program.get("rules") or []]
 
     def rules_in_force(self) -> str:
         """Every rule in force now, as the agent is told them: the program's, then those of each task
@@ -186,7 +204,7 @@ class CawRun:
     def note_prompt(self, prompt: str) -> None:
         """Queue the handlers the user's prompt sets off, and let `on idle` fire again after this turn."""
         self.map_state["is_idle_fired"] = False
-        for index, handler in enumerate(self.map_state["program"].get("handlers") or []):
+        for index, handler in enumerate(self.program.get("handlers") or []):
             if handler["event"] == "prompt" and (not handler["pattern"] or str(handler["pattern"]) in prompt):
                 self._queue(index, prompt)
 
@@ -210,6 +228,9 @@ class CawRun:
                 return self._ask_text(pending, is_reminder=True)
         elif pending is not None and pending["kind"] == "do":
             self.trace("done", pending["line"], {"text": pending["text"]})
+        elif pending is not None and pending["kind"] == "wait":
+            if self._unfinished(pending["jobs"]):
+                return None
         self.map_state["pending"] = None
         self.map_state["reminders"] = 0
         if self.map_state["status"] == "paused":
@@ -241,22 +262,25 @@ class CawRun:
 
     def trace(self, kind: str, line: int, map_detail: dict[str, object]) -> None:
         """Record one event of the run, in its trace file and as an event for roost."""
-        self.map_state["seq"] = int(self.map_state["seq"]) + 1
+        root = self.root.map_state
+        root["seq"] = int(root["seq"]) + 1
+        if self.job_id:
+            map_detail = {**map_detail, "job": self.job_id}
         map_event = {
-            "seq": self.map_state["seq"],
+            "seq": root["seq"],
             "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "kind": kind,
             "line": line,
-            "playbook": self.map_state["playbook_id"],
-            "mode": self.map_state["mode"],
+            "playbook": root["playbook_id"],
+            "mode": root["mode"],
             **{key: self._trimmed(value) for key, value in map_detail.items()},
         }
-        path = self.trace_path_of(str(self.map_state["session_id"]))
+        path = self.trace_path_of(str(root["session_id"]))
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(map_event, ensure_ascii=False) + "\n")
         rook_client.EventQueue.append([{
-            "actor": {"kind": "agent", "id": self.map_state["session_id"]},
+            "actor": {"kind": "agent", "id": root["session_id"]},
             "verb": "caw",
             "at": map_event["at"],
             "detail": map_event,
@@ -323,6 +347,11 @@ class CawRun:
             self.map_state["pending"] = {"kind": "do", "line": line, "text": text}
             self.trace("step", line, {"text": text})
             return self._do_text(text, line)
+        if kind == "let" and statement["value"].get("kind") == "async":
+            frame["index"] += 1
+            frame["memo"] = {}
+            target = statement["value"]
+            return self._launch([str(name) for name in target.get("path") or [target["task"]]], line, frame, str(statement["name"]))
         if kind == "let":
             value = self._answered(memo, lambda: self._value(statement["value"], memo, self._key(frame, "value")))
             frame["scope"][statement["name"]] = value
@@ -380,6 +409,35 @@ class CawRun:
                 owner.setdefault("defers", []).append(frame["path"] + [frame["index"] - 1, "body"])
             self.trace("defer", line, {})
             return None
+        elif kind == "async":
+            frame["index"] += 1
+            frame["memo"] = {}
+            return self._launch([str(name) for name in statement.get("path") or [statement["task"]]], line, frame, None)
+        elif kind == "wait":
+            owner = self._innermost_call()
+            if statement["names"]:
+                list_jobs = [self._job_named(str(name)) for name in statement["names"]]
+            else:
+                list_jobs = list((owner or {}).get("jobs") or [])
+            list_waiting = self._unfinished(list_jobs)
+            if list_waiting:
+                self.map_state["pending"] = {"kind": "wait", "jobs": list_waiting, "line": line}
+                self.trace("waiting", line, {"jobs": list_waiting})
+                return self._wait_text(list_waiting, line)
+            frame["index"] += 1
+            frame["memo"] = {}
+            self.trace("joined", line, {"jobs": list_jobs})
+            return None
+        elif kind == "return":
+            value = ""
+            if statement["value"] is not None:
+                value = self._answered(memo, lambda: self._value(statement["value"], memo, self._key(frame, "value")))
+            owner = self._innermost_call()
+            if owner is not None and owner.get("exit") is None:
+                owner["exit"] = {"error": "", "result": value}
+            self.trace("return", line, {"value": value})
+            self._end_call("")
+            return None
         elif kind == "fail":
             reason = self._interpolate(str(statement["text"]))
             self.trace("failed", line, {"error": reason})
@@ -421,6 +479,11 @@ class CawRun:
                 self.trace("loop", statement["line"], {"round": frame["count"]})
                 return True
         if frame["kind"] in ("call", "handler"):
+            list_waiting = self._unfinished(list(frame.get("jobs") or []))
+            if list_waiting:
+                self.map_state["pending"] = {"kind": "wait", "jobs": list_waiting, "line": self._line_of(frame) or int(frame.get("line") or 0)}
+                self.trace("waiting", 0, {"jobs": list_waiting})
+                return False
             self._leave_call(frame)
             return True
         self.map_state["stack"].pop()
@@ -462,6 +525,11 @@ class CawRun:
         caller = self._innermost_call()
         if caller is not None and frame["kind"] == "call":
             caller["scope"]["error"] = error
+        job_id = frame.get("job") or (self.job_id if not self.map_state["stack"] and frame["kind"] == "call" else None)
+        if job_id:
+            job = self.root.map_state["jobs"][job_id]
+            job.update({"status": "done", "error": error, "result": frame["exit"].get("result", job.get("result", ""))})
+            self.trace("job done", 0, {"job": job_id, "error": error})
 
     def _end_call(self, error: str) -> None:
         """End the innermost task or handler now: leave the blocks inside it, and go to its end, where its
@@ -488,13 +556,15 @@ class CawRun:
         """The rules of the task a frame calls; none for any other frame."""
         if frame["kind"] != "call" or not frame.get("task"):
             return []
-        node: object = self.map_state["program"]
+        node: object = self.program
         for name in frame["task"]:
             node = node["tasks"][name]
         return [self._interpolate(str(rule["text"])) for rule in node.get("rules") or []]
 
     def _ask_pending_if_any(self) -> str | None:
         pending = self.map_state["pending"]
+        if pending and pending["kind"] == "wait":
+            return self._wait_text(pending["jobs"], int(pending["line"]))
         return self._ask_text(pending, is_reminder=False) if pending else None
 
     def _start_queued(self) -> bool:
@@ -502,7 +572,7 @@ class CawRun:
         if not self.map_state["queue"]:
             return False
         entry = self.map_state["queue"].pop(0)
-        handler = self.map_state["program"]["handlers"][entry["handler"]]
+        handler = self.program["handlers"][entry["handler"]]
         frame = self._call_frame(["handlers", entry["handler"], "body"], f"on {handler['event']}")
         frame["kind"] = "handler"
         frame["handler"] = entry["handler"]
@@ -515,7 +585,7 @@ class CawRun:
         """With nothing left to run, fire `on idle` once, else let the agent rest."""
         if not self.map_state["is_idle_fired"]:
             self.map_state["is_idle_fired"] = True
-            for index, handler in enumerate(self.map_state["program"].get("handlers") or []):
+            for index, handler in enumerate(self.program.get("handlers") or []):
                 if handler["event"] == "idle":
                     self._queue(index, "")
             if self.map_state["queue"]:
@@ -526,7 +596,7 @@ class CawRun:
         return None
 
     def _handler_admits(self, frame: dict[str, object]) -> bool:
-        condition = self.map_state["program"]["handlers"][frame["handler"]]["condition"]
+        condition = self.program["handlers"][frame["handler"]]["condition"]
         if condition is None:
             return True
         return self._condition(condition, frame.setdefault("memo", {}), "admits")
@@ -617,15 +687,19 @@ class CawRun:
                 break
             if frame["kind"] in ("call", "handler"):
                 break
-        if not is_found and name == self.RUN_ERROR_NAME and name not in (self.map_state["program"].get("constants") or {}):
+        if not is_found and name == self.RUN_ERROR_NAME and name not in (self.program.get("constants") or {}):
             value = ""
             is_found = True
         if not is_found:
-            map_constants = self.map_state["program"].get("constants") or {}
+            map_constants = self.program.get("constants") or {}
             if name not in map_constants:
                 raise CawError(f"no variable named {name}")
             constant = map_constants[name]
             value = constant["items"] if constant["kind"] == "list" else constant["text"]
+        if isinstance(value, dict) and self.RUN_JOB_KEY in value:
+            value = self._job_view(str(value[self.RUN_JOB_KEY]))
+            if field is None:
+                return value["result"]
         if field is None:
             return value
         if not isinstance(value, dict) or field not in value:
@@ -678,7 +752,7 @@ class CawRun:
     def _queue_matching(self, event: str, subject: str) -> None:
         if not subject:
             return
-        for index, handler in enumerate(self.map_state["program"].get("handlers") or []):
+        for index, handler in enumerate(self.program.get("handlers") or []):
             if handler["event"] == event and self.matches(str(handler["pattern"]), subject, is_path=event == "edit"):
                 self._queue(index, subject)
 
@@ -719,10 +793,122 @@ class CawRun:
                 index += 1
         return re.fullmatch(expression, subject, flags=re.DOTALL) is not None
 
+    def _answer_hint(self, form: str) -> str:
+        hint = self.RUN_ANSWER_HINTS[form]
+        return hint.replace("rook-caw answer", f"rook-caw answer --job {self.job_id}") if self.job_id else hint
+
+    def _launch(self, list_names: list[str], line: int, frame: dict[str, object], handle_name: str | None) -> str | None:
+        """Start a task beside the one running, in a subagent the agent starts, or here, in turn, where no
+        subagent can be: within a subagent, or on a harness without them. The handle goes in the frame's
+        variable when one is named; the step to start the subagent is returned, if one is started."""
+        root = self.root.map_state
+        root["job_count"] = int(root.get("job_count") or 0) + 1
+        job_id = f"j{root['job_count']}"
+        owner = self._innermost_call()
+        if owner is not None:
+            owner.setdefault("jobs", []).append(job_id)
+        label = ".".join(list_names)
+        is_here = self.job_id is not None or root.get("harness") not in (None, "", self.RUN_SUBAGENT_HARNESS)
+        job: dict[str, object] = {"id": job_id, "task": list_names, "status": "here" if is_here else "starting", "result": "", "error": "", "agent_id": ""}
+        root.setdefault("jobs", {})[job_id] = job
+        if handle_name:
+            frame["scope"][handle_name] = {self.RUN_JOB_KEY: job_id}
+        if is_here:
+            self.trace("async", line, {"task": label, "job": job_id, "here": True})
+            self._enter_task(list_names, line)
+            self.map_state["stack"][-1]["job"] = job_id
+            return None
+        job.update({
+            "session_id": root["session_id"],
+            "playbook_id": root["playbook_id"],
+            "project": root["project"],
+            "mode": self.RUN_MODE_USE,
+            "status": "starting",
+            "stack": [],
+            "queue": [],
+            "pending": None,
+            "answers": {},
+            "reminders": 0,
+            "is_idle_fired": True,
+            "breakpoints": [],
+            "is_stepping": False,
+            "notices": [],
+        })
+        job_run = CawRun(job, root=self.root, job_id=job_id)
+        if self.rules:
+            job["notices"].append("Standing rules of the playbook:\n" + "\n".join(f"- {rule}" for rule in self.rules))
+        job_run._enter_task(list_names, line)
+        prompt = (
+            f"{self.RUN_JOB_MARK}{job_id} of playbook {root['playbook_id']}] You carry out task {label} of this "
+            "playbook for rook, which hands you its steps one at a time. Say you are ready and end your turn; "
+            "then do each step it gives you, and end your turn after each."
+        )
+        text = (
+            f"Start a subagent in the background (the Agent tool, run_in_background) for task {label}, with exactly "
+            f"this prompt:\n\n{prompt}\n\nDo not wait for it or do its work; once it is started, end your turn."
+        )
+        self.map_state["pending"] = {"kind": "do", "line": line, "text": f"start a subagent for task {label}"}
+        self.trace("async", line, {"task": label, "job": job_id})
+        return self._do_text(text, line)
+
+    def job(self, job_id: str) -> "CawRun | None":
+        """The run of a job started in a subagent."""
+        job = (self.root.map_state.get("jobs") or {}).get(job_id)
+        if not job or "stack" not in job:
+            return None
+        return CawRun(job, root=self.root, job_id=job_id)
+
+    def job_of_agent(self, agent_id: str, transcript_path: str) -> "CawRun | None":
+        """The job a subagent runs, found the first time from the prompt in its transcript."""
+        map_jobs = self.root.map_state.get("jobs") or {}
+        for job_id, job in map_jobs.items():
+            if job.get("agent_id") == agent_id:
+                return self.job(job_id)
+        try:
+            with open(transcript_path, encoding="utf-8") as handle:
+                head = handle.read(self.RUN_JOB_TRANSCRIPT_HEAD_BYTES)
+        except OSError:
+            return None
+        for match in self.RUN_JOB_PATTERN.finditer(head):
+            job = map_jobs.get(match.group(1))
+            if job and job.get("status") == "starting" and not job.get("agent_id"):
+                job.update({"agent_id": agent_id, "status": "running"})
+                return self.job(match.group(1))
+        return None
+
+    def _job_named(self, name: str) -> str:
+        value = None
+        for frame in reversed(self.map_state["stack"]):
+            if name in frame["scope"]:
+                value = frame["scope"][name]
+                break
+            if frame["kind"] in ("call", "handler"):
+                break
+        if not isinstance(value, dict) or self.RUN_JOB_KEY not in value:
+            raise CawError(f"wait names {name}, which no async run set")
+        return str(value[self.RUN_JOB_KEY])
+
+    def _unfinished(self, list_jobs: list[str]) -> list[str]:
+        map_jobs = self.root.map_state.get("jobs") or {}
+        return [job_id for job_id in list_jobs if (map_jobs.get(job_id) or {}).get("status") != "done"]
+
+    def _job_view(self, job_id: str) -> dict[str, object]:
+        job = (self.root.map_state.get("jobs") or {}).get(job_id) or {}
+        return {"result": job.get("result", ""), "error": job.get("error", ""), "done": job.get("status") == "done"}
+
+    def _wait_text(self, list_jobs: list[str], line: int) -> str:
+        map_jobs = self.root.map_state.get("jobs") or {}
+        names = ", ".join(".".join(map_jobs[job_id]["task"]) for job_id in list_jobs if job_id in map_jobs)
+        return (
+            self._notices_first()
+            + f"[playbook {self.root.map_state['playbook_id']}, line {line}] Wait for the subagents running {names} "
+            "to finish. Do nothing else meanwhile; end your turn now, and rook goes on as they finish."
+        )
+
     def _do_text(self, text: str, line: int) -> str:
         return (
             self._notices_first()
-            + f"[playbook {self.map_state['playbook_id']}, line {line}] {text}\n\n"
+            + f"[playbook {self.root.map_state['playbook_id']}, line {line}] {text}\n\n"
             "When this is done, end your turn; rook hands you the playbook's next step."
         )
 
@@ -736,7 +922,7 @@ class CawRun:
             self._notices_first()
             + f"[playbook {self.map_state['playbook_id']}, line {pending['line']}] {lead}Judge this, from what you know "
             f"and can check now: {pending['question']}\n\n"
-            f"Answer with: {self.RUN_ANSWER_HINTS[pending['form']]}\nThen end your turn."
+            f"Answer with: {self._answer_hint(pending['form'])}\nThen end your turn."
         )
 
     def _call_frame(self, path: list[object], label: str) -> dict[str, object]:
@@ -746,7 +932,7 @@ class CawRun:
         return {"kind": "block", "path": path, "index": 0, "scope": {}, "memo": {}}
 
     def _node(self, path: list[object]) -> object:
-        node: object = self.map_state["program"]
+        node: object = self.program
         for step in path:
             node = node[step]
         return node
@@ -756,7 +942,7 @@ class CawRun:
         if frame["index"] < len(body):
             return int(body[frame["index"]]["line"])
         if frame["kind"] == "handler":
-            return int(self.map_state["program"]["handlers"][frame["handler"]]["line"])
+            return int(self.program["handlers"][frame["handler"]]["line"])
         if frame["kind"] == "while":
             return int(self._node(frame["statement"])["line"])
         return 0
@@ -938,6 +1124,10 @@ class CawDebugger:
             "breakpoints": map_state.get("breakpoints") or [],
             "is_stepping": bool(map_state.get("is_stepping")),
             "queue": map_state["queue"],
+            "jobs": [
+                {key: job.get(key) for key in ("id", "task", "status", "agent_id", "result", "error")}
+                for job in (map_state.get("jobs") or {}).values()
+            ],
             "trace": list_trace,
         }
 
@@ -960,12 +1150,19 @@ class CawHook:
     tool call sets off, and the next step as the agent finishes a turn."""
 
     @staticmethod
-    def context(session_id: str, project: str, prompt: str, is_session_start: bool) -> str:
+    def note_harness(run: CawRun, harness: str) -> None:
+        """Keep which harness the session runs, for whether its tasks run beside in subagents."""
+        if harness:
+            run.map_state["harness"] = harness
+
+    @staticmethod
+    def context(session_id: str, project: str, prompt: str, is_session_start: bool, harness: str = "") -> str:
         """The rules to tell the agent, once a session and again whenever it starts over, as after its
         context is compacted, noting a prompt's handlers; empty when there is nothing to tell."""
         run = CawSession.run_for_hook(session_id, project)
         if run is None:
             return ""
+        CawHook.note_harness(run, harness)
         if not is_session_start:
             run.note_prompt(prompt)
         is_told = bool(run.map_state.get("is_ruled"))
@@ -982,23 +1179,49 @@ class CawHook:
         return f"Standing rules of playbook {run.map_state['playbook_id']}:\n{rules}"
 
     @staticmethod
-    def tool(session_id: str, project: str, tool_name: str, map_input: dict[str, object]) -> None:
-        """Note a tool call the agent made, for the handlers it sets off."""
+    def tool(session_id: str, project: str, tool_name: str, map_input: dict[str, object], agent_id: str = "") -> None:
+        """Note a tool call the agent, or one of its subagents running a job, made, for the handlers it sets
+        off in that run."""
         run = CawSession.run_for_hook(session_id, project)
         if run is None:
             return
-        run.note_tool(tool_name, map_input)
+        target = run
+        for job in (run.map_state.get("jobs") or {}).values():
+            if agent_id and job.get("agent_id") == agent_id:
+                target = run.job(str(job["id"])) or run
+        target.note_tool(tool_name, map_input)
         run.save()
 
     @staticmethod
-    def stop(session_id: str, project: str) -> str:
+    def stop(session_id: str, project: str, harness: str = "") -> str:
         """The playbook's next step for an agent finishing its turn; empty when it has none."""
         run = CawSession.run_for_hook(session_id, project)
         if run is None:
             return ""
+        CawHook.note_harness(run, harness)
         instruction = run.next_step() or ""
         run.save()
         return instruction
+
+    @staticmethod
+    def subagent_stop(session_id: str, project: str, agent_id: str, transcript_path: str, last_message: str) -> str:
+        """The next step of the job a subagent runs, as it finishes a turn; empty when it runs none, or its
+        job is done, its result its last reply when it returned none."""
+        run = CawSession.run_for_hook(session_id, project)
+        if run is None or not agent_id:
+            return ""
+        job_run = run.job_of_agent(agent_id, transcript_path)
+        if job_run is None:
+            return ""
+        instruction = job_run.next_step()
+        job = job_run.map_state
+        if instruction is None and job.get("status") != "done" and job_run.map_state["stack"]:
+            job.update({"status": "done", "error": "the subagent stopped before its task ended"})
+            job_run.trace("job done", 0, {"job": job_run.job_id, "error": job["error"]})
+        if job.get("status") == "done" and not job.get("result"):
+            job["result"] = last_message
+        run.save()
+        return instruction or ""
 
 
 class CawCli:
@@ -1028,7 +1251,12 @@ class CawCli:
             value = args.text
         else:
             raise CawError("say yes or no, give --item, --none or --text")
-        run.answer({"value": value, "why": args.why})
+        target = run
+        if args.job:
+            target = run.job(args.job)
+            if target is None:
+                raise CawError(f"this session's playbook runs no job {args.job}")
+        target.answer({"value": value, "why": args.why})
         run.save()
         print("Answer recorded. End your turn; rook moves the playbook on.")
         return 0
@@ -1059,6 +1287,7 @@ def main(list_argv: list[str] | None = None) -> int:
     answer_parser.add_argument("--none", action="store_true", help="an empty list")
     answer_parser.add_argument("--text", help="a text answer")
     answer_parser.add_argument("--why", required=True, help="the reason for the answer")
+    answer_parser.add_argument("--job", default="", help="the job the question is from, as a subagent running one is told")
     status_parser = commands.add_parser("status", help="where the playbook's program stands")
     status_parser.add_argument("--session", help="the session; this pane's by default")
     debug_parser = commands.add_parser("debug", help="a debugger command on a session's run, on this machine")

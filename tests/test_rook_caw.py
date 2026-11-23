@@ -171,6 +171,92 @@ class CawRunTest(RookHomeTest):
         self.assertIn("Error now: []", run.next_step())
         self.assertIsNone(run.next_step())
 
+    SHIP = (
+        'rule "be brief"\n'
+        'task ship\n'
+        '  task check\n'
+        '    rule "run the slow tests too"\n'
+        '    if ask "Is the build clean?"\n'
+        '      do "Run the tests."\n'
+        '    return "all pass"\n'
+        '  let job = async run check\n'
+        '  do "Write the changelog."\n'
+        '  wait job\n'
+        '  do "Check said: {job.result} [{job.error}]"\n'
+        'start ship\n'
+    )
+
+    def subagent_transcript(self, step: str) -> str:
+        job = step.split("[rook job ", 1)[1].split("]", 1)[0]
+        path = Path(self.project) / "agent.jsonl"
+        path.write_text(json.dumps({"type": "user", "message": {"content": f"[rook job {job}]"}}) + "\n")
+        return str(path)
+
+    def test_an_async_task_runs_in_a_subagent_rook_drives_and_wait_takes_its_return(self) -> None:
+        run = self.run_of(self.SHIP)
+        run.map_state["harness"] = "claude"
+        step = run.next_step()
+        self.assertIn("Start a subagent in the background", step)
+        self.assertIn("[rook job j1 of playbook pb]", step)
+        transcript = self.subagent_transcript(step)
+        self.assertIn("Write the changelog.", run.next_step())
+        self.assertIn("Wait for the subagents running ship.check to finish", run.next_step())
+        self.assertIsNone(run.next_step())
+        job = run.job_of_agent("agent-7", transcript)
+        first = job.next_step()
+        self.assertIn("Standing rules of the playbook:\n- be brief", first)
+        self.assertIn("- run the slow tests too", first)
+        self.assertIn("rook-caw answer --job j1 yes", first)
+        job.answer({"value": True, "why": "it built"})
+        self.assertIn("Run the tests.", job.next_step())
+        self.assertIsNone(job.next_step())
+        self.assertEqual((run.map_state["jobs"]["j1"]["status"], run.map_state["jobs"]["j1"]["result"]), ("done", "all pass"))
+        self.assertEqual(run.job_of_agent("agent-7", transcript).job_id, "j1")
+        self.assertIn("Check said: all pass []", run.next_step())
+        self.assertIsNone(run.next_step())
+
+    def test_without_subagents_an_async_task_runs_in_turn(self) -> None:
+        run = self.run_of(self.SHIP)
+        run.map_state["harness"] = "codex"
+        self.assertIn("Is the build clean?", run.next_step())
+        run.answer({"value": False, "why": "warnings"})
+        self.assertIn("Write the changelog.", run.next_step())
+        self.assertIn("Check said: all pass []", run.next_step())
+
+    def test_a_task_waits_for_its_subagents_before_its_defers(self) -> None:
+        run = self.run_of(
+            'task ship\n'
+            '  defer do "Clean up."\n'
+            '  async run lint\n'
+            '  do "Write the changelog."\n'
+            'task lint\n'
+            '  do "Lint."\n'
+            'start ship\n'
+        )
+        run.map_state["harness"] = "claude"
+        transcript = self.subagent_transcript(run.next_step())
+        self.assertIn("Write the changelog.", run.next_step())
+        self.assertIn("Wait for the subagents running lint", run.next_step())
+        self.assertIsNone(run.next_step())
+        job = run.job_of_agent("agent-8", transcript)
+        self.assertIn("Lint.", job.next_step())
+        self.assertIsNone(job.next_step())
+        self.assertIn("Clean up.", run.next_step())
+
+    def test_a_subagent_that_stops_early_fails_its_job(self) -> None:
+        run = self.run_of(self.SHIP)
+        transcript = self.subagent_transcript(run.next_step())
+        with mock.patch.object(rook_caw.CawSession, "run_for_hook", return_value=run):
+            rook_caw.CawHook.note_harness(run, "claude")
+            self.assertIn("Is the build clean?", rook_caw.CawHook.subagent_stop(SESSION, self.project, "agent-9", transcript, ""))
+            run.job("j1").map_state["status"] = "running"
+            run.job("j1").map_state["pending"] = None
+            run.job("j1").map_state["stack"][-1]["index"] = 0
+            with mock.patch.object(rook_caw.CawRun, "next_step", return_value=None):
+                self.assertEqual(rook_caw.CawHook.subagent_stop(SESSION, self.project, "agent-9", transcript, "gave up"), "")
+        self.assertEqual(run.map_state["jobs"]["j1"]["error"], "the subagent stopped before its task ended")
+        self.assertEqual(run.map_state["jobs"]["j1"]["result"], "gave up")
+
     def test_commands_decide_and_an_edit_sets_a_handler_off(self) -> None:
         source = '''
 on edit "src/**" if sh "test -f marker"
@@ -322,6 +408,24 @@ class CawHookTest(RookHomeTest):
             self.assertEqual(rook_caw.main(["answer", "--item", "#7", "--why", "listed"]), 0)
         output = json.loads(self.hook({"hook_event_name": "Stop"}))
         self.assertIn("Reproduce #7.", output["reason"])
+
+    def test_a_subagent_running_a_job_is_kept_going_with_its_steps(self) -> None:
+        resolved = rook_client.RookPaths.state_dir() / "playbooks" / "pb.json"
+        resolved.write_text(json.dumps({"id": "pb", "program": CawProgram.parse(CawRunTest.SHIP)}))
+        output = json.loads(self.hook({"hook_event_name": "Stop"}))
+        self.assertIn("[rook job j1 of playbook pb]", output["reason"])
+        transcript = self.home / "agent-j1.jsonl"
+        transcript.write_text(json.dumps({"type": "user", "message": {"content": "[rook job j1 of playbook pb] ..."}}) + "\n")
+        output = json.loads(self.hook({
+            "hook_event_name": "SubagentStop",
+            "agent_id": "agent-1",
+            "agent_type": "general-purpose",
+            "agent_transcript_path": str(transcript),
+            "last_assistant_message": "ready",
+        }))
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("Is the build clean?", output["reason"])
+        self.assertIn("rook-caw answer --job j1", output["reason"])
 
 
 if __name__ == "__main__":
