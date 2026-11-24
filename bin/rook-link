@@ -806,7 +806,7 @@ class RookSignIn:
 
 class FolderTrust:
     """The answer to the question a code agent asks the first time it starts in a directory, whether the
-    user trusts the files there, given ahead for a session Rookery or Raven starts, which no one is at the
+    user trusts the files there, given ahead for a session RollRook or Raven starts, which no one is at the
     keyboard to answer. Written where the agent keeps it, as the agent writes it when the user says yes."""
 
     TRUST_CLAUDE_FILE = ".claude.json"
@@ -1013,8 +1013,8 @@ class DeliveryDesk:
         thread = str(map_options.get("thread") or "")
         team = str(map_options.get("team") or "")
         sender = f'agent {sender_id}' + (f' ("{map_options["sender_title"]}")' if map_options.get("sender_title") else "")
-        if map_options.get("sender_rook") == "rookery":
-            sender = f"Raven, the user's assistant in Rookery, speaking for the user ({sender})"
+        if map_options.get("sender_rook") == "rollrook":
+            sender = f"Raven, the user's assistant in RollRook, speaking for the user ({sender})"
         heading = f"Message from {sender}" + (f" to team {team}" if team else "") + ", through rook"
         if thread:
             heading += f" (thread {thread})"
@@ -1624,7 +1624,7 @@ class RookLinkCli:
             print("rook-link is starting")
             return 0
         print(f"rook-link is {'up to' if map_status.get('up') else 'down:'} {map_status.get('detail')}")
-        print(f"prompts from Rookery and other agents: {'on' if rook_client.RookConfig.accepts_prompts() else 'off'}")
+        print(f"prompts from RollRook and other agents: {'on' if rook_client.RookConfig.accepts_prompts() else 'off'}")
         return 0
 
     @staticmethod

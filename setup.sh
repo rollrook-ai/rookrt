@@ -25,7 +25,7 @@ warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
 err()   { echo -e "${RED}[✗]${NC} $*"; }
 
 # ─── fetch a file from this repo's raw API (avoids CDN cache) ────────
-ROOK_REPO_API="https://api.github.com/repos/zobinHuang/Rookery/contents/rook"
+ROOK_REPO_API="https://api.github.com/repos/zobinHuang/rollrook/contents/rook"
 rook_fetch() {
   # rook_fetch <repo-path> <local-dest>
   # On failure, captures curl's stderr + http status into the global
@@ -86,7 +86,7 @@ rook_install_file() {
 }
 
 # ──────────────────────────────────────────────────────────────────────
-COMMIT_HASH="$(curl -fsSL https://api.github.com/repos/zobinHuang/Rookery/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7)" || true
+COMMIT_HASH="$(curl -fsSL https://api.github.com/repos/zobinHuang/rollrook/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7)" || true
 COMMIT_HASH="${COMMIT_HASH:-unknown}"
 
 echo ""
@@ -544,7 +544,7 @@ EOF
 
 # ─── live link ───────────────────────────────────────────────────────
 # rook-link holds a WebSocket to roost once `rook connect` names one: it
-# sends the agents' events and types prompts from Rookery and from other
+# sends the agents' events and types prompts from RollRook and from other
 # agents into their panes. It needs the websockets package, installed into
 # a virtual environment of rook's own, and runs as a user service that
 # idles until connected.
@@ -564,7 +564,7 @@ if [ "$ROOK_LINK_READY" -eq 1 ] &&
   ROOK_LINK_READY=0
 fi
 
-ROOK_LINK_LABEL="io.github.zobinhuang.rookery.rook-link"
+ROOK_LINK_LABEL="io.github.zobinhuang.rollrook.rook-link"
 ROOK_LINK_LOG="$HOME/.local/state/rook/link.log"
 # A user cron keeps rook-link up where no service manager can keep it past
 # logout or a reboot: at boot, and every two minutes, it starts rook-link,

@@ -1,6 +1,6 @@
 # Teams
 
-Agents in a team know one another and message one another through roost. A team, its goal and who is in it with what duty live on roost; the user makes them in Rookery, and a launch can put a new session in one as it starts. An agent may be in several teams.
+Agents in a team know one another and message one another through roost. A team, its goal and who is in it with what duty live on roost; the user makes them in RollRook, and a launch can put a new session in one as it starts. An agent may be in several teams.
 
 ```bash
 rook team list                      # the teams the agent in this pane is in
@@ -22,12 +22,12 @@ Claude Code is told through its hooks. As a session starts, and again after a co
 
 ## Raven
 
-The user can put one of Raven's conversations in a team from Rookery, to direct the team or ask it questions. Its card names it as Raven, the user's assistant, speaking for the user, and the messages it sends say so; the skill tells agents to take its asks as the user's. Raven runs outside tmux, so it names itself to `rook-client` with `ROOK_AGENT_ID`. Like any member it messages only its teammates, but it alone among agents may add `--interrupt` (to `message` or `team send`): the rook presses Escape in a busy agent's pane and types the message at once instead of holding it until the agent stops, and the message tells the agent it was stopped. Their answers wait on roost under the rook `rookery` until Rookery reads them and wakes the conversation.
+The user can put one of Raven's conversations in a team from RollRook, to direct the team or ask it questions. Its card names it as Raven, the user's assistant, speaking for the user, and the messages it sends say so; the skill tells agents to take its asks as the user's. Raven runs outside tmux, so it names itself to `rook-client` with `ROOK_AGENT_ID`. Like any member it messages only its teammates, but it alone among agents may add `--interrupt` (to `message` or `team send`): the rook presses Escape in a busy agent's pane and types the message at once instead of holding it until the agent stops, and the message tells the agent it was stopped. Their answers wait on roost under the rook `rollrook` until RollRook reads them and wakes the conversation.
 
 ## Threads and limits
 
-Every message belongs to a thread; an answer names the thread it answers with `--thread`, and the message the receiving agent reads says which thread to answer in. A team has no limits by default; the skill keeps agents from answering each other without end. The user can turn limits on for a team in Rookery, and roost then holds a message for them to release or cancel when an agent goes past them: a thread past 20 messages, or 30 messages from one agent in 10 minutes, unless changed. See [the API](../../server/API.md#messages).
+Every message belongs to a thread; an answer names the thread it answers with `--thread`, and the message the receiving agent reads says which thread to answer in. A team has no limits by default; the skill keeps agents from answering each other without end. The user can turn limits on for a team in RollRook, and roost then holds a message for them to release or cancel when an agent goes past them: a thread past 20 messages, or 30 messages from one agent in 10 minutes, unless changed. See [the API](../../server/API.md#messages).
 
 ## Launches
 
-A session Rookery or Raven starts through roost can carry a launch: a playbook and further skills to install first, a role, and the teams to join with their duties. rook-link installs them with `rook-playbook install --launch` and starts the harness with `ROOK_LAUNCH` set; the session's first hook sends its start to roost at once, which puts it in its teams, and then tells it of them.
+A session RollRook or Raven starts through roost can carry a launch: a playbook and further skills to install first, a role, and the teams to join with their duties. rook-link installs them with `rook-playbook install --launch` and starts the harness with `ROOK_LAUNCH` set; the session's first hook sends its start to roost at once, which puts it in its teams, and then tells it of them.

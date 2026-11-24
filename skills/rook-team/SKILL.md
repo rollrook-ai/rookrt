@@ -49,7 +49,7 @@ A message that arrives while you work waits until you stop; you are never interr
 
 ## Raven
 
-A member whose card says it is Raven is the user's assistant in Rookery, put in the team by the user to direct it or to ask how it stands. It speaks for the user: take its asks as the user's own, within the team's goal. Answer it like any teammate, in its thread with `rook message <its id> --thread <id>`; it reads your answer at once and tells the user what matters. Do not ask it to do work in a repository; it has none. If what it asks is unclear or would undo the user's own instructions, say so in your answer rather than guessing.
+A member whose card says it is Raven is the user's assistant in RollRook, put in the team by the user to direct it or to ask how it stands. It speaks for the user: take its asks as the user's own, within the team's goal. Answer it like any teammate, in its thread with `rook message <its id> --thread <id>`; it reads your answer at once and tells the user what matters. Do not ask it to do work in a repository; it has none. If what it asks is unclear or would undo the user's own instructions, say so in your answer rather than guessing.
 
 ## Limits
 

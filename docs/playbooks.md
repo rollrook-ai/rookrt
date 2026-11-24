@@ -28,14 +28,14 @@ The same works from anywhere roost reaches: `rook playbook <agent> <playbook> [t
 asks the agent's rook to load the playbook into the agent's project in place of the
 one its pane follows, then types the text, if any, as a prompt; inside an agent's
 pane it goes as that agent, which may do it only to a teammate. Raven proposes it
-(`rook-client propose playbook`) for the user to approve in Rookery. The load runs on
+(`rook-client propose playbook`) for the user to approve in RollRook. The load runs on
 the rook in the background, so fetching skills never holds up other deliveries.
 
 `rook-client propose edit-playbook <playbook> --lines N-M` proposes replacing lines of a
 playbook's CawLang program with the text on its standard input (or `--text`). It checks
 the lines against the program roost holds and has roost parse the edited program
 (`POST /v1/playbooks/check`), refusing one that does not parse, so the user is only
-offered a program that runs; Rookery saves it once they take it.
+offered a program that runs; RollRook saves it once they take it.
 
 ## Where skills are installed
 
@@ -90,4 +90,4 @@ switching back to a playbook you have used before costs no network at all.
 
 ## Private repositories
 
-A skill in a private repository installs like any other once the user registers a token for the repository's host in Rookery (Settings, Roost, Git Credentials), which keeps it on roost (../../server/API.md#git-credentials). Before fetching a skill from a repository reached over `https`, `rook-playbook` asks roost for the token of its host and hands it to git through its environment and a helper on git's command line, for those fetches alone: it is never written to disk here and never shows in a process listing. A repository reached over ssh uses the machine's own keys.
+A skill in a private repository installs like any other once the user registers a token for the repository's host in RollRook (Settings, Roost, Git Credentials), which keeps it on roost (../../server/API.md#git-credentials). Before fetching a skill from a repository reached over `https`, `rook-playbook` asks roost for the token of its host and hands it to git through its environment and a helper on git's command line, for those fetches alone: it is never written to disk here and never shows in a process listing. A repository reached over ssh uses the machine's own keys.

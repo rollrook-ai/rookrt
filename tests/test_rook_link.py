@@ -184,10 +184,10 @@ class DeliveryDeskTest(AgentInPaneTest):
             "d-1",
             "is v2 tagged?",
             {"kind": "agent", "id": "raven-1"},
-            options={"thread": "t-1", "sender_title": "Release check", "sender_rook": "rookery"},
+            options={"thread": "t-1", "sender_title": "Release check", "sender_rook": "rollrook"},
         ))
         self.assertIn(
-            "Message from Raven, the user's assistant in Rookery, speaking for the user (agent raven-1 (\"Release check\")), through rook",
+            "Message from Raven, the user's assistant in RollRook, speaking for the user (agent raven-1 (\"Release check\")), through rook",
             typed,
         )
         self.assertIn('rook message raven-1 --thread t-1 "..."', typed)
@@ -227,7 +227,7 @@ class DeliveryDeskTest(AgentInPaneTest):
             "d-1",
             "stop, the schema changed",
             raven,
-            options={"thread": "t-1", "sender_rook": "rookery", "interrupt": True},
+            options={"thread": "t-1", "sender_rook": "rollrook", "interrupt": True},
         ))
         with mock.patch.object(rook_link.DeliveryDesk, "DESK_INTERRUPT_SETTLE_SECONDS", 0):
             self.desk.process(accepts_prompts=True)
@@ -562,7 +562,7 @@ class PaneTyperTest(unittest.TestCase):
 
     def test_text_is_pasted_and_submitted(self) -> None:
         agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=self.pane)
-        rook_link.PaneTyper().type(agent_pane, "rook-d-1", "hello from rookery")
+        rook_link.PaneTyper().type(agent_pane, "rook-d-1", "hello from rollrook")
         time.sleep(0.3)
         screen = subprocess.run(
             [*self.tmux, "capture-pane", "-p", "-t", self.pane],
@@ -570,7 +570,7 @@ class PaneTyperTest(unittest.TestCase):
             text=True,
             check=True,
         ).stdout
-        self.assertGreaterEqual(screen.count("hello from rookery"), 2)
+        self.assertGreaterEqual(screen.count("hello from rollrook"), 2)
 
     def test_a_pane_tells_whether_its_agent_still_runs_under_its_shell(self) -> None:
         fake_claude = os.path.join(self._tmp, "claude")

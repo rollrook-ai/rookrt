@@ -522,7 +522,7 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertIn("would not parse", stderr.getvalue())
         self.assertIn("lines 1 to 4", stderr.getvalue())
 
-    def test_a_proposal_is_kept_for_rookery_however_its_output_is_passed_on(self) -> None:
+    def test_a_proposal_is_kept_for_rollrook_however_its_output_is_passed_on(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
         kept = self.home / "proposals.jsonl"
         with mock.patch.dict(os.environ, {"ROOK_PROPOSALS_FILE": str(kept)}):
@@ -554,7 +554,7 @@ class AgentCommandsTest(QueueAndSendTest):
             self.assertEqual(rook_client.main(["propose", "install-rook", "hacc", "--name", "bad name"]), 1)
         self.assertIn("already", stderr.getvalue())
 
-    def test_a_parent_workdir_is_proposed_for_a_host_rookery_knows(self) -> None:
+    def test_a_parent_workdir_is_proposed_for_a_host_rollrook_knows(self) -> None:
         (self.home / "config" / "rook" / "hosts.json").write_text(json.dumps({
             "hosts": [{"alias": "b300", "address": "47.0.0.1", "rook": "alibaba-b300-0", "online": True, "workdirs": []}],
         }))
@@ -668,24 +668,24 @@ class TeamCommandsTest(QueueAndSendTest):
         self.assertIn("v2 is tagged", inbox)
 
     def test_raven_in_a_team_is_named_for_what_it_is(self) -> None:
-        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rookery"})
+        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
         self.server.roster.join("api", "raven", "directs the release", None)
         output = self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"})
         context = output["hookSpecificOutput"]["additionalContext"]
-        self.assertIn('agent raven "Release check" is Raven, the user\'s assistant in Rookery', context)
+        self.assertIn('agent raven "Release check" is Raven, the user\'s assistant in RollRook', context)
         self.assertIn("duty here: directs the release", context)
 
     def test_raven_messages_its_teammates_as_itself(self) -> None:
-        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rookery"})
+        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
         self.server.roster.join("api", "raven", "directs the release", None)
         with mock.patch.object(rook_client.AgentPane, "session_here", return_value="raven"):
             self.run_client(["message", "a", "is", "v2", "tagged?"])
         [delivery] = self.server.deliveries.list_recent(agent_id="a", limit=1)
         self.assertEqual(delivery.sender, ResourceRef("agent", "raven"))
-        self.assertEqual(delivery.map_options["sender_rook"], "rookery")
+        self.assertEqual(delivery.map_options["sender_rook"], "rollrook")
 
     def test_raven_interrupts_a_teammate_with_a_message_and_an_agent_cannot(self) -> None:
-        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rookery"})
+        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
         self.server.roster.join("api", "raven", "directs the release", None)
         with mock.patch.object(rook_client.AgentPane, "session_here", return_value="raven"):
             self.run_client(["message", "a", "--interrupt", "stop,", "the", "schema", "changed"])
@@ -730,7 +730,7 @@ class TeamCommandsTest(QueueAndSendTest):
             self.assertEqual(rook_client.main(["propose", "create-team", "api", "--name", "API"]), 1)
         self.assertEqual(self.server.roster.members_of(self.server.roster.teams()[0]).keys(), {"a", "b"})
 
-    def test_hosts_are_read_as_rookery_wrote_them(self) -> None:
+    def test_hosts_are_read_as_rollrook_wrote_them(self) -> None:
         (self.home / "config" / "rook" / "hosts.json").write_text(json.dumps({
             "hosts": [{
                 "alias": "b300",

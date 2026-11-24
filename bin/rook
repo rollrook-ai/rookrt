@@ -23,7 +23,7 @@ usage() {
   echo "  rook me [role|focus <text>] Who this agent is to its teammates, and what it works on now"
   echo "  rook inbox                  The messages this agent received and sent lately"
   echo "  rook link [status]          Show the live link to roost"
-  echo "  rook link prompts on|off    Let prompts from Rookery and other agents reach agents here"
+  echo "  rook link prompts on|off    Let prompts from RollRook and other agents reach agents here"
   exit 1
 }
 

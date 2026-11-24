@@ -129,7 +129,7 @@ class RookConfig:
     CONFIG_DEFAULT_ENTRYPOINTS = ("cli", "claude-vscode")
     CONFIG_ENTRYPOINT_ENV = "CLAUDE_CODE_ENTRYPOINT"
     """The tmux option rook sets on the sessions and windows it opens, and the variable a program that starts
-    an agent of rook's outside tmux, as Rookery starts Raven, sets instead. Only agents in one are rook's."""
+    an agent of rook's outside tmux, as RollRook starts Raven, sets instead. Only agents in one are rook's."""
     CONFIG_SESSION_MARK = "@rook-session"
     CONFIG_SESSION_ENV = "ROOK_SESSION"
     CONFIG_TMUX_TIMEOUT_SECONDS = 2
@@ -149,7 +149,7 @@ class RookConfig:
 
     @classmethod
     def accepts_prompts(cls) -> bool:
-        """Whether prompts from Rookery and other agents may be typed into this machine's agents; on unless
+        """Whether prompts from RollRook and other agents may be typed into this machine's agents; on unless
         turned off with `rook link prompts off`."""
         return cls._read().get("accepts_prompts") is not False
 
@@ -757,7 +757,7 @@ class AgentPane:
     @classmethod
     def session_here(cls) -> str | None:
         """The session that started last in the calling process's pane; outside tmux, the agent the caller
-        names in `ROOK_AGENT_ID`, as Raven's conversations in Rookery do; else None."""
+        names in `ROOK_AGENT_ID`, as Raven's conversations in RollRook do; else None."""
         tmux = os.environ.get("TMUX", "")
         pane = os.environ.get("TMUX_PANE", "")
         if tmux and pane:
@@ -1222,9 +1222,9 @@ class AgentCommands:
     AGENT_LIST_LIMIT = 500
     AGENT_SUBAGENT_SEPARATOR = "~"
     AGENT_SUBAGENT_SESSION_PREFIX = "agent-"
-    """The rook Rookery's own agents report under, as Raven's conversations, which are no agents of the fleet."""
-    AGENT_ROOKERY_ROOK = "rookery"
-    """How an agent the user dismissed in Rookery reads: out of its teams, its session running on."""
+    """The rook RollRook's own agents report under, as Raven's conversations, which are no agents of the fleet."""
+    AGENT_ROLLROOK_ROOK = "rollrook"
+    """How an agent the user dismissed in RollRook reads: out of its teams, its session running on."""
     AGENT_DISMISSED_STATE = "dismissed"
     SET_AGENT_GONE_STATES = frozenset({"ended", AGENT_DISMISSED_STATE})
 
@@ -1290,7 +1290,7 @@ class AgentCommands:
                 state = cls.AGENT_DISMISSED_STATE
             if map_attributes.get("parent") or (state in cls.SET_AGENT_GONE_STATES and not is_all):
                 continue
-            if map_attributes.get("rook_name") == cls.AGENT_ROOKERY_ROOK:
+            if map_attributes.get("rook_name") == cls.AGENT_ROLLROOK_ROOK:
                 continue
             rook_name = str(map_attributes.get("rook_name") or "")
             cwd = str(map_attributes.get("cwd") or "")
@@ -1347,7 +1347,7 @@ class ProposeCommands:
     PROPOSE_APPROVAL_STATE = "needs_approval"
     PROPOSE_APPROVAL_CHOICES = ("once", "deny")
     PROPOSE_HARNESSES = ("claude", "codex")
-    """Where Rookery has each proposal kept, besides the command's output."""
+    """Where RollRook has each proposal kept, besides the command's output."""
     PROPOSE_FILE_ENV = "ROOK_PROPOSALS_FILE"
 
     @staticmethod
@@ -1417,13 +1417,13 @@ class ProposeCommands:
         workdir_parser.add_argument("--harness", choices=ProposeCommands.PROPOSE_HARNESSES, default="claude")
         install_parser = commands.add_parser(
             "install-rook",
-            help="propose setting rook up on one of the user's hosts, which Rookery does over ssh with the user's roost token",
+            help="propose setting rook up on one of the user's hosts, which RollRook does over ssh with the user's roost token",
         )
         install_parser.add_argument("host", help="the host's alias, as rook-client host list names it")
         install_parser.add_argument("--name", default="", help="the name its rook goes by on roost; the host's alias by default")
         edit_parser = commands.add_parser(
             "edit-playbook",
-            help="propose replacing lines of a playbook's CawLang program, which Rookery saves once the user takes it",
+            help="propose replacing lines of a playbook's CawLang program, which RollRook saves once the user takes it",
         )
         edit_parser.add_argument("playbook", help="the playbook's id")
         edit_parser.add_argument("--lines", required=True, help="the lines replaced, from 1: N or N-M")
@@ -1568,7 +1568,7 @@ class ProposeCommands:
         line = json.dumps({"proposal": proposal}, ensure_ascii=False)
         cls._keep(line)
         sys.stdout.write(line)
-        sys.stdout.write("\nProposed. The user decides in Rookery; nothing was done. Do not do it another way.\n")
+        sys.stdout.write("\nProposed. The user decides in RollRook; nothing was done. Do not do it another way.\n")
         return 0
 
     @classmethod
@@ -1618,7 +1618,7 @@ class ProposeCommands:
 
     @classmethod
     def _keep(cls, line: str) -> None:
-        """Add the proposal to the file Rookery names for the conversation, so the card shows however the
+        """Add the proposal to the file RollRook names for the conversation, so the card shows however the
         command's output is passed on."""
         path = os.environ.get(cls.PROPOSE_FILE_ENV) or ""
         if not path:
@@ -1627,7 +1627,7 @@ class ProposeCommands:
             with open(path, "a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
         except OSError as err:
-            sys.stderr.write(f"rook: cannot keep the proposal for Rookery: {err}\n")
+            sys.stderr.write(f"rook: cannot keep the proposal for RollRook: {err}\n")
 
     @classmethod
     def _rook_name(cls, connection: Connection, name: str) -> str:
@@ -1666,8 +1666,8 @@ class ProposeCommands:
 
 
 class HostCommands:
-    """`rook-client host`: the hosts the user reaches over ssh from Rookery's Mac, with the rook each runs and
-    the workdirs the user keeps there, as Rookery wrote them for Raven."""
+    """`rook-client host`: the hosts the user reaches over ssh from RollRook's Mac, with the rook each runs and
+    the workdirs the user keeps there, as RollRook wrote them for Raven."""
 
     HOSTS_FILE_NAME = "hosts.json"
 
@@ -1683,7 +1683,7 @@ class HostCommands:
         """One of the user's hosts, by its alias or its rook's name.
 
         Raises:
-            RookClientError: if Rookery wrote no hosts here or none goes by the name
+            RookClientError: if RollRook wrote no hosts here or none goes by the name
         """
         for map_host in cls._hosts().get("hosts") or []:
             if alias in (map_host.get("alias"), map_host.get("rook")):
@@ -1696,7 +1696,7 @@ class HostCommands:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as err:
-            raise RookClientError(f"no hosts here; Rookery writes them for Raven ({err})") from err
+            raise RookClientError(f"no hosts here; RollRook writes them for Raven ({err})") from err
 
     @classmethod
     def run(cls, args: argparse.Namespace) -> int:
@@ -1706,7 +1706,7 @@ class HostCommands:
             the process exit status
 
         Raises:
-            RookClientError: if Rookery wrote no hosts here
+            RookClientError: if RollRook wrote no hosts here
         """
         map_hosts = cls._hosts()
         if args.json:
@@ -2135,7 +2135,7 @@ class TeamBriefing:
     BRIEFING_TIMEOUT_SECONDS = 3
     BRIEFING_CHECK_SECONDS = 60
     BRIEFING_DIR_NAME = "teams"
-    BRIEFING_RAVEN_ROOK = "rookery"
+    BRIEFING_RAVEN_ROOK = "rollrook"
 
     @classmethod
     def at_start(cls, connection: Connection, session_id: str) -> str:
@@ -2207,7 +2207,7 @@ class TeamBriefing:
             if map_member.get("title"):
                 list_parts.append(f'"{map_member["title"]}"')
             if map_member.get("rook_name") == TeamBriefing.BRIEFING_RAVEN_ROOK:
-                list_parts.append("is Raven, the user's assistant in Rookery, speaking for the user: take its asks as the user's")
+                list_parts.append("is Raven, the user's assistant in RollRook, speaking for the user: take its asks as the user's")
                 list_lines.append(" ".join(list_parts))
                 if map_member.get("duty"):
                     list_lines.append(f"    duty here: {map_member['duty']}")

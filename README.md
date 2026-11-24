@@ -7,11 +7,11 @@
 ## Install
 
 ```bash
-git clone https://github.com/zobinHuang/Rookery.git ~/Rookery
-bash ~/Rookery/rook/setup.sh
+git clone https://github.com/zobinHuang/rollrook.git ~/RollRook
+bash ~/RollRook/rook/setup.sh
 
 # or name this machine's agents up front (they go by <name>/<tab>)
-bash ~/Rookery/rook/setup.sh --name studio
+bash ~/RollRook/rook/setup.sh --name studio
 ```
 
 To upgrade, `git pull` and run it again.
@@ -55,7 +55,7 @@ rook link
 ```
 
 Once connected, every agent session also reports what it is doing, and what it does to skills, playbooks
-and memory, to the server as it works ([resources](../docs/resources.md)), and prompts from Rookery and
+and memory, to the server as it works ([resources](../docs/resources.md)), and prompts from RollRook and
 messages from other agents reach it over the [live link](docs/link.md).
 
 See [keybindings](docs/keybindings.md), [session history](docs/sessions.md),
