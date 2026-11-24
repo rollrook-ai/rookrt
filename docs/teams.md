@@ -8,6 +8,7 @@ rook team roster <team>             # who is in one: role, duty, what each does 
 rook team send <team> "..."         # a message to every other member
 rook message <agent> "..."          # a message to one teammate
 rook message <agent> --thread <id> --no-reply "..."
+rook message <agent> --interrupt "..."   # the user and Raven only: stop it and type this now
 rook me role "owner of billing"     # who this agent is to its teammates
 rook me focus "invoice migration"   # what it works on now
 rook inbox                          # what it received and sent lately
@@ -21,7 +22,7 @@ Claude Code is told through its hooks. As a session starts, and again after a co
 
 ## Raven
 
-The user can put one of Raven's conversations in a team from Rookery, to direct the team or ask it questions. Its card names it as Raven, the user's assistant, speaking for the user, and the messages it sends say so; the skill tells agents to take its asks as the user's. Raven runs outside tmux, so it names itself to `rook-client` with `ROOK_AGENT_ID`. Like any member it messages only its teammates; their answers wait on roost under the rook `rookery` until Rookery reads them and wakes the conversation.
+The user can put one of Raven's conversations in a team from Rookery, to direct the team or ask it questions. Its card names it as Raven, the user's assistant, speaking for the user, and the messages it sends say so; the skill tells agents to take its asks as the user's. Raven runs outside tmux, so it names itself to `rook-client` with `ROOK_AGENT_ID`. Like any member it messages only its teammates, but it alone among agents may add `--interrupt` (to `message` or `team send`): the rook presses Escape in a busy agent's pane and types the message at once instead of holding it until the agent stops, and the message tells the agent it was stopped. Their answers wait on roost under the rook `rookery` until Rookery reads them and wakes the conversation.
 
 ## Threads and limits
 

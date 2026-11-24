@@ -684,6 +684,19 @@ class TeamCommandsTest(QueueAndSendTest):
         self.assertEqual(delivery.sender, ResourceRef("agent", "raven"))
         self.assertEqual(delivery.map_options["sender_rook"], "rookery")
 
+    def test_raven_interrupts_a_teammate_with_a_message_and_an_agent_cannot(self) -> None:
+        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rookery"})
+        self.server.roster.join("api", "raven", "directs the release", None)
+        with mock.patch.object(rook_client.AgentPane, "session_here", return_value="raven"):
+            self.run_client(["message", "a", "--interrupt", "stop,", "the", "schema", "changed"])
+            self.run_client(["team", "send", "api", "--interrupt", "hold", "the", "release"])
+        self.assertTrue(all(
+            delivery.map_options["interrupt"]
+            for delivery in self.server.deliveries.list_recent(agent_id="a", limit=2)
+        ))
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(rook_client.main(["message", "b", "--as-agent", "a", "--interrupt", "stop"]), 1)
+
     def test_role_and_focus_go_on_the_agents_card(self) -> None:
         self.run_client(["me", "role", "API", "owner"])
         self.run_client(["me", "focus", "auth", "tokens"])

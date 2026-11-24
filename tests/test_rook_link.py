@@ -219,6 +219,32 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertEqual(self.typer.list_pressed, ["Escape"])
         self.assertIn("nothing to interrupt", self.outcome("d-22")["reason"])
 
+    def test_an_interrupting_message_stops_a_busy_agent_and_is_typed_at_once(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        raven = {"kind": "agent", "id": "raven-1"}
+        self.desk.accept(self.delivery(
+            "d-1",
+            "stop, the schema changed",
+            raven,
+            options={"thread": "t-1", "sender_rook": "rookery", "interrupt": True},
+        ))
+        with mock.patch.object(rook_link.DeliveryDesk, "DESK_INTERRUPT_SETTLE_SECONDS", 0):
+            self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+        self.assertEqual(len(self.typer.list_typed), 1)
+        self.assertIn("stop, the schema changed", self.typer.list_typed[0])
+        self.assertIn("It stopped what you were doing", self.typer.list_typed[0])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertEqual(rook_client.Mailbox.take(SESSION), [])
+
+    def test_an_interrupting_message_to_a_stopped_agent_is_only_typed(self) -> None:
+        self.start_session()
+        self.desk.accept(self.delivery("d-1", "check the logs", options={"interrupt": True}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, [])
+        self.assertEqual(self.typer.list_typed, ["check the logs"])
+
     def fake_playbook_tool(self, exit_code: int) -> Path:
         """A rook-playbook that records its arguments and the tmux server it was pointed at."""
         tool = self.home / ".local" / "bin" / "rook-playbook"

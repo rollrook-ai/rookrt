@@ -1765,6 +1765,11 @@ class MessageCommands:
         parser.add_argument("--as-agent", help="the agent sending it; the one in this pane, or ROOK_AGENT_ID, by default")
         parser.add_argument("--thread", help="the thread this answers, as the message you answer names it")
         parser.add_argument("--no-reply", action="store_true", help="tell the agent no answer is wanted")
+        parser.add_argument(
+            "--interrupt",
+            action="store_true",
+            help="stop what the agent is doing and type this at once (the user and Raven only)",
+        )
 
     @staticmethod
     def run(args: argparse.Namespace, connection: Connection) -> int:
@@ -1954,6 +1959,11 @@ class TeamCommands:
         send_parser.add_argument("text", nargs="+")
         send_parser.add_argument("--thread", help="the thread this answers, as the message you answer names it")
         send_parser.add_argument("--no-reply", action="store_true", help="tell them no answer is wanted")
+        send_parser.add_argument(
+            "--interrupt",
+            action="store_true",
+            help="stop what each member is doing and type this at once (the user and Raven only)",
+        )
         send_parser.add_argument("--as-agent", help="the member sending it; the one in this pane, or ROOK_AGENT_ID, by default")
 
     @classmethod
@@ -1993,12 +2003,14 @@ class TeamCommands:
 
     @staticmethod
     def prompt_options(args: argparse.Namespace) -> dict[str, object]:
-        """A message's thread and whether it wants an answer, from its command line."""
+        """A message's thread and whether it wants an answer or interrupts the agent, from its command line."""
         map_options: dict[str, object] = {}
         if getattr(args, "thread", None):
             map_options["thread"] = args.thread
         if getattr(args, "no_reply", False):
             map_options["no_reply"] = True
+        if getattr(args, "interrupt", False):
+            map_options["interrupt"] = True
         return map_options
 
     @staticmethod
