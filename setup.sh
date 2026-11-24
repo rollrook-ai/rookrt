@@ -612,6 +612,9 @@ elif [ "$(uname -s)" = "Darwin" ]; then
 </dict>
 </plist>
 PLIST
+  # the agent registered under the app's earlier name, Rookery, would run a second rook-link
+  launchctl bootout "gui/$(id -u)/io.github.zobinhuang.rookery.rook-link" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/io.github.zobinhuang.rookery.rook-link.plist"
   launchctl bootout "gui/$(id -u)/$ROOK_LINK_LABEL" 2>/dev/null || true
   # bootout returns before the old agent is gone; bootstrap fails with 5 until it is
   for _ in 1 2 3 4 5 6 7 8 9 10; do

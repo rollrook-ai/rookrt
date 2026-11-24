@@ -895,6 +895,8 @@ class DeliveryDesk:
     DESK_APPROVAL_HARNESSES = frozenset({"claude"})
     """What a session whose state went unrecorded counts as while its pane still runs it."""
     DESK_UNKNOWN_STATE = "idle"
+    """The rook Raven's messages come from: RollRook's own, and `rookery` from before the app was renamed."""
+    DESK_RAVEN_ROOKS = frozenset({"rollrook", "rookery"})
     """How long a harness takes to stop its turn after Escape before it takes typing."""
     DESK_INTERRUPT_SETTLE_SECONDS = 0.5
     DESK_KEEP_FINISHED_SECONDS = 2 * 24 * 3600
@@ -1013,7 +1015,7 @@ class DeliveryDesk:
         thread = str(map_options.get("thread") or "")
         team = str(map_options.get("team") or "")
         sender = f'agent {sender_id}' + (f' ("{map_options["sender_title"]}")' if map_options.get("sender_title") else "")
-        if map_options.get("sender_rook") == "rollrook":
+        if map_options.get("sender_rook") in DeliveryDesk.DESK_RAVEN_ROOKS:
             sender = f"Raven, the user's assistant in RollRook, speaking for the user ({sender})"
         heading = f"Message from {sender}" + (f" to team {team}" if team else "") + ", through rook"
         if thread:
