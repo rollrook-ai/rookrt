@@ -1,0 +1,16 @@
+# rookrt
+
+rookrt is the RookLang runtime: it runs a playbook's compiled program (rookbin, from [rookcc](../rookcc)) between a code agent's turns, handing the agent one step or question at a time from its Claude Code or Codex hooks, and keeps every run as an append-only event log. From the log any point of a run can be replayed and inspected, forked with another answer, and compared with another run. It is for rook, which will call it from its hooks in place of rook-caw, and for rook-gdb, which will debug runs through it.
+
+## Usage
+
+    cargo build --release
+    rookcc build release.rook -o release.rookbin
+    target/release/rookrt run start --program release.rookbin --session "$SESSION" --project ~/src/app
+    echo '{"session_id": "'"$SESSION"'"}' | target/release/rookrt hook claude Stop
+    target/release/rookrt answer --session "$SESSION" yes --why "the tests pass"
+    target/release/rookrt status --session "$SESSION"
+
+Runs are kept under `--state-dir`, else `ROOKRT_STATE_DIR`, else `~/.local/state/rookrt`. `cargo test` runs the tests, which compile their programs with rookcc from `../rookcc`.
+
+See [docs/hooks.md](docs/hooks.md) for what each hook does and how it differs from rook-caw, [docs/event-log.md](docs/event-log.md) and [docs/state.md](docs/state.md) for the formats, [docs/data-flow.md](docs/data-flow.md) for context, fork and diff, and [docs/debugger.md](docs/debugger.md) for the debugger.

@@ -1,0 +1,60 @@
+# Hooks
+
+`rookrt hook <claude|codex> [EVENT]` takes one hook payload on stdin, moves the run its session drives (`session_id` in the payload, mapped to a run by `rookrt run start --session`), and prints what the harness expects, or nothing. A hook never fails the agent: it always exits 0, prints nothing when the session drives no run or the payload is not a JSON object, and writes any failure to `rookrt.log` in the state directory. EVENT defaults to the payload's `hook_event_name`.
+
+Before the event's own input, a hook whose harness, or whose payload's `model`, differs from what the run knows writes a `harness` input, which `agent.harness`, `agent.model` and `spawn` read.
+
+## Claude Code
+
+| Event | Input | What the run does | Prints |
+|---|---|---|---|
+| `SessionStart` (any `source`, `compact` included) | `context`, session start | tells the agent the rules in force: the program's, then each running task's, outermost first | `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "Standing rules of playbook P:\n- …"}}`, or nothing when there are none |
+| `UserPromptSubmit` | `context` with `prompt` | queues the `on prompt` handlers whose text the prompt contains, lets `on idle` fire again, and tells the rules the first time this session, else what changed in them since | the same, with `"hookEventName": "UserPromptSubmit"`; nothing when there is nothing new |
+| `PostToolUse` | `tool` | queues `on edit` handlers for an `Edit`, `Write`, `MultiEdit` or `NotebookEdit` whose `file_path` (or `notebook_path`, `path`), made relative to the project, matches; `on command` handlers for a `Bash` whose `command` matches. A call from a subagent (`agent_id`) queues them in that subagent's job | nothing |
+| `Stop` | `turn_ended` | takes the step the agent was on as done, or the answer it gave; runs everything that needs no agent, the handlers due first; hands over the next step, question or wait. An unanswered question is asked again, three times, then its task ends on an error | `{"decision": "block", "reason": "<the step>"}`, plus `"systemMessage": "playbook warning: …"` for each `warn` since; nothing when the program has nothing for the agent |
+| `SubagentStop` | `subagent_turn_ended` | the first time, finds the job in the subagent's prompt (`[rook job jN of playbook P]`, in the first 64 KiB of `agent_transcript_path`) and attaches it; then moves the job's thread on as `Stop` does the session's. A job that ends having returned nothing takes the subagent's `last_assistant_message` as its result | as `Stop`, for the subagent |
+| anything else | | nothing | nothing |
+
+## Codex
+
+| Event | Input | What the run does | Prints |
+|---|---|---|---|
+| `SessionStart`, `UserPromptSubmit` | `context` | as for Claude Code | as for Claude Code |
+| `PostToolUse` | `tool` | `on edit` for `apply_patch`, once for each file its patch adds, updates or deletes (`*** Update File: path`), or the path it names; `on command` for `shell` and `exec_command`, whose `command` or `cmd` may be an array, joined by spaces | nothing |
+| `Stop` | `turn_ended` | as for Claude Code | `{"decision": "block", "reason": "<the step>"}`; warnings are in the log and `rookrt status`, not printed |
+| `SubagentStop` | | Codex has no subagents rookrt drives: `async run` runs its task in turn, as `run` would, its name holding the job all the same | nothing |
+
+## What the agent is told
+
+Steps, questions and waits are rook-caw's texts, word for word, but for the answer command:
+
+    [playbook P, line L] <step>
+
+    When this is done, end your turn; rook hands you the playbook's next step.
+
+    [playbook P, line L] Judge this, from what you know and can check now: <question>
+
+    Answer with: rookrt answer --session S yes --why "<your reason>"  (or: rookrt answer --session S no --why "<your reason>")
+    Then end your turn.
+
+with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list and `--text "<your answer>" --why` for text; a subagent's carry `--job jN`. Rule notices ("Task T begins; until it ends, also keep to: …", "Task T has ended; these rules no longer apply: …") come before the step they go with. `rookrt answer` prints `Answer recorded. End your turn; rook moves the playbook on.`, or exits 1 with why on stderr (`this question wants yes or no: …`, `the playbook is not waiting on an answer from you now`).
+
+## What differs from rook-caw
+
+| rook-caw | rookrt | Why |
+|---|---|---|
+| A queued handler ran only once the stack was empty, after the running task had ended | A handler runs before the next instruction once its event is queued, then the task goes on | The language docs: "A handler that fires while a task is running runs before the task's next step" |
+| The start task ran before the `on start` handlers | `on start` handlers run first, then the start task | The execution model: "the `on start` handlers run, then the `start` task" |
+| A run began on the first hook whose tmux pane followed a playbook, and began again when the pane moved to another | `rookrt run start` begins one, and makes it the session's; hooks never read tmux | The runtime core knows nothing of tmux; rook (rook-client) is to call `run start` as it does `CawSession.run_for_hook` today |
+| `rook-caw answer` found the session from the agent's pane | The answer hint names it: `rookrt answer --session S …` (`--run R` for a fork with no session) | Same reason; the session id is also what makes an answer land on the right run when an agent runs several |
+| A defer read its variables as they were when it ran | A defer reads the values they had when `defer` ran, and `error` as it runs | rookbin's `capture`, as the language notes decide (Go's semantics: each `for` round's defer keeps its own item) |
+| A `{name}` that did not resolve was left in the text | rookcc refuses it; at run time an unset slot is a runtime error that ends the frame through its defers | References are checked at compile time |
+| `stop` | `return`; `warn` is new and shown to the user as a Claude Code `systemMessage` | The language changed |
+| A trace line per event, texts trimmed to 2,000 characters, and a `caw` event to roost for each | An event log that keeps everything in full (command output still cut to its last 20,000 characters) and sends nothing to roost | The log is the source of truth and must replay; sending to roost is rook's to do from the log (an open question) |
+| `while` tested its condition, then counted the round | Counts the round, then tests the condition | rookbin's `round`; the rounds a loop runs are the same |
+| Going past 1,000 statements set the status to `error` | Status `failed` with the reason, a `run_failed` event; later hooks do nothing | |
+| No lock: an asynchronous `PostToolUse` could lose a `Stop`'s update | Each input is applied under the run's lock | |
+| A job whose subagent ended a turn with no step left for it, before its task ended, failed with "the subagent stopped before its task ended" | Kept, but it no longer happens: a job's thread always has a step, a question, a reminder or its end for its subagent | |
+| Debugger: line breakpoints, `step`, `continue`, `pause`, `set` (any name, even a new one), `answer`, `inspect` | Also `ask`, event and watch breakpoints, `next`, `finish`, `delete`, `info`, `backtrace`, `print`; `set` takes only a name the source map says can be read where the frame is | The plan for rook-gdb |
+| Codex: `exec_command`'s `command` only; `apply_patch` edits matched only a named path | Also `cmd`, and the paths in the patch | Codex's tool inputs |
+| `~/.local/state/rook/caw/<session>.json` and `.trace.jsonl` | `~/.local/state/rookrt/runs/<run>/` (`program.rookbin`, `events.jsonl`, `state.json`, `lock`) and `sessions/<session>` | A run is no longer one per session: forks share a program and have their own logs |
