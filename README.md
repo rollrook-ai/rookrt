@@ -16,7 +16,8 @@ bash ~/RollRook/rook/setup.sh
 bash ~/RollRook/rook/setup.sh --name studio
 ```
 
-To upgrade, `git pull` and run it again. Setup also installs rookrt's runtime from the latest release of
+To upgrade, `git pull` and run it again. Run through `curl | bash` instead, setup fetches its files from
+rollrook-ai/rollrook, which is private: it needs `GITHUB_TOKEN`, or a signed-in `gh`, with access to it. Setup also installs rookrt's runtime from the latest release of
 [rollrook-ai/rookrt](https://github.com/rollrook-ai/rookrt), or with `cargo install --git` when cargo is there;
 while that repository is private, either needs your GitHub access (`gh auth login`), or run setup with
 `ROOKRT_BIN=/path/to/rookrt` to install one you built.

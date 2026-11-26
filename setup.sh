@@ -26,6 +26,10 @@ err()   { echo -e "${RED}[✗]${NC} $*"; }
 
 # ─── fetch a file from this repo's raw API (avoids CDN cache) ────────
 ROOK_REPO_API="https://api.github.com/repos/rollrook-ai/rollrook/contents/rook"
+# rollrook-ai/rollrook is private: a file is fetched with GITHUB_TOKEN, else the token of a signed-in gh.
+ROOK_GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}"
+ROOK_AUTH_HEADER=()
+[ -n "$ROOK_GITHUB_TOKEN" ] && ROOK_AUTH_HEADER=(-H "Authorization: Bearer $ROOK_GITHUB_TOKEN")
 rook_fetch() {
   # rook_fetch <repo-path> <local-dest>
   # On failure, captures curl's stderr + http status into the global
@@ -34,7 +38,7 @@ rook_fetch() {
   ROOK_FETCH_ERR=""
   curl_err="$(mktemp)"
   http_code="$(curl -sSL -w '%{http_code}' \
-                -H 'Accept: application/vnd.github.v3.raw' \
+                -H 'Accept: application/vnd.github.v3.raw' ${ROOK_AUTH_HEADER[@]+"${ROOK_AUTH_HEADER[@]}"} \
                 "${ROOK_REPO_API}/${src}" \
                 -o "$dest" 2>"$curl_err")"
   curl_rc=$?
