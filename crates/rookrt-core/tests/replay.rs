@@ -153,7 +153,15 @@ fn a_snapshot_behind_the_log_is_brought_up_to_it_and_a_torn_last_line_is_left_ou
     let text = std::fs::read_to_string(&log_path).unwrap();
     std::fs::write(&log_path, format!("{text}{{\"seq\": 99, \"at_ms")).unwrap();
     std::fs::write(&state_path, early_state).unwrap();
-    let opened = store.open("r1").unwrap();
+    let mut opened = store.open("r1").unwrap();
     assert_eq!(opened.machine.state(), &live);
     assert_eq!(opened.list_log.last().unwrap().seq, live.seq);
+    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), text);
+    drive(
+        &mut opened,
+        rookrt_core::Input::TurnEnded { tokens: None },
+        &mut shell,
+    );
+    drop(opened);
+    assert!(store.open("r1").is_ok());
 }

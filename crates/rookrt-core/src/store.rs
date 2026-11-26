@@ -178,6 +178,7 @@ impl RunStore {
             });
         }
         let lock = RunStore::lock(&dir)?;
+        RunStore::cut_torn_line(&dir.join(RunStore::STORE_LOG_FILE))?;
         let program = self.program(run_id)?;
         let list_log = self.events(run_id)?;
         let state_path = dir.join(RunStore::STORE_STATE_FILE);
@@ -308,6 +309,34 @@ impl RunStore {
             .collect();
         list_runs.sort();
         Ok(list_runs)
+    }
+
+    /// Cut a last line written only in part off the log, so the next input appends after the last
+    /// whole one.
+    fn cut_torn_line(path: &Path) -> Result<(), StoreError> {
+        let text = std::fs::read(path).map_err(|source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if text.is_empty() || text.ends_with(b"\n") {
+            return Ok(());
+        }
+        let kept = text
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|source| StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        file.set_len(u64::try_from(kept).unwrap_or(0))
+            .map_err(|source| StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
     }
 
     fn session_path(&self, session_id: &str) -> PathBuf {
