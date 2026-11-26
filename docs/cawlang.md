@@ -185,7 +185,7 @@ In use mode, rook keeps where the program is and its variables for each session 
 
 ## rook-gdb
 
-`rook-gdb start <playbook> --rook <rook> --cwd <dir> [--harness codex] [prompt]` starts a session on a rook under the debugger: its rook starts the harness with `ROOK_CAW_MODE=debug`, and the playbook's program runs in debug mode. Every other command names the session and goes through roost to the session's rook, which carries it out on the run and answers with what it shows:
+`rook-gdb start <playbook> --name <agent> --rook <rook> --cwd <dir> [--harness codex] [prompt]` starts a session on a rook under the debugger, as an agent named `<agent>`: its rook starts the harness with `ROOK_CAW_MODE=debug`, and the playbook's program runs in debug mode. Every other command names that agent and goes through roost to the session's rook, which carries it out on the run and answers with what it shows:
 
 | Command | Does |
 |---|---|
