@@ -1,0 +1,198 @@
+use crate::app::{App, CliError};
+use crate::cli::Harness;
+use rookrt_core::{Input, Reply, RunState, SubagentTurn};
+use serde_json::{Value as Json, json};
+use std::io::Read;
+
+/// One hook firing: the harness, its event and its payload, mapped onto the run its session drives.
+pub struct Hook {
+    harness: Harness,
+    event: String,
+    payload: Json,
+}
+
+impl Hook {
+    /// The event a session starts, or starts over, with.
+    pub const HOOK_SESSION_START: &'static str = "SessionStart";
+    /// The event the user's prompt arrives with.
+    pub const HOOK_PROMPT: &'static str = "UserPromptSubmit";
+    /// The event a tool call has finished with.
+    pub const HOOK_TOOL_DONE: &'static str = "PostToolUse";
+    /// The event the agent ends a turn with.
+    pub const HOOK_STOP: &'static str = "Stop";
+    /// The event a subagent ends a turn with.
+    pub const HOOK_SUBAGENT_STOP: &'static str = "SubagentStop";
+    /// How much of a subagent's transcript is read for the job its prompt names.
+    pub const HOOK_TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
+
+    /// A hook from its payload, the event given or else the payload's own.
+    pub fn new(harness: Harness, event: Option<String>, payload: Json) -> Hook {
+        let event = event.unwrap_or_else(|| Hook::text(&payload, "hook_event_name"));
+        Hook {
+            harness,
+            event,
+            payload,
+        }
+    }
+
+    /// Read a payload from stdin; anything that is not a JSON object reads as an empty one.
+    pub fn read_payload() -> Json {
+        let mut text = String::new();
+        if std::io::stdin().read_to_string(&mut text).is_err() {
+            return json!({});
+        }
+        match serde_json::from_str::<Json>(&text) {
+            Ok(payload) if payload.is_object() => payload,
+            _ => json!({}),
+        }
+    }
+
+    /// Move the session's run on as the hook says, and say what the harness is to be told.
+    ///
+    /// # Returns
+    ///
+    /// The JSON to print, or empty text for nothing.
+    ///
+    /// # Errors
+    ///
+    /// A [`CliError`] when the run cannot be opened or kept; the caller logs it and prints nothing,
+    /// as a hook never fails the agent.
+    pub fn handle(&self, app: &App) -> Result<String, CliError> {
+        let session_id = Hook::text(&self.payload, "session_id");
+        if session_id.is_empty() {
+            return Ok(String::new());
+        }
+        let Some(run_id) = app.store().run_of_session(&session_id)? else {
+            return Ok(String::new());
+        };
+        let mut run = app.store().open(&run_id)?;
+        let Some(input) = self.input(run.machine.state()) else {
+            return Ok(String::new());
+        };
+        let model = Some(Hook::text(&self.payload, "model")).filter(|model| !model.is_empty());
+        let harness = Some(self.harness.name().to_string());
+        let state = run.machine.state();
+        if state.harness != harness || (model.is_some() && state.model != model) {
+            let model = model.or_else(|| state.model.clone());
+            app.apply(&mut run.machine, Input::Harness { harness, model })?;
+        }
+        let reply = app.apply(&mut run.machine, input)?;
+        run.commit()?;
+        Ok(self.output(&reply))
+    }
+
+    fn input(&self, state: &RunState) -> Option<Input> {
+        let input = match self.event.as_str() {
+            Hook::HOOK_SESSION_START => Input::Context {
+                is_session_start: true,
+                prompt: None,
+            },
+            Hook::HOOK_PROMPT => Input::Context {
+                is_session_start: false,
+                prompt: Some(Hook::text(&self.payload, "prompt")),
+            },
+            Hook::HOOK_TOOL_DONE => Input::Tool {
+                tool_name: Hook::text(&self.payload, "tool_name"),
+                tool_input: self
+                    .payload
+                    .get("tool_input")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+                agent_id: Some(Hook::text(&self.payload, "agent_id")).filter(|id| !id.is_empty()),
+            },
+            Hook::HOOK_STOP => Input::TurnEnded {
+                tokens: Hook::tokens(&self.payload),
+            },
+            Hook::HOOK_SUBAGENT_STOP if self.harness == Harness::Claude => {
+                let agent_id = Hook::text(&self.payload, "agent_id");
+                if agent_id.is_empty() {
+                    return None;
+                }
+                let is_attached = state
+                    .map_jobs
+                    .values()
+                    .any(|job| job.agent_id.as_deref() == Some(agent_id.as_str()));
+                let job = if is_attached {
+                    None
+                } else {
+                    self.job_in_transcript()
+                };
+                Input::SubagentTurnEnded(SubagentTurn {
+                    agent_id,
+                    job,
+                    last_message: Hook::text(&self.payload, "last_assistant_message"),
+                })
+            }
+            _ => return None,
+        };
+        Some(input)
+    }
+
+    fn output(&self, reply: &Reply) -> String {
+        let is_turn_start = matches!(
+            self.event.as_str(),
+            Hook::HOOK_SESSION_START | Hook::HOOK_PROMPT
+        );
+        if is_turn_start {
+            return match &reply.context {
+                Some(context) => json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": self.event,
+                        "additionalContext": context,
+                    }
+                })
+                .to_string(),
+                None => String::new(),
+            };
+        }
+        let mut map_output = serde_json::Map::new();
+        if let Some(text) = &reply.text {
+            map_output.insert("decision".to_string(), json!("block"));
+            map_output.insert("reason".to_string(), json!(text));
+        }
+        if self.harness == Harness::Claude && !reply.list_warnings.is_empty() {
+            let warnings = reply
+                .list_warnings
+                .iter()
+                .map(|warning| format!("playbook warning: {warning}"))
+                .collect::<Vec<String>>()
+                .join("\n");
+            map_output.insert("systemMessage".to_string(), json!(warnings));
+        }
+        if map_output.is_empty() {
+            String::new()
+        } else {
+            Json::Object(map_output).to_string()
+        }
+    }
+
+    fn job_in_transcript(&self) -> Option<String> {
+        let path = Some(Hook::text(&self.payload, "agent_transcript_path"))
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| Hook::text(&self.payload, "transcript_path"));
+        let file = std::fs::File::open(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(Hook::HOOK_TRANSCRIPT_HEAD_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        rookrt_core::Machine::job_in_prompt(&String::from_utf8_lossy(&bytes))
+    }
+
+    fn tokens(payload: &Json) -> Option<u64> {
+        let usage = payload.get("usage")?;
+        let input = usage.get("input_tokens").and_then(Json::as_u64);
+        let output = usage.get("output_tokens").and_then(Json::as_u64);
+        match (input, output) {
+            (None, None) => None,
+            _ => Some(input.unwrap_or(0) + output.unwrap_or(0)),
+        }
+    }
+
+    fn text(payload: &Json, key: &str) -> String {
+        payload
+            .get(key)
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+}

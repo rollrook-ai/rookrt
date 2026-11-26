@@ -1,0 +1,537 @@
+use crate::cli::{
+    AnswerArgs, Cli, Command, ContextArgs, DebugArgs, ForkArgs, ModeArg, RunCommand, StartArgs,
+    Target, Verdict,
+};
+use crate::hook::Hook;
+use rookbin::{Event as HandlerEvent, FunctionId, InstructionId, Rookbin};
+use rookrt_core::{
+    AnswerValue, AnsweredBy, BreakTarget, DataFlow, DebugCommand, Env, FlowError, ForkChange,
+    ForkRequest, GivenAnswer, Input, Machine, Mode, Place, Point, Replay, Reply, RunDiff, RunError,
+    RunOptions, RunStore, StoreError, SystemShell,
+};
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The command line's hold on the state directory.
+pub struct App {
+    store: RunStore,
+}
+
+/// Why a command failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    /// The store failed.
+    #[error("{0}")]
+    Store(#[from] StoreError),
+    /// The run refused the input.
+    #[error("{0}")]
+    Run(#[from] RunError),
+    /// The data flow could not be read.
+    #[error("{0}")]
+    Flow(#[from] FlowError),
+    /// A file could not be read.
+    #[error("{path}: {source}")]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A program does not read.
+    #[error("{path}: {source}")]
+    Program {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: rookbin::RookbinError,
+    },
+    /// The command's arguments do not fit.
+    #[error("{0}")]
+    Usage(String),
+}
+
+impl App {
+    /// The environment variable naming the state directory.
+    pub const APP_STATE_ENV: &'static str = "ROOKRT_STATE_DIR";
+    /// The environment variables that start a run under the debugger when set to `debug`.
+    pub const APP_MODE_ENVS: [&'static str; 2] = ["ROOKRT_MODE", "ROOK_CAW_MODE"];
+    /// The log a hook's failures are written to, in the state directory.
+    pub const APP_LOG_FILE: &'static str = "rookrt.log";
+    /// What `rookrt answer` says once it has recorded an answer.
+    pub const APP_ANSWERED: &'static str =
+        "Answer recorded. End your turn; rook moves the playbook on.";
+
+    /// The app over the state directory a command line names, or the default one.
+    pub fn new(state_dir: Option<PathBuf>) -> App {
+        let root = state_dir
+            .or_else(|| std::env::var_os(App::APP_STATE_ENV).map(PathBuf::from))
+            .or_else(|| {
+                std::env::var_os("XDG_STATE_HOME").map(|dir| PathBuf::from(dir).join("rookrt"))
+            })
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/rookrt"))
+            })
+            .unwrap_or_else(|| PathBuf::from(".rookrt"));
+        App {
+            store: RunStore::new(&root),
+        }
+    }
+
+    /// The store.
+    pub fn store(&self) -> &RunStore {
+        &self.store
+    }
+
+    /// Carry out a command.
+    ///
+    /// # Returns
+    ///
+    /// What to print on stdout.
+    ///
+    /// # Errors
+    ///
+    /// A [`CliError`] for the command to report on stderr.
+    pub fn run(&self, cli: Cli) -> Result<String, CliError> {
+        match cli.command {
+            Command::Run {
+                command: RunCommand::Start(args),
+            } => self.start(args),
+            Command::Run {
+                command: RunCommand::List,
+            } => Ok(App::pretty(&json!({ "runs": self.store.list_runs()? }))),
+            Command::Hook { harness, event } => {
+                let hook = Hook::new(harness, event, Hook::read_payload());
+                Ok(hook.handle(self).unwrap_or_else(|error| {
+                    self.log(&format!("hook {} failed: {error}", harness.name()));
+                    String::new()
+                }))
+            }
+            Command::Answer(args) => self.answer(args),
+            Command::Status { target, json } => self.status(&target, json),
+            Command::Context(args) => self.context(&args),
+            Command::Fork(args) => self.fork(args),
+            Command::Diff { run_a, run_b } => self.diff(&run_a, &run_b),
+            Command::Events { target, after } => {
+                let run_id = self.run_id(&target)?;
+                let mut text = String::new();
+                for event in self
+                    .store
+                    .events(&run_id)?
+                    .iter()
+                    .filter(|event| event.seq > after)
+                {
+                    text.push_str(&serde_json::to_string(event).unwrap_or_default());
+                    text.push('\n');
+                }
+                Ok(text)
+            }
+            Command::Replay { target } => {
+                let run_id = self.run_id(&target)?;
+                let run = self.store.open(&run_id)?;
+                let rebuilt = Replay::new(run.machine.program(), &run.list_log)
+                    .rebuild()
+                    .map_err(|source| StoreError::Replay {
+                        run_id: run_id.clone(),
+                        source,
+                    })?;
+                let is_same = rebuilt.state() == run.machine.state();
+                Ok(App::pretty(&json!({
+                    "run": run_id,
+                    "seq": rebuilt.state().seq,
+                    "matches_snapshot": is_same,
+                })))
+            }
+            Command::Debug { target, command } => self.debug(&target, command),
+        }
+    }
+
+    /// Apply an input to a run, with commands run in the project and the time now.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::Run`] when the run refuses it.
+    pub fn apply(&self, machine: &mut Machine, input: Input) -> Result<Reply, CliError> {
+        let mut shell = SystemShell::new();
+        let mut env = Env {
+            shell: &mut shell,
+            now_ms: App::now_ms(),
+        };
+        Ok(machine.apply(input, &mut env)?)
+    }
+
+    fn start(&self, args: StartArgs) -> Result<String, CliError> {
+        let program = App::read_program(&args.program)?;
+        let is_debug_env = App::APP_MODE_ENVS
+            .iter()
+            .any(|name| std::env::var(name).is_ok_and(|value| value == "debug"));
+        let mode = match args.mode {
+            Some(ModeArg::Debug) => Mode::Debug,
+            Some(ModeArg::Use) => Mode::Use,
+            None if is_debug_env => Mode::Debug,
+            None => Mode::Use,
+        };
+        let project = match args.project {
+            Some(project) => project,
+            None => std::env::current_dir().map_err(|source| CliError::Read {
+                path: PathBuf::from("."),
+                source,
+            })?,
+        };
+        let playbook = args.playbook.unwrap_or_else(|| {
+            args.program
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        let run_id = args.run_id.unwrap_or_else(|| {
+            self.store
+                .fresh_run_id(&format!("{}-{}", args.session, App::now_ms()))
+        });
+        let options = RunOptions {
+            run_id: run_id.clone(),
+            session_id: Some(args.session.clone()),
+            playbook,
+            project: project.to_string_lossy().into_owned(),
+            mode,
+            harness: args.harness.map(|harness| harness.name().to_string()),
+            model: args.model,
+            fork: None,
+        };
+        let mut shell = SystemShell::new();
+        let mut env = Env {
+            shell: &mut shell,
+            now_ms: App::now_ms(),
+        };
+        let machine = Machine::start(program, options, &mut env)?;
+        drop(self.store.create(machine)?);
+        Ok(App::pretty(
+            &json!({ "run": run_id, "session": args.session }),
+        ))
+    }
+
+    fn answer(&self, args: AnswerArgs) -> Result<String, CliError> {
+        let value = match (
+            args.verdict,
+            args.none,
+            args.list_items.is_empty(),
+            args.text,
+        ) {
+            (Some(verdict), ..) => AnswerValue::Yes(verdict == Verdict::Yes),
+            (None, true, ..) => AnswerValue::List(Vec::new()),
+            (None, false, false, _) => AnswerValue::List(args.list_items),
+            (None, false, true, Some(text)) => AnswerValue::Text(text),
+            (None, false, true, None) => {
+                return Err(CliError::Usage(
+                    "say yes or no, or give --item, --none or --text".to_string(),
+                ));
+            }
+        };
+        let run_id = self.run_id(&args.target)?;
+        let mut run = self.store.open(&run_id)?;
+        self.apply(
+            &mut run.machine,
+            Input::Answer {
+                job: args.job,
+                answer: GivenAnswer {
+                    value,
+                    why: args.why,
+                    by: AnsweredBy::Agent,
+                },
+            },
+        )?;
+        run.commit()?;
+        Ok(format!("{}\n", App::APP_ANSWERED))
+    }
+
+    fn status(&self, target: &Target, is_json: bool) -> Result<String, CliError> {
+        let run_id = self.run_id(target)?;
+        let run = self.store.open(&run_id)?;
+        let inspection = run.machine.inspect(&run.list_log);
+        if is_json {
+            return Ok(App::pretty(&json!(inspection)));
+        }
+        let mode = match inspection.mode {
+            Mode::Use => "use",
+            Mode::Debug => "debug",
+        };
+        let status = serde_json::to_value(&inspection.status)
+            .ok()
+            .and_then(|value| value["status"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let mut text = format!(
+            "run {run_id}, playbook {}, {mode} mode, {status}\n",
+            inspection.playbook
+        );
+        for thread in &inspection.list_threads {
+            if let Some(job) = &thread.job {
+                text.push_str(&format!("  job {job}:\n"));
+            }
+            for frame in &thread.list_frames {
+                text.push_str(&format!("  {:<24} at line {}\n", frame.name, frame.line));
+            }
+            if let Some(pending) = &thread.pending {
+                let (kind, line) = match pending {
+                    rookrt_core::Pending::Step { line, .. } => ("a step", line),
+                    rookrt_core::Pending::Ask { line, .. } => ("an answer", line),
+                    rookrt_core::Pending::Wait { line, .. } => ("jobs", line),
+                };
+                text.push_str(&format!("  waiting on {kind} at line {line}\n"));
+            }
+        }
+        Ok(text)
+    }
+
+    fn context(&self, args: &ContextArgs) -> Result<String, CliError> {
+        let run_id = self.run_id(&args.target)?;
+        let program = self.store.program(&run_id)?;
+        let list_events = self.store.events(&run_id)?;
+        let point = match (args.seq, args.at.as_deref()) {
+            (Some(seq), _) => Point::Seq { seq },
+            (None, Some(at)) => App::point_at(&program, at)?,
+            (None, None) => Point::End,
+        };
+        let context = DataFlow::new(&program, &list_events).context_at(point)?;
+        Ok(App::pretty(&json!(context)))
+    }
+
+    fn fork(&self, args: ForkArgs) -> Result<String, CliError> {
+        let change = match (args.answer, args.set) {
+            (Some(answer), _) => ForkChange::Answer {
+                value: App::json_or_text(&answer),
+                why: args.why,
+            },
+            (None, Some(set)) => {
+                let Some((name, value)) = set.split_once('=') else {
+                    return Err(CliError::Usage("--set takes NAME=VALUE".to_string()));
+                };
+                ForkChange::Variable {
+                    name: name.to_string(),
+                    value: App::json_or_text(value),
+                    job: args.job,
+                }
+            }
+            (None, None) => ForkChange::Nothing,
+        };
+        let program = self.store.program(&args.run)?;
+        let list_events = self.store.events(&args.run)?;
+        let run_id = args
+            .run_id
+            .unwrap_or_else(|| self.store.fresh_run_id(&format!("{}-fork", args.run)));
+        let mut shell = SystemShell::new();
+        let mut env = Env {
+            shell: &mut shell,
+            now_ms: App::now_ms(),
+        };
+        let forked = DataFlow::new(&program, &list_events).fork(
+            &ForkRequest {
+                run_id: run_id.clone(),
+                session_id: args.session.clone(),
+                at_seq: args.seq,
+                change,
+            },
+            &mut env,
+        )?;
+        drop(self.store.create(forked.machine)?);
+        Ok(App::pretty(&json!({
+            "run": run_id,
+            "parent": args.run,
+            "session": args.session,
+            "instruction": forked.reply.text.unwrap_or_default(),
+        })))
+    }
+
+    fn diff(&self, run_a: &str, run_b: &str) -> Result<String, CliError> {
+        let program_a = self.store.program(run_a)?;
+        let program_b = self.store.program(run_b)?;
+        let list_a = self.store.events(run_a)?;
+        let list_b = self.store.events(run_b)?;
+        let diff = RunDiff::between(
+            &DataFlow::new(&program_a, &list_a),
+            &DataFlow::new(&program_b, &list_b),
+        )?;
+        Ok(App::pretty(&json!(diff)))
+    }
+
+    fn debug(&self, target: &Target, command: DebugArgs) -> Result<String, CliError> {
+        let run_id = self.run_id(target)?;
+        let mut run = self.store.open(&run_id)?;
+        let shown = match &command {
+            DebugArgs::Inspect => Some(json!({ "state": run.machine.inspect(&run.list_log) })),
+            DebugArgs::Info => Some(json!({
+                "breakpoints": run.machine.state().debug.list_breakpoints,
+            })),
+            DebugArgs::Backtrace { job } => Some(json!({
+                "frames": run.machine.backtrace(job.as_deref())?,
+            })),
+            DebugArgs::Print { name, job } => Some(json!({
+                "name": name,
+                "value": run.machine.print(name, job.as_deref())?,
+            })),
+            _ => None,
+        };
+        if let Some(shown) = shown {
+            return Ok(App::pretty(&shown));
+        }
+        let debug_command = App::debug_command(command)?;
+        let reply = self.apply(
+            &mut run.machine,
+            Input::Debug {
+                command: debug_command,
+            },
+        )?;
+        run.commit()?;
+        Ok(App::pretty(&json!({
+            "state": run.machine.inspect(&run.list_log),
+            "instruction": reply.text.unwrap_or_default(),
+            "thread": reply.thread,
+            "job": reply.job,
+        })))
+    }
+
+    fn debug_command(command: DebugArgs) -> Result<DebugCommand, CliError> {
+        Ok(match command {
+            DebugArgs::Break { list_words } => DebugCommand::Break {
+                target: App::break_target(&list_words)?,
+            },
+            DebugArgs::Watch { name } => DebugCommand::Break {
+                target: BreakTarget::Watch { name },
+            },
+            DebugArgs::Delete { id } => DebugCommand::Delete { id },
+            DebugArgs::Clear { line } => DebugCommand::Clear { line },
+            DebugArgs::Step => DebugCommand::Step,
+            DebugArgs::Next => DebugCommand::Next,
+            DebugArgs::Finish => DebugCommand::Finish,
+            DebugArgs::Continue => DebugCommand::Continue,
+            DebugArgs::Pause => DebugCommand::Pause,
+            DebugArgs::Set { name, value, job } => DebugCommand::Assign {
+                name,
+                value: App::json_or_text(&value),
+                job,
+            },
+            DebugArgs::Answer { value, why, job } => DebugCommand::Answer {
+                value: App::json_or_text(&value),
+                why,
+                job,
+            },
+            DebugArgs::Inspect
+            | DebugArgs::Info
+            | DebugArgs::Backtrace { .. }
+            | DebugArgs::Print { .. } => {
+                return Err(CliError::Usage("that command changes nothing".to_string()));
+            }
+        })
+    }
+
+    fn break_target(list_words: &[String]) -> Result<BreakTarget, CliError> {
+        let words: Vec<&str> = list_words.iter().map(String::as_str).collect();
+        match words.as_slice() {
+            ["ask"] => Ok(BreakTarget::Ask),
+            [line] => line
+                .parse::<usize>()
+                .map(|line| BreakTarget::Line { line })
+                .map_err(|_| CliError::Usage(format!("not a line, ask or on: {line}"))),
+            ["on", event, rest @ ..] => {
+                let event = match *event {
+                    "start" => HandlerEvent::Start,
+                    "edit" => HandlerEvent::Edit,
+                    "command" => HandlerEvent::Command,
+                    "prompt" => HandlerEvent::Prompt,
+                    "idle" => HandlerEvent::Idle,
+                    other => return Err(CliError::Usage(format!("no event {other}"))),
+                };
+                Ok(BreakTarget::Event {
+                    event,
+                    pattern: rest.first().map(|pattern| (*pattern).to_string()),
+                })
+            }
+            _ => Err(CliError::Usage(
+                "break takes LINE, ask, or on EVENT [PATTERN]".to_string(),
+            )),
+        }
+    }
+
+    fn point_at(program: &Rookbin, at: &str) -> Result<Point, CliError> {
+        let usage = || CliError::Usage(format!("--at takes FUNCTION:PC[#HIT], not {at}"));
+        let (place, hit) = match at.split_once('#') {
+            Some((place, hit)) => (place, hit.parse::<usize>().map_err(|_| usage())?),
+            None => (at, 1),
+        };
+        let (function, pc) = place.rsplit_once(':').ok_or_else(usage)?;
+        let function = match function.parse::<usize>() {
+            Ok(index) => FunctionId(index),
+            Err(_) => program
+                .list_functions
+                .iter()
+                .find(|entry| entry.name == function)
+                .map(|entry| entry.id)
+                .ok_or_else(|| CliError::Usage(format!("no function {function}")))?,
+        };
+        let pc = InstructionId(pc.parse::<usize>().map_err(|_| usage())?);
+        Ok(Point::Place {
+            place: Place { function, pc },
+            hit,
+        })
+    }
+
+    fn run_id(&self, target: &Target) -> Result<String, CliError> {
+        match (&target.run, &target.session) {
+            (Some(run_id), _) => Ok(run_id.clone()),
+            (None, Some(session_id)) => self.store.run_of_session(session_id)?.ok_or_else(|| {
+                CliError::Usage(format!(
+                    "session {session_id} runs no playbook program here"
+                ))
+            }),
+            (None, None) => Err(CliError::Usage(
+                "name the run with --session or --run".to_string(),
+            )),
+        }
+    }
+
+    fn read_program(path: &Path) -> Result<Rookbin, CliError> {
+        let text = std::fs::read_to_string(path).map_err(|source| CliError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Rookbin::from_json(&text).map_err(|source| CliError::Program {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    fn json_or_text(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+    }
+
+    fn pretty(value: &serde_json::Value) -> String {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(value).unwrap_or_default()
+        )
+    }
+
+    fn log(&self, message: &str) {
+        let path = self.store.root().join(App::APP_LOG_FILE);
+        if std::fs::create_dir_all(self.store.root()).is_err() {
+            return;
+        }
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path);
+        if let Ok(mut file) = opened {
+            // A log line that cannot be written is lost; the hook still answers the agent.
+            let _ = writeln!(file, "{} {message}", App::now_ms());
+        }
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+}

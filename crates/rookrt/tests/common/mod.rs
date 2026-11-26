@@ -1,0 +1,185 @@
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use rookcc::compiler::Compiler;
+use rookcc::source::SourceFile;
+use serde_json::{Value as Json, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// A directory of its own, removed when dropped.
+pub struct TempDir {
+    pub path: PathBuf,
+}
+
+impl TempDir {
+    pub fn new(name: &str) -> TempDir {
+        let unique = format!(
+            "rookrt-cli-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// What a command printed and how it exited.
+pub struct Ran {
+    pub stdout: String,
+    pub stderr: String,
+    pub is_ok: bool,
+}
+
+/// rookrt run against a state directory and a project of a test's own.
+pub struct Rt {
+    pub state: TempDir,
+    pub project: TempDir,
+    pub list_env: Vec<(String, String)>,
+}
+
+impl Rt {
+    pub fn new(name: &str) -> Rt {
+        Rt {
+            state: TempDir::new(&format!("{name}-state")),
+            project: TempDir::new(&format!("{name}-project")),
+            list_env: Vec::new(),
+        }
+    }
+
+    /// Compile a program into the project and start a run of it for a session.
+    pub fn start(&self, source: &str, session: &str, list_extra: &[&str]) -> String {
+        let build = Compiler::build(&SourceFile::new(Some("pb.rook".to_string()), source));
+        let rookbin = build
+            .rookbin
+            .unwrap_or_else(|| panic!("does not compile: {:#?}", build.analysis.list_diagnostics));
+        let path = self.project.path.join(format!("{session}.rookbin"));
+        std::fs::write(&path, rookbin.to_json().unwrap()).unwrap();
+        let project = self.project.path.to_string_lossy().into_owned();
+        let program = path.to_string_lossy().into_owned();
+        let mut list_args = vec![
+            "run",
+            "start",
+            "--program",
+            &program,
+            "--session",
+            session,
+            "--playbook",
+            "pb",
+            "--project",
+            &project,
+        ];
+        list_args.extend_from_slice(list_extra);
+        let ran = self.ok(&list_args);
+        let started: Json = serde_json::from_str(&ran.stdout).unwrap();
+        started["run"].as_str().unwrap().to_string()
+    }
+
+    pub fn run(&self, list_args: &[&str], stdin: &str) -> Ran {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rookrt"));
+        command
+            .arg("--state-dir")
+            .arg(&self.state.path)
+            .args(list_args)
+            .env_remove("ROOKRT_MODE")
+            .env_remove("ROOK_CAW_MODE")
+            .env_remove("ROOKRT_STATE_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in &self.list_env {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        Ran {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            is_ok: output.status.success(),
+        }
+    }
+
+    #[track_caller]
+    pub fn ok(&self, list_args: &[&str]) -> Ran {
+        let ran = self.run(list_args, "");
+        assert!(ran.is_ok, "rookrt {list_args:?} failed: {}", ran.stderr);
+        ran
+    }
+
+    pub fn json(&self, list_args: &[&str]) -> Json {
+        serde_json::from_str(&self.ok(list_args).stdout).unwrap()
+    }
+
+    /// Fire a hook; what it printed, as JSON, or `None` for nothing.
+    #[track_caller]
+    pub fn hook(&self, harness: &str, session: &str, payload: Json) -> Option<Json> {
+        let mut payload = payload;
+        payload["session_id"] = json!(session);
+        payload["cwd"] = json!(self.project.path.to_string_lossy());
+        let event = payload["hook_event_name"].as_str().unwrap().to_string();
+        let ran = self.run(&["hook", harness, &event], &payload.to_string());
+        assert!(ran.is_ok, "the hook failed: {}", ran.stderr);
+        assert_eq!(ran.stderr, "");
+        if ran.stdout.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(&ran.stdout).unwrap())
+        }
+    }
+
+    /// Fire Stop; the step it hands the agent, or `None`.
+    #[track_caller]
+    pub fn stop(&self, harness: &str, session: &str) -> Option<String> {
+        let output = self.hook(harness, session, json!({"hook_event_name": "Stop"}))?;
+        output.get("decision")?;
+        assert_eq!(output["decision"], "block");
+        Some(output["reason"].as_str().unwrap().to_string())
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.project.path.join(name)
+    }
+
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.state.path.join("rookrt.log")).unwrap_or_default()
+    }
+
+    pub fn kinds(&self, run: &str) -> Vec<String> {
+        self.ok(&["events", "--run", run])
+            .stdout
+            .lines()
+            .map(|line| {
+                let event: Json = serde_json::from_str(line).unwrap();
+                event["kind"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+}
+
+#[track_caller]
+pub fn assert_has(text: &Option<String>, fragment: &str) {
+    match text {
+        Some(text) if text.contains(fragment) => {}
+        other => panic!("expected {fragment:?} in {other:?}"),
+    }
+}
+
+pub fn write(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+}

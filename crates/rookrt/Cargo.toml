@@ -1,0 +1,20 @@
+[package]
+name = "rookrt"
+description = "The RookLang runtime: runs a playbook's rookbin from a code agent's hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rookbin.workspace = true
+rookrt-core.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+rookcc.workspace = true
+
+[lints]
+workspace = true

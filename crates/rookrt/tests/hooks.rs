@@ -1,0 +1,380 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+use common::*;
+use serde_json::json;
+
+const ISSUES: &str = "rule \"be brief, and leave \\\\cite\\{\\} empty\"\ntask fix\n  let issues = ask list \"Which issues are open?\"\n  for issue in issues\n    do \"Reproduce {issue}.\"\n    if ask \"Did {issue} reproduce?\"\n      do \"Fix {issue}.\"\n    else\n      do \"Note the versions for {issue}.\"\nstart fix\n";
+
+#[test]
+fn rules_come_with_a_prompt_and_the_steps_with_each_stop() {
+    let rt = Rt::new("rules");
+    let run = rt.start(ISSUES, "s1", &[]);
+    let output = rt
+        .hook(
+            "claude",
+            "s1",
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}),
+        )
+        .unwrap();
+    assert_eq!(
+        output["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    assert!(
+        output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("- be brief, and leave \\cite{} empty")
+    );
+    assert_eq!(
+        rt.hook(
+            "claude",
+            "s1",
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "again"})
+        ),
+        None
+    );
+    let output = rt
+        .hook(
+            "claude",
+            "s1",
+            json!({"hook_event_name": "SessionStart", "source": "compact"}),
+        )
+        .unwrap();
+    assert!(
+        output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("- be brief")
+    );
+    let step = rt.stop("claude", "s1");
+    assert_has(&step, "Which issues are open?");
+    assert_has(&step, "rookrt answer --session s1 --item");
+    let answered = rt.ok(&[
+        "answer",
+        "--session",
+        "s1",
+        "--item",
+        "#7",
+        "--why",
+        "listed",
+    ]);
+    assert_eq!(
+        answered.stdout,
+        "Answer recorded. End your turn; rook moves the playbook on.\n"
+    );
+    assert_has(&rt.stop("claude", "s1"), "Reproduce #7.");
+    assert_has(&rt.stop("claude", "s1"), "Did #7 reproduce?");
+    let wrong = rt.run(
+        &["answer", "--session", "s1", "--text", "x", "--why", "y"],
+        "",
+    );
+    assert!(!wrong.is_ok);
+    assert!(wrong.stderr.contains("this question wants yes or no"));
+    rt.ok(&["answer", "--session", "s1", "no", "--why", "works here"]);
+    assert_has(&rt.stop("claude", "s1"), "Note the versions for #7.");
+    assert_eq!(rt.stop("claude", "s1"), None);
+    let status = rt.ok(&["status", "--session", "s1"]).stdout;
+    assert!(status.starts_with(&format!("run {run}, playbook pb, use mode, done")));
+    let replay = rt.json(&["replay", "--run", &run]);
+    assert_eq!(replay["matches_snapshot"], true);
+    let kinds = rt.kinds(&run);
+    assert_eq!(&kinds[..2], &["input", "frame_pushed"]);
+    assert!(kinds.contains(&"finished".to_string()));
+}
+
+const SHIP: &str = "rule \"be brief\"\ntask ship\n  task check\n    rule \"run the slow tests too\"\n    if ask \"Is the build clean?\"\n      do \"Run the tests.\"\n    return \"all pass\"\n  let job = async run check\n  do \"Write the changelog.\"\n  wait job\n  do \"Check said: {job.result} [{job.error}]\"\nstart ship\n";
+
+#[test]
+fn a_subagent_running_a_job_is_kept_going_with_its_steps() {
+    let rt = Rt::new("subagent");
+    rt.start(SHIP, "s2", &[]);
+    let step = rt.stop("claude", "s2");
+    assert_has(&step, "[rook job j1 of playbook pb]");
+    let transcript = rt.path("agent-j1.jsonl");
+    write(
+        &transcript,
+        &format!(
+            "{}\n",
+            json!({"type": "user", "message": {"content": "[rook job j1 of playbook pb] You carry out task ship.check"}})
+        ),
+    );
+    let subagent_stop = |message: &str| {
+        rt.hook(
+            "claude",
+            "s2",
+            json!({
+                "hook_event_name": "SubagentStop",
+                "agent_id": "agent-1",
+                "agent_type": "general-purpose",
+                "agent_transcript_path": transcript.to_string_lossy(),
+                "last_assistant_message": message,
+            }),
+        )
+    };
+    let output = subagent_stop("ready").unwrap();
+    assert_eq!(output["decision"], "block");
+    let reason = output["reason"].as_str().unwrap();
+    assert!(reason.contains("Is the build clean?"));
+    assert!(reason.contains("rookrt answer --session s2 --job j1"));
+    assert!(reason.contains("Standing rules of the playbook:\n- be brief"));
+    assert_has(&rt.stop("claude", "s2"), "Write the changelog.");
+    assert_has(
+        &rt.stop("claude", "s2"),
+        "Wait for the subagents running ship.check",
+    );
+    assert_eq!(rt.stop("claude", "s2"), None);
+    rt.ok(&[
+        "answer",
+        "--session",
+        "s2",
+        "--job",
+        "j1",
+        "yes",
+        "--why",
+        "it built",
+    ]);
+    let output = subagent_stop("").unwrap();
+    assert!(
+        output["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Run the tests.")
+    );
+    assert_eq!(subagent_stop("tests ran"), None);
+    assert_has(&rt.stop("claude", "s2"), "Check said: all pass []");
+    assert_eq!(rt.stop("claude", "s2"), None);
+}
+
+#[test]
+fn codex_runs_a_job_in_turn_and_has_no_subagent_hook() {
+    let rt = Rt::new("codex");
+    rt.start(SHIP, "s3", &[]);
+    let output = rt
+        .hook(
+            "codex",
+            "s3",
+            json!({"hook_event_name": "SessionStart", "model": "gpt-5-codex"}),
+        )
+        .unwrap();
+    assert!(
+        output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("- be brief")
+    );
+    assert_has(&rt.stop("codex", "s3"), "Is the build clean?");
+    rt.ok(&["answer", "--session", "s3", "no", "--why", "warnings"]);
+    assert_has(&rt.stop("codex", "s3"), "Write the changelog.");
+    assert_eq!(
+        rt.hook(
+            "codex",
+            "s3",
+            json!({"hook_event_name": "SubagentStop", "agent_id": "x"})
+        ),
+        None
+    );
+    assert_has(&rt.stop("codex", "s3"), "Check said: all pass []");
+    let printed = rt.json(&["debug", "--session", "s3", "print", "agent.model"]);
+    assert_eq!(printed["value"]["text"], "gpt-5-codex");
+}
+
+#[test]
+fn tool_calls_set_off_handlers_whose_commands_run_in_the_project() {
+    let rt = Rt::new("tools");
+    rt.start(
+        "on edit \"src/**\" if sh \"test -f marker\"\n  let check = sh \"echo checked; exit 3\"\n  if not check.ok\n    do \"The check said {check.out} with {check.code}.\"\non command \"cargo *\"\n  warn \"cargo ran: {subject}\"\n",
+        "s4",
+        &[],
+    );
+    let edit = |path: &str| {
+        rt.hook(
+            "claude",
+            "s4",
+            json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": rt.path(path).to_string_lossy()},
+            }),
+        )
+    };
+    assert_eq!(edit("src/a/b.py"), None);
+    assert_eq!(rt.stop("claude", "s4"), None);
+    write(&rt.path("marker"), "");
+    edit("docs/x.md");
+    assert_eq!(rt.stop("claude", "s4"), None);
+    edit("src/a/b.py");
+    assert_has(&rt.stop("claude", "s4"), "The check said checked\n with 3.");
+    rt.hook(
+        "claude",
+        "s4",
+        json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "cargo test"}}),
+    );
+    let output = rt
+        .hook("claude", "s4", json!({"hook_event_name": "Stop"}))
+        .unwrap();
+    assert_eq!(
+        output,
+        json!({"systemMessage": "playbook warning: cargo ran: cargo test"})
+    );
+}
+
+#[test]
+fn a_hook_for_no_run_or_with_a_bad_payload_prints_nothing_and_never_fails() {
+    let rt = Rt::new("quiet");
+    assert_eq!(rt.stop("claude", "nobody"), None);
+    let ran = rt.run(&["hook", "claude", "Stop"], "not json");
+    assert!(ran.is_ok);
+    assert_eq!(ran.stdout, "");
+    rt.start("task t\n  do \"x\"\nstart t\n", "s5", &[]);
+    std::fs::write(
+        rt.state
+            .path
+            .join("runs")
+            .join(rt.ok(&["run", "list"]).stdout.split('"').nth(3).unwrap())
+            .join("program.rookbin"),
+        "{}",
+    )
+    .unwrap();
+    let ran = rt.run(
+        &["hook", "claude", "Stop"],
+        &json!({"session_id": "s5"}).to_string(),
+    );
+    assert!(ran.is_ok);
+    assert_eq!(ran.stdout, "");
+    assert!(rt.log().contains("hook claude failed"));
+}
+
+#[test]
+fn context_fork_and_diff_work_from_the_command_line() {
+    let rt = Rt::new("fork");
+    let run = rt.start(
+        "task t\n  let version = \"2.4\"\n  if ask \"Do the tests pass?\"\n    do \"Tag {version}.\"\n  else\n    do \"Fix the tests.\"\nstart t\n",
+        "s6",
+        &[],
+    );
+    rt.stop("claude", "s6");
+    rt.ok(&["answer", "--session", "s6", "yes", "--why", "green"]);
+    assert_has(&rt.stop("claude", "s6"), "Tag 2.4.");
+    let context = rt.json(&["context", "--run", &run]);
+    assert_eq!(context["answers"][0]["answer"]["why"], "green");
+    assert_eq!(context["told"].as_array().unwrap().len(), 2);
+    let events = rt.ok(&["events", "--run", &run]).stdout;
+    let answer_seq = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["input"]["type"] == "answer")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let at_ask = rt.json(&["context", "--run", &run, "--at", "t:1"]);
+    assert_eq!(
+        at_ask["threads"][0]["frames"][0]["variables"]["version"]["text"],
+        "2.4"
+    );
+    let forked = rt.json(&[
+        "fork",
+        "--run",
+        &run,
+        "--seq",
+        &answer_seq,
+        "--answer",
+        "false",
+        "--why",
+        "what if",
+        "--session",
+        "s7",
+    ]);
+    let fork_run = forked["run"].as_str().unwrap().to_string();
+    assert_eq!(forked["parent"], run.as_str());
+    assert_has(&rt.stop("claude", "s7"), "Fix the tests.");
+    let diff = rt.json(&["diff", &run, &fork_run]);
+    assert_eq!(
+        diff["divergence"]["a"]["seq"].as_u64().unwrap().to_string(),
+        answer_seq
+    );
+    assert!(
+        diff["told"]["b"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Fix the tests.")
+    );
+    let written = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["kind"] == "slot_written" && event["name"] == "version")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let set = rt.json(&[
+        "fork",
+        "--run",
+        &run,
+        "--seq",
+        &written,
+        "--set",
+        "version=9.9",
+    ]);
+    assert!(
+        set["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Do the tests pass?")
+    );
+    let replay = rt.json(&["replay", "--run", set["run"].as_str().unwrap()]);
+    assert_eq!(replay["matches_snapshot"], true);
+}
+
+#[test]
+fn the_debugger_stops_steps_and_changes_a_run_from_the_command_line() {
+    let mut rt = Rt::new("debug");
+    rt.list_env
+        .push(("ROOK_CAW_MODE".to_string(), "debug".to_string()));
+    rt.start(
+        "task t\n  let n = \"1\"\n  do \"One {n}.\"\n  do \"Two.\"\nstart t\n",
+        "s8",
+        &[],
+    );
+    rt.list_env.clear();
+    let shown = rt.json(&["debug", "--session", "s8", "break", "3"]);
+    assert_eq!(shown["state"]["mode"], "debug");
+    assert_eq!(shown["state"]["breakpoints"][0]["target"]["line"], 3);
+    assert_eq!(rt.stop("claude", "s8"), None);
+    let inspected = rt.json(&["debug", "--session", "s8", "inspect"]);
+    assert_eq!(inspected["state"]["status"]["status"], "paused");
+    assert_eq!(inspected["state"]["threads"][0]["frames"][0]["line"], 3);
+    rt.json(&["debug", "--session", "s8", "set", "n", "\"9\""]);
+    assert_eq!(
+        rt.json(&["debug", "--session", "s8", "print", "n"])["value"]["text"],
+        "9"
+    );
+    let stepped = rt.json(&["debug", "--session", "s8", "step"]);
+    assert!(stepped["instruction"].as_str().unwrap().contains("One 9."));
+    assert_eq!(rt.stop("claude", "s8"), None);
+    let backtrace = rt.json(&["debug", "--session", "s8", "backtrace"]);
+    assert_eq!(backtrace["frames"][0]["line"], 4);
+    rt.json(&["debug", "--session", "s8", "clear", "3"]);
+    let info = rt.json(&["debug", "--session", "s8", "info"]);
+    assert_eq!(info["breakpoints"], json!([]));
+    let continued = rt.json(&["debug", "--session", "s8", "continue"]);
+    assert!(continued["instruction"].as_str().unwrap().contains("Two."));
+    rt.json(&["debug", "--session", "s8", "break", "on", "edit", "*.md"]);
+    rt.json(&["debug", "--session", "s8", "watch", "n"]);
+    let bad = rt.run(&["debug", "--session", "s8", "break", "99"], "");
+    assert!(!bad.is_ok);
+    assert!(bad.stderr.contains("no statement is on line 99"));
+}
+
+#[test]
+fn a_run_in_use_mode_refuses_the_debugger_but_shows_itself() {
+    let rt = Rt::new("usemode");
+    rt.start("task t\n  do \"x\"\nstart t\n", "s9", &[]);
+    let inspected = rt.json(&["debug", "--session", "s9", "inspect"]);
+    assert_eq!(inspected["state"]["mode"], "use");
+    let refused = rt.run(&["debug", "--session", "s9", "break", "2"], "");
+    assert!(!refused.is_ok);
+    assert!(refused.stderr.contains("use mode"));
+}
