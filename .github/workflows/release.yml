@@ -1,0 +1,49 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: macos-13, target: x86_64-apple-darwin }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@v4
+      # rookbin and rookcc come from rollrook-ai/rookcc, a private repository this one's token cannot read.
+      - name: Let git read rollrook-ai/rookcc
+        run: git config --global url."https://x-access-token:${{ secrets.ROOKCC_READ_TOKEN }}@github.com/rollrook-ai/".insteadOf "https://github.com/rollrook-ai/"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked -p rookrt --target ${{ matrix.target }}
+      - name: Pack
+        run: tar -C target/${{ matrix.target }}/release -czf rookrt-${{ matrix.target }}.tar.gz rookrt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rookrt-${{ matrix.target }}
+          path: rookrt-${{ matrix.target }}.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes rookrt-*.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
