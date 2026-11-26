@@ -5,7 +5,7 @@ use rookcc::compiler::Compiler;
 use rookcc::source::SourceFile;
 use rookrt_core::{
     AnswerValue, AnsweredBy, DebugCommand, Env, Event, EventBody, GivenAnswer, Input, Machine,
-    Mode, Reply, RunError, RunOptions, ScriptedShell, SubagentTurn,
+    Mode, Replay, Reply, RunError, RunOptions, RunState, ScriptedShell, SubagentTurn,
 };
 
 pub const SESSION: &str = "s-1";
@@ -71,13 +71,40 @@ impl Driver {
 
     pub fn apply(&mut self, input: Input) -> Result<Reply, RunError> {
         self.now_ms += 1000;
+        let before = self.machine.state().clone();
+        let seq = before.seq;
         let mut env = Env {
             shell: &mut self.shell,
             now_ms: self.now_ms,
         };
         let reply = self.machine.apply(input, &mut env);
         self.list_log.extend(self.machine.take_events());
+        self.assert_replays(before, seq);
         reply
+    }
+
+    /// The run rebuilt from its whole log, and from the snapshot before the last input with the log
+    /// past it, is the run as it is.
+    pub fn assert_replays(&self, before: RunState, seq: u64) {
+        let program = self.machine.program();
+        let rebuilt = Replay::new(program, &self.list_log).rebuild().unwrap();
+        assert_eq!(
+            rebuilt.state(),
+            self.machine.state(),
+            "rebuilt from the log"
+        );
+        let list_tail: Vec<Event> = self
+            .list_log
+            .iter()
+            .filter(|event| event.seq > seq)
+            .cloned()
+            .collect();
+        let resumed = Replay::new(program, &list_tail).resume(before).unwrap();
+        assert_eq!(
+            resumed.state(),
+            self.machine.state(),
+            "resumed from a snapshot"
+        );
     }
 
     /// The agent ends its turn; what it is handed next.
@@ -173,4 +200,59 @@ pub fn assert_step(step: Option<String>, fragment: &str) -> String {
         Some(text) if text.contains(fragment) => text,
         other => panic!("expected a step with {fragment:?}, got {other:?}"),
     }
+}
+
+/// A directory of its own under the system's temporary directory, removed when dropped.
+pub struct TempDir {
+    pub path: std::path::PathBuf,
+}
+
+impl TempDir {
+    pub fn new(name: &str) -> TempDir {
+        let unique = format!(
+            "rookrt-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A run just started, its first events not yet taken, as the command line keeps it.
+pub fn started(source: &str, harness: Option<&str>) -> Machine {
+    let options = RunOptions {
+        run_id: "r1".to_string(),
+        session_id: Some(SESSION.to_string()),
+        playbook: "pb".to_string(),
+        project: "/project".to_string(),
+        mode: Mode::Use,
+        harness: harness.map(str::to_string),
+        model: None,
+        fork: None,
+    };
+    let mut shell = ScriptedShell::new();
+    let mut env = Env {
+        shell: &mut shell,
+        now_ms: 1,
+    };
+    Machine::start(compile(source), options, &mut env).unwrap()
+}
+
+/// Apply an input to an opened run and commit it.
+pub fn drive(run: &mut rookrt_core::OpenRun, input: Input, shell: &mut ScriptedShell) -> Reply {
+    let mut env = Env { shell, now_ms: 7 };
+    let reply = run.machine.apply(input, &mut env).unwrap();
+    run.commit().unwrap();
+    reply
 }

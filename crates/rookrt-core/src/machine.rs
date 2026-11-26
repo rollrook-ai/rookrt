@@ -22,6 +22,8 @@ pub struct Machine {
     pub(crate) now_ms: u64,
     pub(crate) pause_at: Option<u64>,
     pub(crate) is_halted: bool,
+    pub(crate) stop_at: Option<u64>,
+    pub(crate) is_stopped: bool,
 }
 
 /// What the run reaches outside itself through as an input is applied: the shell its commands run
@@ -94,6 +96,8 @@ impl Machine {
             now_ms: 0,
             pause_at: None,
             is_halted: false,
+            stop_at: None,
+            is_stopped: false,
         }
     }
 
@@ -116,6 +120,8 @@ impl Machine {
             now_ms: 0,
             pause_at: None,
             is_halted: false,
+            stop_at: None,
+            is_stopped: false,
         })
     }
 
@@ -139,15 +145,16 @@ impl Machine {
         &self.list_events
     }
 
-    /// Stop the run once it has written the event of a sequence number, as a replay to a point does.
-    pub fn halt_at(&mut self, seq: u64) {
-        self.pause_at = Some(seq);
-        self.is_halted = self.state.seq >= seq;
+    /// Stop running instructions once the run has written the event of a sequence number, leaving
+    /// its state as it was just after that event: what a replay to a point does.
+    pub fn stop_at(&mut self, seq: u64) {
+        self.stop_at = Some(seq);
+        self.is_stopped = self.state.seq >= seq;
     }
 
-    /// Whether the run has reached the event it was told to halt at.
-    pub fn is_halted(&self) -> bool {
-        self.is_halted
+    /// Whether the run has reached the event it was told to stop at.
+    pub fn is_stopped(&self) -> bool {
+        self.is_stopped
     }
 
     /// Apply one input: write it, then move the run on as it says.
@@ -188,7 +195,7 @@ impl Machine {
             Input::Debug { command } => reply = self.debug(command, shell),
             Input::Resume => reply = self.resume_paused(shell, "resume"),
         }
-        if self.is_halted {
+        if self.is_halted && !self.is_stopped {
             let thread = self.list_events.last().map_or(0, |event| event.thread);
             self.halt(thread);
         }
@@ -654,6 +661,9 @@ impl Machine {
         });
         if self.pause_at.is_some_and(|seq| self.state.seq >= seq) {
             self.is_halted = true;
+        }
+        if self.stop_at.is_some_and(|seq| self.state.seq >= seq) {
+            self.is_stopped = true;
         }
         if let Some(name) = watched {
             self.note_watch(&name);

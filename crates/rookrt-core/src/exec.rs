@@ -104,6 +104,9 @@ impl Machine {
     /// Run a thread's instructions until one needs the agent, the run stops, or nothing is left.
     pub(crate) fn advance(&mut self, thread: usize, shell: &mut dyn Shell) -> Option<String> {
         for _ in 0..Machine::MACHINE_STEPS_PER_ADVANCE {
+            if self.is_stopped {
+                return None;
+            }
             if self.is_halted {
                 self.halt(thread);
                 return None;

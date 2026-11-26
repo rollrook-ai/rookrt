@@ -12,8 +12,10 @@ mod exec;
 mod glob;
 mod machine;
 mod prompt;
+mod replay;
 mod shell;
 mod state;
+mod store;
 mod value;
 mod view;
 
@@ -27,11 +29,13 @@ pub use event::{
 };
 pub use glob::Glob;
 pub use machine::{Env, Machine, Reply};
+pub use replay::{Replay, ReplayError};
 pub use shell::{RecordedShell, ScriptedShell, Shell, SystemShell};
 pub use state::{
     AnswerValue, AnsweredBy, Caller, EndHow, EndStage, Ending, Frame, GivenAnswer, Job, JobStatus,
     KeptDefer, Mode, Pending, Place, QueuedHandler, RunOptions, RunState, RunStatus, SlotValue,
     Thread,
 };
+pub use store::{OpenRun, RunStore, StoreError};
 pub use value::{JobView, Value};
 pub use view::{FrameView, Inspection, ThreadView};

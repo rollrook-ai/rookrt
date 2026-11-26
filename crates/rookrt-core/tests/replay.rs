@@ -1,0 +1,159 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+use common::*;
+use rookrt_core::{
+    AnswerValue, EventBody, Mode, Replay, ReplayError, RunStore, ScriptedShell, StoreError, Value,
+};
+
+const RELEASE: &str = "let stage = \"rc1\"\ntask release\n  defer do \"Delete tmp.\"\n  let tests = sh \"make test\"\n  if not ask \"Do the tests pass?\"\n    fail \"the tests failed on {stage}\"\n  do \"Tag it: {tests.out}\"\nstart release\n";
+
+fn release_run() -> Driver {
+    let shell = ScriptedShell::new().on("make test", true, "ok 12\n");
+    let mut run = Driver::with(RELEASE, Some("claude"), Mode::Use, shell);
+    run.stop();
+    run.yes(true);
+    run.stop();
+    run
+}
+
+#[test]
+fn a_run_rebuilt_from_its_log_runs_no_command_and_equals_the_live_run() {
+    let run = release_run();
+    let rebuilt = Replay::new(run.machine.program(), &run.list_log)
+        .rebuild()
+        .unwrap();
+    assert_eq!(rebuilt.state(), run.machine.state());
+    assert_eq!(run.shell.list_commands.len(), 1);
+}
+
+#[test]
+fn a_log_whose_effects_were_changed_does_not_replay() {
+    let run = release_run();
+    let mut list_log = run.list_log.clone();
+    let written = list_log
+        .iter_mut()
+        .find(|event| matches!(event.body, EventBody::SlotWritten { .. }))
+        .unwrap();
+    if let EventBody::SlotWritten { value, .. } = &mut written.body {
+        *value = Value::text("forged");
+    }
+    let error = Replay::new(run.machine.program(), &list_log)
+        .rebuild()
+        .err()
+        .unwrap();
+    assert!(matches!(error, ReplayError::Diverged { .. }), "{error}");
+}
+
+#[test]
+fn a_log_replays_only_against_its_own_program() {
+    let run = release_run();
+    let other = compile("task release\n  do \"Other.\"\nstart release\n");
+    assert!(Replay::new(&other, &run.list_log).rebuild().is_err());
+    let error = Replay::new(&other, &[])
+        .resume(run.machine.state().clone())
+        .err()
+        .unwrap();
+    assert!(matches!(error, ReplayError::Refused { .. }));
+    assert!(matches!(
+        Replay::new(&other, &[]).rebuild().err().unwrap(),
+        ReplayError::NoStart
+    ));
+}
+
+#[test]
+fn a_replay_to_a_point_stops_just_after_the_event() {
+    let run = release_run();
+    let answered = run
+        .list_log
+        .iter()
+        .find(|event| matches!(event.body, EventBody::Answered { .. }))
+        .unwrap()
+        .seq;
+    let at = Replay::new(run.machine.program(), &run.list_log)
+        .rebuild_to(Some(answered))
+        .unwrap();
+    assert_eq!(at.state().seq, answered);
+    let sh = run
+        .list_log
+        .iter()
+        .find(|event| matches!(event.body, EventBody::Sh { .. }))
+        .unwrap()
+        .seq;
+    let at_sh = Replay::new(run.machine.program(), &run.list_log)
+        .rebuild_to(Some(sh))
+        .unwrap();
+    let frame = &at_sh.state().list_threads[0].list_stack[0];
+    assert!(matches!(frame.list_slots[0], Some(Value::Command { .. })));
+    assert!(at_sh.state().list_threads[0].pending.is_none());
+}
+
+#[test]
+fn the_store_keeps_a_run_and_opens_it_from_its_snapshot_or_its_log_alone() {
+    let dir = TempDir::new("store");
+    let store = RunStore::new(&dir.path);
+    drop(store.create(started(RELEASE, Some("claude"))).unwrap());
+    assert_eq!(
+        store.run_of_session(SESSION).unwrap(),
+        Some("r1".to_string())
+    );
+    let mut shell = ScriptedShell::new().on("make test", true, "ok\n");
+    for input in [
+        rookrt_core::Input::TurnEnded { tokens: None },
+        rookrt_core::Input::Answer {
+            job: None,
+            answer: rookrt_core::GivenAnswer {
+                value: AnswerValue::Yes(true),
+                why: "green".to_string(),
+                by: rookrt_core::AnsweredBy::Agent,
+            },
+        },
+        rookrt_core::Input::TurnEnded { tokens: None },
+    ] {
+        let mut opened = store.open("r1").unwrap();
+        drive(&mut opened, input, &mut shell);
+    }
+    let opened = store.open("r1").unwrap();
+    let list_log = store.events("r1").unwrap();
+    assert_eq!(opened.list_log, list_log);
+    let rebuilt = Replay::new(opened.machine.program(), &list_log)
+        .rebuild()
+        .unwrap();
+    assert_eq!(opened.machine.state(), rebuilt.state());
+    assert_eq!(shell.list_commands.len(), 1);
+    drop(opened);
+    std::fs::remove_file(store.run_dir("r1").join(RunStore::STORE_STATE_FILE)).unwrap();
+    assert_eq!(store.open("r1").unwrap().machine.state(), rebuilt.state());
+    assert_eq!(store.list_runs().unwrap(), vec!["r1".to_string()]);
+    assert!(matches!(
+        store.open("nope").err().unwrap(),
+        StoreError::NoRun { .. }
+    ));
+    assert_eq!(store.fresh_run_id("r1"), "r1-2");
+    assert_eq!(RunStore::key_of("a/b c"), "a_b_c");
+}
+
+#[test]
+fn a_snapshot_behind_the_log_is_brought_up_to_it_and_a_torn_last_line_is_left_out() {
+    let dir = TempDir::new("tail");
+    let store = RunStore::new(&dir.path);
+    drop(store.create(started(RELEASE, Some("claude"))).unwrap());
+    let state_path = store.run_dir("r1").join(RunStore::STORE_STATE_FILE);
+    let early_state = std::fs::read_to_string(&state_path).unwrap();
+    let mut shell = ScriptedShell::new();
+    let mut opened = store.open("r1").unwrap();
+    drive(
+        &mut opened,
+        rookrt_core::Input::TurnEnded { tokens: None },
+        &mut shell,
+    );
+    let live = opened.machine.state().clone();
+    drop(opened);
+    let log_path = store.run_dir("r1").join(RunStore::STORE_LOG_FILE);
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    std::fs::write(&log_path, format!("{text}{{\"seq\": 99, \"at_ms")).unwrap();
+    std::fs::write(&state_path, early_state).unwrap();
+    let opened = store.open("r1").unwrap();
+    assert_eq!(opened.machine.state(), &live);
+    assert_eq!(opened.list_log.last().unwrap().seq, live.seq);
+}
