@@ -69,6 +69,10 @@ impl Machine {
     /// The lines of an `apply_patch` patch that name a file it touches.
     pub const MACHINE_PATCH_FILE_MARKS: [&'static str; 3] =
         ["*** Add File: ", "*** Update File: ", "*** Delete File: "];
+    /// The line a patch begins with.
+    pub const MACHINE_PATCH_BEGIN: &'static str = "*** Begin Patch";
+    /// The commands that apply a patch when a harness runs one through its shell tool.
+    pub const MACHINE_PATCH_COMMANDS: [&'static str; 2] = ["apply_patch", "applypatch"];
 
     /// Start a run: write its start, and queue its start task and `on start` handlers. Nothing runs
     /// until the agent's next turn ends.
@@ -347,7 +351,13 @@ impl Machine {
                     other => other.to_string(),
                 })
                 .unwrap_or_default();
-            list_due.extend(self.matching(HandlerEvent::Command, &command));
+            if Machine::is_patch_command(&command) {
+                for path in self.patch_paths(&command) {
+                    list_due.extend(self.matching(HandlerEvent::Edit, &path));
+                }
+            } else {
+                list_due.extend(self.matching(HandlerEvent::Command, &command));
+            }
         }
         for entry in list_due {
             self.queue(thread, entry);
@@ -355,40 +365,61 @@ impl Machine {
     }
 
     fn edited_paths(&self, tool_input: &serde_json::Value) -> Vec<String> {
-        let project = self.state.project.trim_end_matches('/');
-        let relative = |path: &str| -> String {
-            path.strip_prefix(project)
-                .and_then(|rest| rest.strip_prefix('/'))
-                .unwrap_or(path)
-                .to_string()
-        };
         let named = Machine::MACHINE_PATH_KEYS
             .iter()
             .find_map(|key| tool_input.get(key).and_then(serde_json::Value::as_str))
             .filter(|path| !path.is_empty());
         if let Some(path) = named {
-            return vec![relative(path)];
+            return vec![self.relative_to_project(path)];
         }
-        let mut list_paths = Vec::new();
         let list_texts: Vec<&str> = match tool_input {
             serde_json::Value::String(text) => vec![text.as_str()],
             serde_json::Value::Object(map_fields) => map_fields
                 .values()
-                .filter_map(serde_json::Value::as_str)
+                .flat_map(|value| match value {
+                    serde_json::Value::Array(list_parts) => list_parts
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<&str>>(),
+                    other => other.as_str().into_iter().collect(),
+                })
                 .collect(),
             _ => Vec::new(),
         };
-        for text in list_texts {
-            for line in text.lines() {
-                let path = Machine::MACHINE_PATCH_FILE_MARKS
+        list_texts
+            .into_iter()
+            .flat_map(|text| self.patch_paths(text))
+            .collect()
+    }
+
+    /// Whether a command run through a shell tool applies a patch, as `apply_patch` with the patch.
+    fn is_patch_command(command: &str) -> bool {
+        command.contains(Machine::MACHINE_PATCH_BEGIN)
+            && command
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | '\'' | '"')
+                })
+                .any(|word| Machine::MACHINE_PATCH_COMMANDS.contains(&word))
+    }
+
+    /// The files a patch adds, updates or deletes, relative to the project, in the order it names them.
+    fn patch_paths(&self, text: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|line| {
+                Machine::MACHINE_PATCH_FILE_MARKS
                     .iter()
-                    .find_map(|mark| line.strip_prefix(mark));
-                if let Some(path) = path {
-                    list_paths.push(relative(path.trim()));
-                }
-            }
-        }
-        list_paths
+                    .find_map(|mark| line.trim_start().strip_prefix(mark))
+            })
+            .map(|path| self.relative_to_project(path.trim()))
+            .collect()
+    }
+
+    fn relative_to_project(&self, path: &str) -> String {
+        let project = self.state.project.trim_end_matches('/');
+        path.strip_prefix(project)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(path)
+            .to_string()
     }
 
     fn matching(&self, event: HandlerEvent, subject: &str) -> Vec<QueuedHandler> {

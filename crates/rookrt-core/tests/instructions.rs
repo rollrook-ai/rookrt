@@ -356,6 +356,32 @@ fn the_same_subject_waiting_already_is_not_queued_again() {
 }
 
 #[test]
+fn a_patch_run_through_codex_shell_is_an_edit_not_a_command() {
+    let mut run = Driver::on(
+        "codex",
+        "on edit \"src/**\"\n  do \"Edited {subject}.\"\non command \"*\"\n  do \"Ran a command.\"\n",
+    );
+    run.tool(
+        "shell",
+        serde_json::json!({"command": ["apply_patch", "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch\n"], "workdir": "/project"}),
+    );
+    assert_step(run.stop(), "Edited src/lib.rs.");
+    assert_eq!(run.stop(), None);
+    run.tool(
+        "exec_command",
+        serde_json::json!({"cmd": "apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: /project/src/old.rs\n*** End Patch\nEOF\n"}),
+    );
+    assert_step(run.stop(), "Edited src/old.rs.");
+    assert_eq!(run.stop(), None);
+    run.tool(
+        "shell",
+        serde_json::json!({"command": ["bash", "-lc", "grep -n 'apply_patch' notes.txt"]}),
+    );
+    assert_step(run.stop(), "Ran a command.");
+    assert_eq!(run.count("handler_queued"), 3);
+}
+
+#[test]
 fn a_handler_runs_before_the_task_goes_on_then_the_task_goes_on() {
     let mut run = Driver::new(
         "on edit \"*.rs\"\n  do \"Check {subject}.\"\ntask t\n  do \"One.\"\n  do \"Two.\"\nstart t\n",

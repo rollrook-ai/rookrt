@@ -20,7 +20,7 @@ Before the event's own input, a hook whose harness, or whose payload's `model`, 
 | Event | Input | What the run does | Prints |
 |---|---|---|---|
 | `SessionStart`, `UserPromptSubmit` | `context` | as for Claude Code | as for Claude Code |
-| `PostToolUse` | `tool` | `on edit` for `apply_patch`, once for each file its patch adds, updates or deletes (`*** Update File: path`), or the path it names; `on command` for `shell` and `exec_command`, whose `command` or `cmd` may be an array, joined by spaces | nothing |
+| `PostToolUse` | `tool` | `on edit` for `apply_patch`, once for each file its patch adds, updates or deletes (`*** Update File: path`), or the path it names; `on command` for `shell` and `exec_command`, whose `command` or `cmd` may be an array, joined by spaces; but a command that applies a patch (`["apply_patch", "*** Begin Patch…"]`, or `apply_patch <<'EOF'` in a script) is an `on edit` of each file the patch touches, not a command | nothing |
 | `Stop` | `turn_ended` | as for Claude Code | as for Claude Code, `systemMessage` included: Codex's Stop output takes one (its schema, as of codex-cli 0.163, has `systemMessage` beside `decision` and `reason`, and shows it as a warning entry of the hook's run) |
 | `SubagentStop` | | Codex has no subagents rookrt drives: `async run` runs its task in turn, as `run` would, its name holding the job all the same | nothing |
 
@@ -56,7 +56,7 @@ with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list and
 | No lock: an asynchronous `PostToolUse` could lose a `Stop`'s update | Each input is applied under the run's lock | |
 | A job whose subagent ended a turn with no step left for it, before its task ended, failed with "the subagent stopped before its task ended" | Kept, but it no longer happens: a job's thread always has a step, a question, a reminder or its end for its subagent | |
 | Debugger: line breakpoints, `step`, `continue`, `pause`, `set` (any name, even a new one), `answer`, `inspect` | Also `ask`, event and watch breakpoints, `next`, `finish`, `delete`, `info`, `backtrace`, `print`; `set` takes only a name the source map says can be read where the frame is | The plan for rook-gdb |
-| Codex: `exec_command`'s `command` only; `apply_patch` edits matched only a named path | Also `cmd`, and the paths in the patch | Codex's tool inputs |
+| Codex: `exec_command`'s `command` only; `apply_patch` edits matched only a named path | Also `cmd`, and the paths in the patch, also of a patch applied through `shell` or `exec_command` | Codex's tool inputs |
 | A handler already queued was not queued again, whatever set it off | Queued once for each subject; only the same subject already waiting is not queued again | The language docs: a handler runs "each time its event happens" |
 | `~/.local/state/rook/caw/<session>.json` and `.trace.jsonl` | `~/.local/state/rookrt/runs/<run>/` (`program.rookbin`, `events.jsonl`, `state.json`, `lock`) and `sessions/<session>` | A run is no longer one per session: forks share a program and have their own logs |
 
