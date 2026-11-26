@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       # rookbin and rookcc come from rollrook-ai/rookcc, a private repository this one's token cannot read.
       - name: Let git read rollrook-ai/rookcc
-        run: git config --global url."https://x-access-token:${{ secrets.ROOKCC_READ_TOKEN }}@github.com/rollrook-ai/".insteadOf "https://github.com/rollrook-ai/"
+        run: git config --global url."https://x-access-token:${{ secrets.ROLLROOK_READ_TOKEN }}@github.com/rollrook-ai/".insteadOf "https://github.com/rollrook-ai/"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

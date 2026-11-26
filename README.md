@@ -17,4 +17,4 @@ Runs are kept under `--state-dir`, else `ROOKRT_STATE_DIR`, else `~/.local/state
 
 See [docs/hooks.md](docs/hooks.md) for what each hook does and how it differs from rook-caw, [docs/event-log.md](docs/event-log.md) and [docs/state.md](docs/state.md) for the formats, [docs/data-flow.md](docs/data-flow.md) for context, fork and diff, and [docs/debugger.md](docs/debugger.md) for the debugger and the debug protocol it serves to [rook-gdb](https://github.com/rollrook-ai/rook-gdb).
 
-Pushing a tag `vX.Y.Z` builds `rookrt-<target>.tar.gz` for macOS and Linux, arm64 and x86-64, into a GitHub release (`.github/workflows/release.yml`), which rook's setup installs. Since rookcc is private, the workflow reads it with the repository secret `ROOKCC_READ_TOKEN`, a token that can read rollrook-ai/rookcc.
+Pushing a tag `vX.Y.Z` builds `rookrt-<target>.tar.gz` for macOS and Linux, arm64 and x86-64, into a GitHub release (`.github/workflows/release.yml`), which rook's setup installs. Since rookcc is private, the workflow reads it with the secret `ROLLROOK_READ_TOKEN`, a token that can read the organization's private repositories.
