@@ -86,12 +86,12 @@ impl Machine {
         }
     }
 
-    /// How the agent answers a question of a form, from its session or, for a subagent, its job.
+    /// How the agent answers a question of a form: `rookrt answer` finds the run from the agent's
+    /// pane, so only a run in no session is named, and a subagent's job.
     pub(crate) fn answer_hint(&self, form: AskForm, job: Option<&str>) -> String {
         let mut command = Machine::MACHINE_ANSWER_COMMAND.to_string();
-        match &self.state.session_id {
-            Some(session_id) => command.push_str(&format!(" --session {session_id}")),
-            None => command.push_str(&format!(" --run {}", self.state.run_id)),
+        if self.state.session_id.is_none() {
+            command.push_str(&format!(" --run {}", self.state.run_id));
         }
         if let Some(job) = job {
             command.push_str(&format!(" --job {job}"));

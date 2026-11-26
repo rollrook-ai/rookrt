@@ -117,7 +117,8 @@ pub struct StartArgs {
     pub run_id: Option<String>,
 }
 
-/// The run a command acts on.
+/// The run a command acts on: else the session `ROOKRT_SESSION` names, else the one the hooks last
+/// saw in this tmux pane, else the agent `ROOK_AGENT_ID` names.
 #[derive(Debug, Args, Clone)]
 pub struct Target {
     /// The run a session drives.

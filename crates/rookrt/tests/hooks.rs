@@ -50,7 +50,7 @@ fn rules_come_with_a_prompt_and_the_steps_with_each_stop() {
     );
     let step = rt.stop("claude", "s1");
     assert_has(&step, "Which issues are open?");
-    assert_has(&step, "rookrt answer --session s1 --item");
+    assert_has(&step, "rookrt answer --item");
     let answered = rt.ok(&[
         "answer",
         "--session",
@@ -117,7 +117,7 @@ fn a_subagent_running_a_job_is_kept_going_with_its_steps() {
     assert_eq!(output["decision"], "block");
     let reason = output["reason"].as_str().unwrap();
     assert!(reason.contains("Is the build clean?"));
-    assert!(reason.contains("rookrt answer --session s2 --job j1"));
+    assert!(reason.contains("rookrt answer --job j1"));
     assert!(reason.contains("Standing rules of the playbook:\n- be brief"));
     assert_has(&rt.stop("claude", "s2"), "Write the changelog.");
     assert_has(
@@ -377,4 +377,28 @@ fn a_run_in_use_mode_refuses_the_debugger_but_shows_itself() {
     let refused = rt.run(&["debug", "--session", "s9", "break", "2"], "");
     assert!(!refused.is_ok);
     assert!(refused.stderr.contains("use mode"));
+}
+
+const READY: &str = "task t\n  if ask \"Ready?\"\n    do \"Go.\"\nstart t\n";
+
+#[test]
+fn an_agent_answers_from_its_pane_without_naming_its_session() {
+    let mut rt = Rt::new("pane");
+    rt.list_env = vec![
+        (
+            "TMUX".to_string(),
+            "/tmp/rookrt-test/t.sock,1,0".to_string(),
+        ),
+        ("TMUX_PANE".to_string(), "%4".to_string()),
+    ];
+    rt.start(READY, "s10", &[]);
+    assert_has(&rt.stop("claude", "s10"), "rookrt answer yes --why");
+    rt.ok(&["answer", "yes", "--why", "green"]);
+    assert_has(&rt.stop("claude", "s10"), "Go.");
+    rt.list_env[1].1 = "%5".to_string();
+    let elsewhere = rt.run(&["answer", "yes", "--why", "x"], "");
+    assert!(!elsewhere.is_ok);
+    assert!(elsewhere.stderr.contains("no session runs in this pane"));
+    rt.list_env = vec![("ROOKRT_SESSION".to_string(), "s10".to_string())];
+    assert!(rt.ok(&["status"]).stdout.contains("playbook pb"));
 }

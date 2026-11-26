@@ -94,6 +94,10 @@ impl Rt {
             .env_remove("ROOKRT_MODE")
             .env_remove("ROOK_CAW_MODE")
             .env_remove("ROOKRT_STATE_DIR")
+            .env_remove("ROOKRT_SESSION")
+            .env_remove("ROOK_AGENT_ID")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

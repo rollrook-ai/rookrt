@@ -33,16 +33,16 @@ fn ask_takes_yes_list_and_text_answers_of_its_form_only() {
         run.stop(),
         "Judge this, from what you know and can check now: Ready?",
     );
-    assert!(question.contains("rookrt answer --session s-1 yes --why"));
+    assert!(question.contains("rookrt answer yes --why"));
     assert_eq!(
         run.answer(AnswerValue::Text("x".to_string())).unwrap_err(),
         RunError::WrongForm {
             wanted: "yes or no".to_string(),
-            hint: "rookrt answer --session s-1 yes --why \"<your reason>\"  (or: rookrt answer --session s-1 no --why \"<your reason>\")".to_string(),
+            hint: "rookrt answer yes --why \"<your reason>\"  (or: rookrt answer no --why \"<your reason>\")".to_string(),
         }
     );
     run.yes(false);
-    assert_step(run.stop(), "rookrt answer --session s-1 --item");
+    assert_step(run.stop(), "rookrt answer --item");
     run.answer(AnswerValue::List(vec![
         "a.rs".to_string(),
         "b.rs".to_string(),
@@ -410,7 +410,7 @@ fn an_async_task_runs_in_a_subagent_and_wait_takes_its_return() {
     let first = run.subagent("agent-7", Some("j1"), "ready").text.unwrap();
     assert!(first.contains("Standing rules of the playbook:\n- be brief"));
     assert!(first.contains("- run the slow tests too"));
-    assert!(first.contains("rookrt answer --session s-1 --job j1 yes"));
+    assert!(first.contains("rookrt answer --job j1 yes"));
     run.answer_job(Some("j1"), AnswerValue::Yes(true)).unwrap();
     assert!(
         run.subagent("agent-7", None, "")

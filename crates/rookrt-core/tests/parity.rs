@@ -15,7 +15,7 @@ const ISSUES: &str = "rule \"be brief, and leave \\\\cite\\{\\} empty\"\ntask fi
 fn test_a_task_loops_branches_and_asks_as_it_goes() {
     let mut run = Driver::new(ISSUES);
     assert_step(run.stop(), "Which issues are open?");
-    assert_step(run.stop(), "rookrt answer --session s-1 --item");
+    assert_step(run.stop(), "rookrt answer --item");
     run.answer(AnswerValue::List(vec!["#1".to_string(), "#2".to_string()]))
         .unwrap();
     assert_step(run.stop(), "Reproduce #1.");
@@ -141,7 +141,7 @@ fn test_an_async_task_runs_in_a_subagent_rook_drives_and_wait_takes_its_return()
     let first = run.subagent("agent-7", Some("j1"), "ready").text.unwrap();
     assert!(first.contains("Standing rules of the playbook:\n- be brief"));
     assert!(first.contains("- run the slow tests too"));
-    assert!(first.contains("rookrt answer --session s-1 --job j1 yes"));
+    assert!(first.contains("rookrt answer --job j1 yes"));
     run.answer_job(Some("j1"), AnswerValue::Yes(true)).unwrap();
     assert!(
         run.subagent("agent-7", None, "")

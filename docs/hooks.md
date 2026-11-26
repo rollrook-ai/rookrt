@@ -34,10 +34,10 @@ Steps, questions and waits are rook-caw's texts, word for word, but for the answ
 
     [playbook P, line L] Judge this, from what you know and can check now: <question>
 
-    Answer with: rookrt answer --session S yes --why "<your reason>"  (or: rookrt answer --session S no --why "<your reason>")
+    Answer with: rookrt answer yes --why "<your reason>"  (or: rookrt answer no --why "<your reason>")
     Then end your turn.
 
-with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list and `--text "<your answer>" --why` for text; a subagent's carry `--job jN`. Rule notices ("Task T begins; until it ends, also keep to: …", "Task T has ended; these rules no longer apply: …") come before the step they go with. `rookrt answer` prints `Answer recorded. End your turn; rook moves the playbook on.`, or exits 1 with why on stderr (`this question wants yes or no: …`, `the playbook is not waiting on an answer from you now`).
+with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list and `--text "<your answer>" --why` for text; a subagent's carry `--job jN`, and a run in no session (a fork not given one) `--run R`. `rookrt answer` finds the session itself: `--session` or `--run` when given, else `ROOKRT_SESSION`, else the session the hooks last saw in the caller's tmux pane (`TMUX` and `TMUX_PANE`; every hook of a run and `run start` note it under `panes/` in the state directory), else `ROOK_AGENT_ID`. `status`, `events`, `debug` and the other commands that take a run find it the same way. Rule notices ("Task T begins; until it ends, also keep to: …", "Task T has ended; these rules no longer apply: …") come before the step they go with. `rookrt answer` prints `Answer recorded. End your turn; rook moves the playbook on.`, or exits 1 with why on stderr (`this question wants yes or no: …`, `the playbook is not waiting on an answer from you now`).
 
 ## What differs from rook-caw
 
@@ -45,8 +45,8 @@ with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list and
 |---|---|---|
 | A queued handler ran only once the stack was empty, after the running task had ended | A handler runs before the next instruction once its event is queued, then the task goes on | The language docs: "A handler that fires while a task is running runs before the task's next step" |
 | The start task ran before the `on start` handlers | `on start` handlers run first, then the start task | The execution model: "the `on start` handlers run, then the `start` task" |
-| A run began on the first hook whose tmux pane followed a playbook, and began again when the pane moved to another | `rookrt run start` begins one, and makes it the session's; hooks never read tmux | The runtime core knows nothing of tmux; rook (rook-client) is to call `run start` as it does `CawSession.run_for_hook` today |
-| `rook-caw answer` found the session from the agent's pane | The answer hint names it: `rookrt answer --session S …` (`--run R` for a fork with no session) | Same reason; the session id is also what makes an answer land on the right run when an agent runs several |
+| A run began on the first hook whose tmux pane followed a playbook, and began again when the pane moved to another | `rookrt run start` begins one, and makes it the session's; hooks never read tmux | The runtime core knows nothing of tmux; rook-client reads the pane's playbook and calls `run start` for it, and again when the pane takes another |
+| `rook-caw answer` found the session from the agent's pane | So does `rookrt answer`, from the pane the hooks saw the session in, and `--session` or `--run` still choose another | Agents keep a short command; the pane is read from the environment the hook and the agent share, not from tmux |
 | A defer read its variables as they were when it ran | A defer reads the values they had when `defer` ran, and `error` as it runs | rookbin's `capture`, as the language notes decide (Go's semantics: each `for` round's defer keeps its own item) |
 | A `{name}` that did not resolve was left in the text | rookcc refuses it; at run time an unset slot is a runtime error that ends the frame through its defers | References are checked at compile time |
 | `stop` | `return`; `warn` is new and shown to the user as a Claude Code `systemMessage` | The language changed |
@@ -58,3 +58,4 @@ with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list and
 | Debugger: line breakpoints, `step`, `continue`, `pause`, `set` (any name, even a new one), `answer`, `inspect` | Also `ask`, event and watch breakpoints, `next`, `finish`, `delete`, `info`, `backtrace`, `print`; `set` takes only a name the source map says can be read where the frame is | The plan for rook-gdb |
 | Codex: `exec_command`'s `command` only; `apply_patch` edits matched only a named path | Also `cmd`, and the paths in the patch | Codex's tool inputs |
 | `~/.local/state/rook/caw/<session>.json` and `.trace.jsonl` | `~/.local/state/rookrt/runs/<run>/` (`program.rookbin`, `events.jsonl`, `state.json`, `lock`) and `sessions/<session>` | A run is no longer one per session: forks share a program and have their own logs |
+

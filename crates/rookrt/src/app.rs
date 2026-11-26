@@ -61,6 +61,13 @@ impl App {
     pub const APP_MODE_ENVS: [&'static str; 2] = ["ROOKRT_MODE", "ROOK_CAW_MODE"];
     /// The log a hook's failures are written to, in the state directory.
     pub const APP_LOG_FILE: &'static str = "rookrt.log";
+    /// The environment variable naming the session a command acts on, before the pane's.
+    pub const APP_SESSION_ENV: &'static str = "ROOKRT_SESSION";
+    /// The environment variable naming the agent a caller outside tmux speaks for, as RollRook's
+    /// own agents do.
+    pub const APP_AGENT_ENV: &'static str = "ROOK_AGENT_ID";
+    /// The directory, in the state directory, naming the session each tmux pane runs last.
+    pub const APP_PANES_DIR: &'static str = "panes";
     /// What `rookrt answer` says once it has recorded an answer.
     pub const APP_ANSWERED: &'static str =
         "Answer recorded. End your turn; rook moves the playbook on.";
@@ -208,6 +215,7 @@ impl App {
         };
         let machine = Machine::start(program, options, &mut env)?;
         drop(self.store.create(machine)?);
+        self.note_pane(&args.session);
         Ok(App::pretty(
             &json!({ "run": run_id, "session": args.session }),
         ))
@@ -485,10 +493,68 @@ impl App {
                     "session {session_id} runs no playbook program here"
                 ))
             }),
-            (None, None) => Err(CliError::Usage(
-                "name the run with --session or --run".to_string(),
-            )),
+            (None, None) => {
+                let session_id = self.session_here().ok_or_else(|| {
+                    CliError::Usage(
+                        "no session runs in this pane; name the run with --session or --run"
+                            .to_string(),
+                    )
+                })?;
+                self.run_id(&Target {
+                    session: Some(session_id),
+                    run: None,
+                })
+            }
         }
+    }
+
+    /// Note the session as the one the calling process's tmux pane runs, so that `rookrt answer`
+    /// run from that pane finds it; nothing outside tmux.
+    pub fn note_pane(&self, session_id: &str) {
+        let Some(path) = self.pane_path() else {
+            return;
+        };
+        let is_noted = std::fs::read_to_string(&path).is_ok_and(|text| text.trim() == session_id);
+        if is_noted {
+            return;
+        }
+        let is_written = path
+            .parent()
+            .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+            && std::fs::write(&path, format!("{session_id}\n")).is_ok();
+        if !is_written {
+            self.log(&format!("could not note the pane of session {session_id}"));
+        }
+    }
+
+    /// The session a command run here acts on: `ROOKRT_SESSION`, else the one the hooks last saw in
+    /// this tmux pane, else the agent `ROOK_AGENT_ID` names.
+    fn session_here(&self) -> Option<String> {
+        let named = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        named(App::APP_SESSION_ENV)
+            .or_else(|| {
+                let path = self.pane_path()?;
+                let text = std::fs::read_to_string(path).ok()?;
+                Some(text.trim().to_string()).filter(|session_id| !session_id.is_empty())
+            })
+            .or_else(|| named(App::APP_AGENT_ENV))
+    }
+
+    /// The file naming the session of the calling process's tmux pane, from `TMUX` (its socket
+    /// first) and `TMUX_PANE`; `None` outside tmux.
+    fn pane_path(&self) -> Option<PathBuf> {
+        let tmux = std::env::var("TMUX").ok()?;
+        let pane = std::env::var("TMUX_PANE").ok()?;
+        let socket = tmux.split(',').next().unwrap_or_default();
+        if socket.is_empty() || pane.is_empty() {
+            return None;
+        }
+        Some(
+            self.store
+                .root()
+                .join(App::APP_PANES_DIR)
+                .join(RunStore::key_of(&format!("{socket}{pane}"))),
+        )
     }
 
     fn read_program(path: &Path) -> Result<Rookbin, CliError> {

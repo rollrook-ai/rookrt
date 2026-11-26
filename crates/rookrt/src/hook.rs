@@ -65,6 +65,7 @@ impl Hook {
         let Some(run_id) = app.store().run_of_session(&session_id)? else {
             return Ok(String::new());
         };
+        app.note_pane(&session_id);
         let mut run = app.store().open(&run_id)?;
         let Some(input) = self.input(run.machine.state()) else {
             return Ok(String::new());
