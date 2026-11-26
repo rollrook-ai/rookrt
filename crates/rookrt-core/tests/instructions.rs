@@ -332,6 +332,30 @@ fn an_apply_patch_sets_off_a_handler_for_each_file_it_touches() {
 }
 
 #[test]
+fn a_patch_of_two_files_runs_the_handler_once_for_each_in_order() {
+    let mut run = Driver::new("on edit \"src/*.py\"\n  do \"Edited {subject}.\"\n");
+    run.tool(
+        "apply_patch",
+        serde_json::json!({"command": "*** Begin Patch\n*** Update File: src/a.py\n@@\n-x\n+y\n*** Add File: src/b.py\n+z\n*** End Patch\n"}),
+    );
+    assert_step(run.stop(), "Edited src/a.py.");
+    assert_step(run.stop(), "Edited src/b.py.");
+    assert_eq!(run.stop(), None);
+}
+
+#[test]
+fn the_same_subject_waiting_already_is_not_queued_again() {
+    let mut run = Driver::new("on edit \"*.rs\"\n  do \"Check {subject}.\"\n");
+    run.tool("Edit", serde_json::json!({"file_path": "/project/a.rs"}));
+    run.tool("Edit", serde_json::json!({"file_path": "/project/a.rs"}));
+    run.tool("Edit", serde_json::json!({"file_path": "/project/b.rs"}));
+    assert_step(run.stop(), "Check a.rs.");
+    assert_step(run.stop(), "Check b.rs.");
+    assert_eq!(run.stop(), None);
+    assert_eq!(run.count("handler_queued"), 2);
+}
+
+#[test]
 fn a_handler_runs_before_the_task_goes_on_then_the_task_goes_on() {
     let mut run = Driver::new(
         "on edit \"*.rs\"\n  do \"Check {subject}.\"\ntask t\n  do \"One.\"\n  do \"Two.\"\nstart t\n",
@@ -360,12 +384,24 @@ fn prompt_start_and_idle_handlers_fire_as_their_events_happen() {
 }
 
 #[test]
-fn a_handler_queued_twice_before_it_runs_runs_once() {
-    let mut run = Driver::new("on command \"*\"\n  do \"Ran.\"\n");
+fn a_handler_set_off_twice_before_it_runs_runs_once_for_each() {
+    let mut run = Driver::new("on command \"*\"\n  do \"Ran {subject}.\"\n");
     run.tool("Bash", serde_json::json!({"command": "ls"}));
     run.tool("Bash", serde_json::json!({"command": "pwd"}));
-    assert_step(run.stop(), "Ran.");
+    run.tool("Bash", serde_json::json!({"command": "ls"}));
+    assert_step(run.stop(), "Ran ls.");
+    assert_step(run.stop(), "Ran pwd.");
     assert_eq!(run.stop(), None);
+}
+
+#[test]
+fn handlers_due_together_run_one_after_another_in_order() {
+    let mut run = Driver::new(
+        "on start\n  do \"First.\"\non start\n  do \"Second.\"\ntask t\n  do \"Task.\"\nstart t\n",
+    );
+    assert_step(run.stop(), "First.");
+    assert_step(run.stop(), "Second.");
+    assert_step(run.stop(), "Task.");
 }
 
 #[test]

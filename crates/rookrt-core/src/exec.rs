@@ -124,7 +124,7 @@ impl Machine {
             if self.thread(thread)?.pending.is_some() {
                 return None;
             }
-            if !self.thread(thread)?.list_queue.is_empty() {
+            if !self.thread(thread)?.list_queue.is_empty() && !self.is_in_handler(thread) {
                 self.start_handler(thread);
                 continue;
             }
@@ -875,6 +875,16 @@ impl Machine {
                 },
             ),
         }
+    }
+
+    /// Whether a handler is running in the thread: the next queued one starts only once it has ended.
+    fn is_in_handler(&self, thread: usize) -> bool {
+        self.thread(thread).is_some_and(|entry| {
+            entry
+                .list_stack
+                .iter()
+                .any(|frame| matches!(frame.caller, Caller::Handler { .. }))
+        })
     }
 
     fn start_handler(&mut self, thread: usize) {

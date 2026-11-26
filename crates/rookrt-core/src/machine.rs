@@ -419,7 +419,7 @@ impl Machine {
         if queue_thread
             .list_queue
             .iter()
-            .any(|queued| queued.handler == entry.handler)
+            .any(|queued| queued.handler == entry.handler && queued.subject == entry.subject)
         {
             return;
         }
