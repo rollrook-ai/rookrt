@@ -923,6 +923,20 @@ class RookRuntime:
         map_result = json.loads(cls.call(["debug", "--session", session_id, command, *list_args]))
         return map_result if isinstance(map_result, dict) else {}
 
+    @classmethod
+    def debug_request(cls, session_id: str, map_request: dict[str, object]) -> dict[str, object]:
+        """Carry out one rook-gdb protocol request on the run a session drives.
+
+        Returns:
+            the exchange rookrt prints: the `response` and the `events` the request caused
+
+        Raises:
+            RookClientError: if rookrt refuses the request, with what it said
+        """
+        output = cls.call(["debug-request", "--session", session_id, "--json", json.dumps(map_request)])
+        map_exchange = json.loads(output)
+        return map_exchange if isinstance(map_exchange, dict) else {}
+
 
 class PlaybookRun:
     """The rookrt run a session's pane drives: started from the playbook the pane follows, as rook-playbook

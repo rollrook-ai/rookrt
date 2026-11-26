@@ -712,6 +712,36 @@ class RookrtDebugTest(FakeRookrtTest):
             ["debug", "--session", SESSION, "answer", "true", "--why", "answered from the debugger"],
         )
 
+    def request(self, map_request: dict[str, object]) -> dict[str, object]:
+        delivery_id = f"d-r{map_request['seq']}"
+        self.desk.accept({
+            "id": delivery_id,
+            "agent_id": SESSION,
+            "text": "",
+            "sender": {"kind": "person", "id": "user"},
+            "created_at": "2026-11-26T00:00:00.000+00:00",
+            "kind": "caw",
+            "options": {"command": "request", "request": map_request},
+        })
+        with mock.patch.object(rook_client.AgentPane, "is_current", return_value=True):
+            self.desk.process(accepts_prompts=True)
+        return next(report for report in self.desk.unreported() if report["id"] == delivery_id)
+
+    def test_a_protocol_request_reports_its_exchange_and_types_the_agents_step(self) -> None:
+        map_request = {"seq": 3, "type": "request", "command": "continue", "arguments": {"threadId": 1}}
+        report = self.request(map_request)
+        self.assertEqual(report["status"], "delivered")
+        self.assertEqual(report["result"]["response"]["body"]["instruction"]["text"], "Step for 1.")
+        self.assertEqual(report["result"]["events"][0]["event"], "continued")
+        self.assertEqual(self.typer.list_typed, ["Step for 1."])
+        self.assertEqual(self.list_calls()[-1]["argv"], ["debug-request", "--session", SESSION, "--json", json.dumps(map_request)])
+
+    def test_a_subagents_step_is_not_typed_and_a_refused_request_fails_with_why(self) -> None:
+        self.request({"seq": 4, "type": "request", "command": "continue", "arguments": {"threadId": 2}})
+        self.assertEqual(self.typer.list_typed, [])
+        report = self.request({"seq": 5, "type": "request", "command": "bogus"})
+        self.assertEqual((report["status"], report["reason"]), ("failed", "no such request: bogus"))
+
     def test_a_session_rook_gdb_starts_runs_under_the_debugger(self) -> None:
         self.assertEqual(rook_link.DeliveryDesk.DESK_DEBUG_ENV, "ROOKRT_MODE")
 

@@ -596,6 +596,15 @@ elif sys.argv[1] == "hook" and sys.argv[3] == "Stop":
     print(json.dumps({"decision": "block", "reason": "[playbook pb, line 2] Step one.", "systemMessage": "playbook warning: w"}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "Standing rules of playbook pb:\n- be brief"}}))
+elif sys.argv[1] == "debug-request":
+    request = json.loads(sys.argv[sys.argv.index("--json") + 1])
+    if request["command"] == "bogus":
+        sys.stderr.write("rookrt: no such request: bogus\n")
+        sys.exit(1)
+    thread = request.get("arguments", {}).get("threadId", 1)
+    print(json.dumps({"response": {"seq": 1, "type": "response", "request_seq": request["seq"], "success": True,
+        "command": request["command"], "body": {"instruction": {"text": f"Step for {thread}.", "threadId": thread, "job": None}}},
+        "events": [{"type": "event", "event": "continued", "body": {"threadId": thread}}]}))
 elif sys.argv[1] == "debug":
     print(json.dumps({"state": {"playbook": "pb", "threads": []}, "instruction": "Go on."}))
 """

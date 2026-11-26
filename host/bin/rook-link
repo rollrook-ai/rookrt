@@ -907,6 +907,10 @@ class DeliveryDesk:
     DESK_LAUNCH_ENV = "ROOK_LAUNCH"
     """Named in a session rook-gdb starts, whose playbook's program runs under the debugger."""
     DESK_DEBUG_ENV = "ROOKRT_MODE"
+    """A rook-gdb protocol request, which rookrt answers with an exchange, and the thread of the session's own
+    agent in it."""
+    DESK_DEBUG_REQUEST = "request"
+    DESK_AGENT_THREAD = 1
     DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
     DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
     DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
@@ -1223,6 +1227,9 @@ class DeliveryDesk:
         map_options = map_record["delivery"].get("options") or {}
         command = str(map_options.get("command") or "")
         list_args = [str(arg) for arg in map_options.get("args") or []]
+        if command == self.DESK_DEBUG_REQUEST:
+            self._debug_request(map_record, session_id)
+            return
         try:
             if rook_client.LegacyCawRun.is_active(session_id):
                 result = self._debug_legacy(session_id, command, list_args)
@@ -1240,6 +1247,39 @@ class DeliveryDesk:
                 result["typing_error"] = err.message
         map_record["result"] = result
         self._finish(map_record, "delivered", f"ran {command}")
+
+    def _debug_request(self, map_record: dict[str, object], session_id: str) -> None:
+        """Carry out one rook-gdb protocol request on the session's run, reporting the exchange; a step the
+        response hands the session's own agent (thread 1) is typed into its pane, while a subagent's waits
+        for its next turn."""
+        map_request = (map_record["delivery"].get("options") or {}).get("request")
+        if not isinstance(map_request, dict):
+            self._finish(map_record, "failed", "a debugger request needs its request")
+            return
+        if rook_client.LegacyCawRun.is_active(session_id):
+            self._finish(map_record, "failed", "the session's program runs under rook-caw, which takes only rook-gdb's old commands")
+            return
+        try:
+            map_exchange = rook_client.RookRuntime.debug_request(session_id, map_request)
+        except rook_client.RookClientError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        map_body = (map_exchange.get("response") or {}).get("body") or {}
+        map_instruction = map_body.get("instruction") if isinstance(map_body, dict) else None
+        agent_pane = rook_client.AgentPane.of(session_id)
+        if (
+            isinstance(map_instruction, dict)
+            and map_instruction.get("threadId") == self.DESK_AGENT_THREAD
+            and map_instruction.get("text")
+            and agent_pane is not None
+            and agent_pane.is_current()
+        ):
+            try:
+                self._typer.type(agent_pane, f"rook-{map_record['delivery']['id']}", str(map_instruction["text"]))
+            except RookLinkError as err:
+                map_exchange["typing_error"] = err.message
+        map_record["result"] = map_exchange
+        self._finish(map_record, "delivered", f"ran {map_request.get('command')}")
 
     @staticmethod
     def _debug_legacy(session_id: str, command: str, list_args: list[str]) -> dict[str, object]:
