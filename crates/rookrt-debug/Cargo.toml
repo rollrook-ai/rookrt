@@ -1,0 +1,20 @@
+[package]
+name = "rookrt-debug"
+description = "The RookLang debug protocol, shaped like the Debug Adapter Protocol, and rookrt's server for it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rookbin.workspace = true
+rookrt-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rookcc.workspace = true
+
+[lints]
+workspace = true

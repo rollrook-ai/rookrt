@@ -1,0 +1,34 @@
+//! rookrt-debug, the RookLang debug protocol and rookrt's server for it. The protocol is shaped
+//! like the Debug Adapter Protocol: the same envelope, framing and standard requests, with a run's
+//! threads, frames, scopes and variables mapped onto DAP's, and requests of rookrt's own for
+//! answering in the agent's place and for a run's data flow (context, fork, diff). rookrt serves it
+//! on a unix socket per run (`rookrt debug-serve`) and one request at a time (`rookrt
+//! debug-request`); rook-gdb is its client. See rook-gdb's `docs/protocol.md`.
+
+mod codec;
+mod event_map;
+mod listing;
+mod protocol;
+mod reference;
+mod server;
+mod session;
+
+pub use codec::{Codec, CodecError};
+pub use event_map::EventMapper;
+pub use listing::Listing;
+pub use protocol::{
+    AddBreakpointArguments, AnswerArguments, AnswerBody, Breakpoint, BreakpointEventBody,
+    BreakpointListBody, BreakpointsBody, Capabilities, Command, ContextArguments, ContinuedBody,
+    DataBreakpoint, DataBreakpointInfoArguments, DataBreakpointInfoBody, DiffArguments,
+    EvaluateArguments, EvaluateBody, EventMessage, EventName, EventsArguments, EventsBody,
+    ExceptionBreakpointsFilter, ExceptionFilterOptions, Exchange, ForkArguments, ForkBody,
+    InspectBody, Instruction, LineTexts, Message, OutputBody, RemoveBreakpointArguments, Request,
+    Response, ResumeBody, Scope, ScopesArguments, ScopesBody, SetBreakpointsArguments,
+    SetDataBreakpointsArguments, SetExceptionBreakpointsArguments, SetVariableArguments,
+    SetVariableBody, Source, SourceArguments, SourceBody, SourceBreakpoint, StackFrame,
+    StackTraceArguments, StackTraceBody, StoppedBody, TerminatedBody, Thread, ThreadArguments,
+    ThreadEventBody, ThreadsBody, Variable, VariablesArguments, VariablesBody,
+};
+pub use reference::{Reference, ScopeKind, ScopeRef};
+pub use server::{DebugServer, ServeError};
+pub use session::{DebugSession, RunTarget, SessionError};

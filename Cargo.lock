@@ -237,6 +237,7 @@ dependencies = [
  "rookbin",
  "rookcc",
  "rookrt-core",
+ "rookrt-debug",
  "serde_json",
  "thiserror",
 ]
@@ -247,6 +248,18 @@ version = "0.1.0"
 dependencies = [
  "rookbin",
  "rookcc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "rookrt-debug"
+version = "0.1.0"
+dependencies = [
+ "rookbin",
+ "rookcc",
+ "rookrt-core",
  "serde",
  "serde_json",
  "thiserror",

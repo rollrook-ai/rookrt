@@ -68,6 +68,27 @@ pub enum Command {
         #[command(flatten)]
         target: Target,
     },
+    /// Serve the debug protocol for a run on a unix socket, until stopped.
+    DebugServe {
+        /// The run.
+        #[command(flatten)]
+        target: Target,
+        /// The socket; `debug/<hash of the run id>.sock` in the state directory by default.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Stop once the first connection ends.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Carry out one debug protocol request on a run; print its response and the events it caused.
+    DebugRequest {
+        /// The run.
+        #[command(flatten)]
+        target: Target,
+        /// The request, as JSON: `{"seq": 1, "type": "request", "command": "threads"}`.
+        #[arg(long)]
+        json: String,
+    },
     /// A debugger command on a run, on this machine.
     Debug {
         /// The run.

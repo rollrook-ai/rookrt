@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 rookbin.workspace = true
 rookrt-core.workspace = true
+rookrt-debug.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 clap.workspace = true

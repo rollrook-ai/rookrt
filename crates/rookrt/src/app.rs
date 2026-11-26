@@ -3,12 +3,13 @@ use crate::cli::{
     Target, Verdict,
 };
 use crate::hook::Hook;
-use rookbin::{Event as HandlerEvent, FunctionId, InstructionId, Rookbin};
+use rookbin::{Event as HandlerEvent, Rookbin};
 use rookrt_core::{
     AnswerValue, AnsweredBy, BreakTarget, DataFlow, DebugCommand, Env, FlowError, ForkChange,
-    ForkRequest, GivenAnswer, Input, Machine, Mode, Place, Point, Replay, Reply, RunDiff, RunError,
+    ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunDiff, RunError,
     RunOptions, RunStore, StoreError, SystemShell,
 };
+use rookrt_debug::{DebugServer, DebugSession, Message, RunTarget, ServeError};
 use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,9 @@ pub enum CliError {
         #[source]
         source: rookbin::RookbinError,
     },
+    /// The debug server could not serve.
+    #[error("{0}")]
+    Serve(#[from] ServeError),
     /// The command's arguments do not fit.
     #[error("{0}")]
     Usage(String),
@@ -152,6 +156,12 @@ impl App {
                     "matches_snapshot": is_same,
                 })))
             }
+            Command::DebugServe {
+                target,
+                socket,
+                once,
+            } => self.debug_serve(&target, socket, once),
+            Command::DebugRequest { target, json } => self.debug_request(&target, &json),
             Command::Debug { target, command } => self.debug(&target, command),
         }
     }
@@ -463,26 +473,50 @@ impl App {
     }
 
     fn point_at(program: &Rookbin, at: &str) -> Result<Point, CliError> {
-        let usage = || CliError::Usage(format!("--at takes FUNCTION:PC[#HIT], not {at}"));
-        let (place, hit) = match at.split_once('#') {
-            Some((place, hit)) => (place, hit.parse::<usize>().map_err(|_| usage())?),
-            None => (at, 1),
-        };
-        let (function, pc) = place.rsplit_once(':').ok_or_else(usage)?;
-        let function = match function.parse::<usize>() {
-            Ok(index) => FunctionId(index),
-            Err(_) => program
-                .list_functions
-                .iter()
-                .find(|entry| entry.name == function)
-                .map(|entry| entry.id)
-                .ok_or_else(|| CliError::Usage(format!("no function {function}")))?,
-        };
-        let pc = InstructionId(pc.parse::<usize>().map_err(|_| usage())?);
-        Ok(Point::Place {
-            place: Place { function, pc },
-            hit,
+        DebugSession::point_at(program, at).map_err(|error| CliError::Usage(error.to_string()))
+    }
+
+    fn debug_target(&self, target: &Target) -> Result<RunTarget, CliError> {
+        let run_id = self.run_id(target)?;
+        Ok(match &target.session {
+            Some(session_id) if target.run.is_none() => RunTarget::Session(session_id.clone()),
+            _ => RunTarget::Run(run_id),
         })
+    }
+
+    fn debug_serve(
+        &self,
+        target: &Target,
+        socket: Option<PathBuf>,
+        is_once: bool,
+    ) -> Result<String, CliError> {
+        let run_id = self.run_id(target)?;
+        let session = DebugSession::new(self.store.clone(), self.debug_target(target)?);
+        let path = socket.unwrap_or_else(|| DebugServer::socket_path(&self.store, &run_id));
+        let server = DebugServer::bind(session, &path)?;
+        let listening = json!({ "socket": server.path(), "run": run_id });
+        let mut stdout = std::io::stdout();
+        // The line tells whoever started the server where it listens; with no one reading, it is lost.
+        let _ = writeln!(stdout, "{listening}").and_then(|()| stdout.flush());
+        server.serve(is_once)?;
+        Ok(String::new())
+    }
+
+    fn debug_request(&self, target: &Target, text: &str) -> Result<String, CliError> {
+        let request = match serde_json::from_str::<Message>(text) {
+            Ok(Message::Request(request)) => request,
+            Ok(Message::Response(_) | Message::Event(_)) => {
+                return Err(CliError::Usage("--json takes a request".to_string()));
+            }
+            Err(error) => return Err(CliError::Usage(format!("--json is not a request: {error}"))),
+        };
+        let session = DebugSession::new(self.store.clone(), self.debug_target(target)?);
+        let mut exchange = session.handle(&request);
+        exchange.response.seq = 1;
+        for (index, event) in exchange.list_events.iter_mut().enumerate() {
+            event.seq = u64::try_from(index).unwrap_or(u64::MAX) + 2;
+        }
+        Ok(App::pretty(&json!(exchange)))
     }
 
     fn run_id(&self, target: &Target) -> Result<String, CliError> {

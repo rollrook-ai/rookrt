@@ -1,0 +1,259 @@
+use crate::listing::Listing;
+use crate::protocol::{
+    Breakpoint, BreakpointEventBody, ContinuedBody, EventMessage, EventName, OutputBody,
+    StoppedBody, TerminatedBody, ThreadEventBody,
+};
+use rookbin::Rookbin;
+use rookrt_core::{AnswerValue, BreakTarget, Event, EventBody, Job, PauseReason};
+use serde::Serialize;
+use serde_json::Value as Json;
+use std::collections::BTreeMap;
+
+/// Turns the events of a run's log into the protocol's events: a stop into `stopped`, going on
+/// into `continued`, what the agent is told, answers, commands, warnings and errors into `output`,
+/// the end of the run into `terminated`, a subagent's job into `thread`, and a breakpoint set or
+/// cleared into `breakpoint`. Every other event is left out; the log keeps it.
+pub struct EventMapper<'a> {
+    program: &'a Rookbin,
+    listing: Listing<'a>,
+    map_jobs: &'a BTreeMap<String, Job>,
+}
+
+impl<'a> EventMapper<'a> {
+    /// The output category for what the agent is told and answers.
+    pub const CATEGORY_CONSOLE: &'static str = "console";
+    /// The output category for a command's result.
+    pub const CATEGORY_STDOUT: &'static str = "stdout";
+    /// The output category for a warning.
+    pub const CATEGORY_IMPORTANT: &'static str = "important";
+    /// The output category for an error.
+    pub const CATEGORY_STDERR: &'static str = "stderr";
+
+    /// A mapper for a run of a program, whose jobs say which thread each subagent runs in.
+    pub fn new(program: &'a Rookbin, map_jobs: &'a BTreeMap<String, Job>) -> EventMapper<'a> {
+        EventMapper {
+            program,
+            listing: Listing::new(program),
+            map_jobs,
+        }
+    }
+
+    /// The protocol's events for some of a run's events, in order, numbered 0 for the transport to
+    /// number.
+    pub fn map(&self, list_events: &[Event]) -> Vec<EventMessage> {
+        list_events
+            .iter()
+            .flat_map(|event| self.map_one(event))
+            .collect()
+    }
+
+    fn map_one(&self, event: &Event) -> Vec<EventMessage> {
+        let log_seq = event.seq;
+        let thread_id = event.thread + 1;
+        match &event.body {
+            EventBody::Paused { reason } => vec![EventMapper::message(
+                EventName::EVENT_STOPPED,
+                &self.stopped(event, reason),
+            )],
+            EventBody::Resumed { by } => vec![EventMapper::message(
+                EventName::EVENT_CONTINUED,
+                &ContinuedBody {
+                    thread_id,
+                    all_threads_continued: true,
+                    by: by.clone(),
+                    log_seq,
+                },
+            )],
+            EventBody::Told { what, text, .. } => {
+                let what = EventMapper::name_of(what);
+                self.output(
+                    event,
+                    EventMapper::CATEGORY_CONSOLE,
+                    &format!("{what}: {text}"),
+                )
+            }
+            EventBody::Answered {
+                question, answer, ..
+            } => {
+                let shown = EventMapper::answer_shown(&answer.value);
+                let by = EventMapper::name_of(&answer.by);
+                let text = format!("answered {question}: {shown}, by {by}: {}", answer.why);
+                self.output(event, EventMapper::CATEGORY_CONSOLE, &text)
+            }
+            EventBody::Unanswered { question } => self.output(
+                event,
+                EventMapper::CATEGORY_STDERR,
+                &format!("unanswered: {question}"),
+            ),
+            EventBody::Sh { command, result } => self.output(
+                event,
+                EventMapper::CATEGORY_STDOUT,
+                &format!("$ {command} (exit {})", result.code),
+            ),
+            EventBody::Warned { text } => self.output(
+                event,
+                EventMapper::CATEGORY_IMPORTANT,
+                &format!("warning: {text}"),
+            ),
+            EventBody::RuntimeError { message } => self.output(
+                event,
+                EventMapper::CATEGORY_STDERR,
+                &format!("error: {message}"),
+            ),
+            EventBody::RunFailed { error } => {
+                let mut list_messages = self.output(
+                    event,
+                    EventMapper::CATEGORY_STDERR,
+                    &format!("the run gave up: {error}"),
+                );
+                list_messages.push(EventMapper::terminated("failed", log_seq));
+                list_messages
+            }
+            EventBody::Finished => vec![EventMapper::terminated("done", log_seq)],
+            EventBody::BreakpointSet { breakpoint } => vec![EventMapper::message(
+                EventName::EVENT_BREAKPOINT,
+                &BreakpointEventBody {
+                    reason: "new".to_string(),
+                    breakpoint: Breakpoint {
+                        id: Some(breakpoint.id),
+                        verified: true,
+                        line: match breakpoint.target {
+                            BreakTarget::Line { line } => Some(line),
+                            BreakTarget::Ask
+                            | BreakTarget::Event { .. }
+                            | BreakTarget::Watch { .. } => None,
+                        },
+                        message: None,
+                    },
+                    log_seq,
+                },
+            )],
+            EventBody::BreakpointCleared { id } => vec![EventMapper::message(
+                EventName::EVENT_BREAKPOINT,
+                &BreakpointEventBody {
+                    reason: "removed".to_string(),
+                    breakpoint: Breakpoint {
+                        id: Some(*id),
+                        verified: false,
+                        line: None,
+                        message: None,
+                    },
+                    log_seq,
+                },
+            )],
+            EventBody::JobAttached { job, .. } => self.thread_event(job, "started", log_seq),
+            EventBody::JobDone { job, .. } => self.thread_event(job, "exited", log_seq),
+            _ => Vec::new(),
+        }
+    }
+
+    fn output(&self, event: &Event, category: &str, text: &str) -> Vec<EventMessage> {
+        vec![EventMapper::message(
+            EventName::EVENT_OUTPUT,
+            &OutputBody {
+                category: category.to_string(),
+                output: format!("{text}\n"),
+                line: event.line(),
+                data: serde_json::to_value(event).unwrap_or(Json::Null),
+                log_seq: event.seq,
+            },
+        )]
+    }
+
+    fn thread_event(&self, job: &str, reason: &str, log_seq: u64) -> Vec<EventMessage> {
+        let Some(thread) = self.map_jobs.get(job).and_then(|entry| entry.thread) else {
+            return Vec::new();
+        };
+        vec![EventMapper::message(
+            EventName::EVENT_THREAD,
+            &ThreadEventBody {
+                reason: reason.to_string(),
+                thread_id: thread + 1,
+                log_seq,
+            },
+        )]
+    }
+
+    fn terminated(status: &str, log_seq: u64) -> EventMessage {
+        EventMapper::message(
+            EventName::EVENT_TERMINATED,
+            &TerminatedBody {
+                status: status.to_string(),
+                log_seq,
+            },
+        )
+    }
+
+    /// A stop as the protocol tells it: DAP's reason, rookrt's words for it, the breakpoint hit.
+    fn stopped(&self, event: &Event, reason: &PauseReason) -> StoppedBody {
+        let line = event.line();
+        let mut body = StoppedBody {
+            reason: "step".to_string(),
+            description: String::new(),
+            thread_id: event.thread + 1,
+            all_threads_stopped: true,
+            list_hit_breakpoint_ids: Vec::new(),
+            line,
+            line_text: line
+                .and_then(|line| self.listing.line(line))
+                .map(str::to_string),
+            function: event.location.and_then(|location| {
+                self.program
+                    .function(location.function)
+                    .map(|function| function.name.clone())
+            }),
+            log_seq: event.seq,
+        };
+        match reason {
+            PauseReason::Breakpoint { id } => {
+                body.reason = "breakpoint".to_string();
+                body.description = format!("breakpoint {id}");
+                body.list_hit_breakpoint_ids.push(*id);
+            }
+            PauseReason::Watch { id, name } => {
+                body.reason = "data breakpoint".to_string();
+                body.description = format!("watch {id} on {name}");
+                body.list_hit_breakpoint_ids.push(*id);
+            }
+            PauseReason::Step => body.description = "step".to_string(),
+            PauseReason::Next => body.description = "next".to_string(),
+            PauseReason::Finish => body.description = "finish".to_string(),
+            PauseReason::Pause => {
+                body.reason = "pause".to_string();
+                body.description = "pause".to_string();
+            }
+            PauseReason::Fork => {
+                body.reason = "entry".to_string();
+                body.description = "fork".to_string();
+            }
+        }
+        body
+    }
+
+    /// An answer as shown: yes or no, a list as JSON, text quoted.
+    pub fn answer_shown(value: &AnswerValue) -> String {
+        match value {
+            AnswerValue::Yes(yes) => rookrt_core::Value::yes_or_no(*yes).to_string(),
+            AnswerValue::List(_) | AnswerValue::Text(_) => {
+                serde_json::to_string(value).unwrap_or_default()
+            }
+        }
+    }
+
+    /// The name serde gives a unit variant, as the log writes it.
+    fn name_of<T: Serialize>(value: &T) -> String {
+        match serde_json::to_value(value) {
+            Ok(Json::String(name)) => name,
+            _ => String::new(),
+        }
+    }
+
+    /// An event of the protocol, numbered 0.
+    pub fn message<T: Serialize>(event: &str, body: &T) -> EventMessage {
+        EventMessage {
+            seq: 0,
+            event: event.to_string(),
+            body: serde_json::to_value(body).unwrap_or(Json::Null),
+        }
+    }
+}

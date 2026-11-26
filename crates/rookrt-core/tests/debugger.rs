@@ -383,3 +383,16 @@ fn breakpoints_inside_a_subagents_job_stop_its_thread() {
     assert_eq!((reply.thread, reply.job.as_deref()), (1, Some("j1")));
     assert!(reply.text.unwrap().contains("W2."));
 }
+
+#[test]
+fn a_frame_that_ran_another_shows_at_its_run() {
+    let mut run = Driver::debug(
+        "task t\n  let v = \"1\"\n  run inner(v)\n  do \"After.\"\n\ntask inner(v)\n  do \"In {v}.\"\n\nstart t\n",
+    );
+    break_line(&mut run, 7);
+    assert_eq!(run.stop(), None);
+    let list_frames = run.machine.backtrace(None).unwrap();
+    let list_lines: Vec<usize> = list_frames.iter().map(|frame| frame.line).collect();
+    assert_eq!(list_lines, [7, 3]);
+    assert_eq!(list_frames[1].map_variables["v"], Value::text("1"));
+}

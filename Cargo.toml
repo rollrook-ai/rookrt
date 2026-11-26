@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rookrt-core",
+    "crates/rookrt-debug",
     "crates/rookrt",
 ]
 
@@ -15,6 +16,7 @@ rust-version = "1.89"
 rookbin = { git = "https://github.com/rollrook-ai/rookcc.git", rev = "3ceec37" }
 rookcc = { git = "https://github.com/rollrook-ai/rookcc.git", rev = "3ceec37", default-features = false }
 rookrt-core = { path = "crates/rookrt-core" }
+rookrt-debug = { path = "crates/rookrt-debug" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

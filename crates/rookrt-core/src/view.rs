@@ -2,7 +2,7 @@ use crate::debug::{Breakpoint, PausedAt, StepMode};
 use crate::error::RunError;
 use crate::event::Event;
 use crate::machine::Machine;
-use crate::state::{Ending, Frame, Job, Mode, Pending, Place, QueuedHandler, RunStatus};
+use crate::state::{Caller, Ending, Frame, Job, Mode, Pending, Place, QueuedHandler, RunStatus};
 use crate::value::Value;
 use rookbin::{AgentField, FunctionId, InstructionId};
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,8 @@ pub struct FrameView {
     pub function: FunctionId,
     /// The function's name.
     pub name: String,
-    /// Its next instruction.
+    /// The instruction it is at: its next, or, for a frame that started the one above it with a
+    /// `run` or a job run in turn, that call.
     pub pc: InstructionId,
     /// That instruction's line.
     pub line: usize,
@@ -119,11 +120,7 @@ impl Machine {
             .map(|thread| ThreadView {
                 id: thread.id,
                 job: thread.job.clone(),
-                list_frames: thread
-                    .list_stack
-                    .iter()
-                    .map(|frame| self.frame_view(frame))
-                    .collect(),
+                list_frames: self.stack_views(&thread.list_stack),
                 pending: thread.pending.clone(),
                 list_queue: thread.list_queue.clone(),
             })
@@ -140,12 +137,9 @@ impl Machine {
         Ok(self
             .thread(thread)
             .map(|entry| {
-                entry
-                    .list_stack
-                    .iter()
-                    .rev()
-                    .map(|frame| self.frame_view(frame))
-                    .collect()
+                let mut list_views = self.stack_views(&entry.list_stack);
+                list_views.reverse();
+                list_views
             })
             .unwrap_or_default())
     }
@@ -195,14 +189,39 @@ impl Machine {
         }
     }
 
-    /// A frame as shown.
+    /// A stack's frames as shown, innermost last: the innermost where it is, and each below it at
+    /// the call that started the frame above, whose instruction it has stepped past.
+    fn stack_views(&self, list_stack: &[Frame]) -> Vec<FrameView> {
+        list_stack
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| {
+                let is_at_call = list_stack.get(index + 1).is_some_and(|above| {
+                    matches!(above.caller, Caller::Call { .. } | Caller::Job { .. })
+                });
+                let pc = if is_at_call {
+                    InstructionId(frame.pc.0.saturating_sub(1))
+                } else {
+                    frame.pc
+                };
+                self.frame_view_at(frame, pc)
+            })
+            .collect()
+    }
+
+    /// A frame as shown, where it is.
     pub(crate) fn frame_view(&self, frame: &Frame) -> FrameView {
+        self.frame_view_at(frame, frame.pc)
+    }
+
+    /// A frame as shown at an instruction.
+    fn frame_view_at(&self, frame: &Frame, pc: InstructionId) -> FrameView {
         let map_variables = self
             .program
             .source_map
             .function(frame.function)
             .map(|map| {
-                map.locals_at(frame.pc)
+                map.locals_at(pc)
                     .into_iter()
                     .filter_map(|(name, local)| {
                         frame
@@ -223,10 +242,10 @@ impl Machine {
                 .function(frame.function)
                 .map(|function| function.name.clone())
                 .unwrap_or_default(),
-            pc: frame.pc,
+            pc,
             line: self.line_of(Place {
                 function: frame.function,
-                pc: frame.pc,
+                pc,
             }),
             map_variables,
             error: frame.error.clone(),
