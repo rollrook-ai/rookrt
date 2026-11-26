@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.sync.client import ClientConnection, connect
@@ -905,7 +906,7 @@ class DeliveryDesk:
     """Named in a session a launch starts, which the session reports as it starts."""
     DESK_LAUNCH_ENV = "ROOK_LAUNCH"
     """Named in a session rook-gdb starts, whose playbook's program runs under the debugger."""
-    DESK_DEBUG_ENV = "ROOK_CAW_MODE"
+    DESK_DEBUG_ENV = "ROOKRT_MODE"
     DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
     DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
     DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
@@ -1219,20 +1220,18 @@ class DeliveryDesk:
     def _debug(self, map_record: dict[str, object], session_id: str) -> None:
         """Carry out a rook-gdb command on the session's run, reporting what it shows; going on from a
         breakpoint types the next step into the agent's pane, as the agent waits for no one there."""
-        caw = rook_client.RookClient.caw_module()
-        run = caw.CawRun.load(session_id)
-        if run is None:
-            self._finish(map_record, "failed", "the session runs no playbook program on this rook")
-            return
         map_options = map_record["delivery"].get("options") or {}
+        command = str(map_options.get("command") or "")
         list_args = [str(arg) for arg in map_options.get("args") or []]
         try:
-            result = caw.CawDebugger.run_command(run, str(map_options.get("command") or ""), list_args)
+            if rook_client.LegacyCawRun.is_active(session_id):
+                result = self._debug_legacy(session_id, command, list_args)
+            else:
+                result = rook_client.RookRuntime.debug(session_id, command, list_args)
         except rook_client.RookClientError as err:
             self._finish(map_record, "failed", err.message)
             return
-        run.save()
-        instruction = str(result.pop("instruction") or "")
+        instruction = str(result.pop("instruction", "") or "")
         agent_pane = rook_client.AgentPane.of(session_id)
         if instruction and agent_pane is not None and agent_pane.is_current():
             try:
@@ -1240,7 +1239,18 @@ class DeliveryDesk:
             except RookLinkError as err:
                 result["typing_error"] = err.message
         map_record["result"] = result
-        self._finish(map_record, "delivered", f"ran {map_options.get('command')}")
+        self._finish(map_record, "delivered", f"ran {command}")
+
+    @staticmethod
+    def _debug_legacy(session_id: str, command: str, list_args: list[str]) -> dict[str, object]:
+        """Carry out a rook-gdb command on a run rook-caw started before rook moved to rookrt."""
+        caw = rook_client.LegacyCawRun.module()
+        run = caw.CawRun.load(session_id)
+        if run is None:
+            raise RookLinkError("the session runs no playbook program on this rook")
+        result = caw.CawDebugger.run_command(run, command, list_args)
+        run.save()
+        return result
 
     def _resume(self, map_record: dict[str, object], session_id: str) -> None:
         """Start a session that ended again, as the same session, where it ran."""
@@ -1408,6 +1418,197 @@ class DeliveryDesk:
         return rook_client.RookPaths.deliveries_dir() / f"{rook_client.RookPaths.key_of(delivery_id)}.json"
 
 
+class RunLogForwarder:
+    """Sends roost what each rookrt run on this machine does, from the run's event log: one short `program`
+    event per line, its number, kind, line and a few words of what happened, the full texts staying in the
+    log. Roost keeps the agent's place in its program from them, and rook-gdb reads them. How far each
+    log was sent is kept, so nothing is sent twice and a link that was down catches up."""
+
+    FORWARD_VERB = "program"
+    FORWARD_LOG_FILE = "events.jsonl"
+    """At most this many events of one run go in one tick; the rest follow in the next."""
+    FORWARD_BATCH_MAX = 200
+    FORWARD_TEXT_MAX_CHARS = 300
+    FORWARD_SHORT_MAX_CHARS = 120
+    """The run's status after an event of each kind, for those that change it."""
+    MAP_FORWARD_STATUS = {
+        "told": "waiting",
+        "waiting": "waiting",
+        "paused": "paused",
+        "resumed": "running",
+        "joined": "running",
+        "finished": "done",
+        "run_failed": "failed",
+    }
+
+    @classmethod
+    def cursor_file(cls) -> Path:
+        """How far each run's log was sent, and the run's session, playbook and mode."""
+        return rook_client.RookPaths.state_dir() / "rookrt-forwarded.json"
+
+    @classmethod
+    def forward(cls) -> int:
+        """Queue for roost what every run's log holds past what was sent.
+
+        Returns:
+            how many events were queued
+        """
+        runs_dir = rook_client.RookRuntime.state_dir() / "runs"
+        try:
+            map_cursors = json.loads(cls.cursor_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_cursors = {}
+        if not isinstance(map_cursors, dict):
+            map_cursors = {}
+        list_queued: list[dict[str, object]] = []
+        list_logs = sorted(runs_dir.glob(f"*/{cls.FORWARD_LOG_FILE}")) if runs_dir.is_dir() else []
+        for log_path in list_logs:
+            run_key = log_path.parent.name
+            map_cursor = map_cursors.get(run_key) or {"offset": 0}
+            try:
+                size = log_path.stat().st_size
+            except OSError:
+                continue
+            if size <= int(map_cursor.get("offset") or 0):
+                continue
+            list_queued += cls._read_on(log_path, map_cursor)
+            map_cursors[run_key] = map_cursor
+        if list_queued:
+            rook_client.EventQueue.append(list_queued)
+        if list_logs:
+            cls.cursor_file().write_text(json.dumps(map_cursors), encoding="utf-8")
+        return len(list_queued)
+
+    @classmethod
+    def _read_on(cls, log_path: Path, map_cursor: dict[str, object]) -> list[dict[str, object]]:
+        """The events of one log past its cursor, the cursor moved past them."""
+        list_queued: list[dict[str, object]] = []
+        with log_path.open("rb") as handle:
+            handle.seek(int(map_cursor.get("offset") or 0))
+            while len(list_queued) < cls.FORWARD_BATCH_MAX:
+                raw = handle.readline()
+                if not raw.endswith(b"\n"):
+                    break
+                map_cursor["offset"] = handle.tell()
+                try:
+                    map_event = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(map_event, dict):
+                    continue
+                map_input = map_event.get("input") if isinstance(map_event.get("input"), dict) else {}
+                if map_input.get("type") == "start":
+                    map_options = map_input.get("options") or {}
+                    map_cursor.update({
+                        "session": map_options.get("session_id"),
+                        "playbook": map_options.get("playbook"),
+                        "mode": map_options.get("mode"),
+                    })
+                if map_event.get("kind") in cls.MAP_FORWARD_STATUS:
+                    map_cursor["status"] = cls.MAP_FORWARD_STATUS[str(map_event["kind"])]
+                elif map_input.get("type") in ("start", "turn_ended", "answer", "resume"):
+                    map_cursor["status"] = "running"
+                if not map_cursor.get("session"):
+                    continue
+                list_queued.append(cls.event_of(map_event, map_cursor, log_path.parent.name))
+        return list_queued
+
+    @classmethod
+    def event_of(cls, map_event: dict[str, object], map_cursor: dict[str, object], run_id: str) -> dict[str, object]:
+        """The event for roost of one line of a run's log.
+
+        Args:
+            map_event: the line
+            map_cursor: the run's session, playbook, mode and status so far
+            run_id: the run
+
+        Returns:
+            a `program` event of the run's session
+        """
+        map_location = map_event.get("location") if isinstance(map_event.get("location"), dict) else {}
+        map_start = ((map_location.get("span") or {}).get("start")) or {}
+        at = datetime.fromtimestamp(int(map_event.get("at_ms") or 0) / 1000, tz=timezone.utc)
+        map_input = map_event.get("input") if isinstance(map_event.get("input"), dict) else {}
+        map_detail: dict[str, object] = {
+            "run": run_id,
+            "playbook": map_cursor.get("playbook") or "",
+            "mode": map_cursor.get("mode") or "use",
+            "seq": map_event.get("seq"),
+            "kind": map_event.get("kind"),
+            "line": map_start.get("line") or 0,
+            "column": map_start.get("column") or 0,
+            "thread": map_event.get("thread") or 0,
+            "job": map_event.get("job") if isinstance(map_event.get("job"), str) else None,
+            "text": "",
+            "outcome": "",
+            "why": "",
+            "status": map_cursor.get("status") or "running",
+            "at": at.isoformat(timespec="milliseconds"),
+        }
+        if map_input:
+            map_detail["input"] = map_input.get("type")
+        cls._describe(map_event, map_detail)
+        map_detail["text"] = str(map_detail["text"])[:cls.FORWARD_TEXT_MAX_CHARS]
+        map_detail["outcome"] = str(map_detail["outcome"])[:cls.FORWARD_SHORT_MAX_CHARS]
+        map_detail["why"] = str(map_detail["why"])[:cls.FORWARD_TEXT_MAX_CHARS]
+        return {
+            "actor": {"kind": "agent", "id": map_cursor["session"]},
+            "verb": cls.FORWARD_VERB,
+            "at": map_detail["at"],
+            "detail": map_detail,
+        }
+
+    @classmethod
+    def _describe(cls, map_event: dict[str, object], map_detail: dict[str, object]) -> None:
+        """Tell, in an event for roost, what happened in a few words (`text`), its `outcome` and the reason
+        given (`why`)."""
+        kind = map_event.get("kind")
+        map_input = map_event.get("input") if isinstance(map_event.get("input"), dict) else {}
+        map_answer = map_event.get("answer") if kind == "answered" else map_input.get("answer")
+        if isinstance(map_answer, dict):
+            map_detail["outcome"] = cls._shown(map_answer.get("value"))
+            map_detail["why"] = str(map_answer.get("why") or "")
+        if kind == "input":
+            map_command = map_input.get("command") if isinstance(map_input.get("command"), dict) else {}
+            map_detail["text"] = str(map_input.get("tool_name") or map_command.get("command") or map_input.get("prompt") or "")
+        elif kind == "sh":
+            map_detail["text"] = str(map_event.get("command") or "")
+            map_detail["outcome"] = f"exit {(map_event.get('result') or {}).get('code')}"
+        elif kind == "branch":
+            map_detail["outcome"] = "taken" if map_event.get("holds") else "not taken"
+        elif kind == "slot_written":
+            map_detail["text"] = str(map_event.get("name") or "")
+            map_detail["outcome"] = cls._shown(map_event.get("value"))
+        elif kind == "paused":
+            map_detail["text"] = str((map_event.get("reason") or {}).get("type") or "")
+        elif str(kind).startswith("job_"):
+            map_detail["text"] = f"{map_event.get('job')} {map_event.get('name') or ''}".strip()
+            map_detail["outcome"] = cls._shown(map_event.get("error") or map_event.get("result") or map_event.get("agent_id"))
+        else:
+            for key in ("question", "text", "message", "error", "name", "how"):
+                if map_event.get(key):
+                    map_detail["text"] = str(map_event[key])
+                    break
+
+    @staticmethod
+    def _shown(value: object) -> str:
+        """A value of the log in a few words: text as it is, a tagged value by its content."""
+        if isinstance(value, dict):
+            if "text" in value:
+                value = value["text"]
+            elif "yes" in value:
+                value = value["yes"]
+            elif "items" in value:
+                value = value["items"]
+            elif "code" in value:
+                return f"exit {value['code']}"
+        if isinstance(value, bool):
+            return "yes" if value else "no"
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False) if value is not None else ""
+
+
 class RookLink:
     """The rook's end of the live link: holds a WebSocket to roost, sends the event queue over it, and takes
     the deliveries for this machine's agents. Reconnects on its own, and follows `rook connect` and
@@ -1512,6 +1713,10 @@ class RookLink:
         )
 
     def _tick(self, websocket: ClientConnection) -> None:
+        try:
+            RunLogForwarder.forward()
+        except OSError as err:
+            rook_client.EventQueue.log(f"could not read the playbook runs' logs: {err}")
         rook_client.EventQueue.flush(lambda batch: self._send_events(websocket, batch))
         self._desk.process(rook_client.RookConfig.accepts_prompts())
         for map_report in self._desk.unreported():

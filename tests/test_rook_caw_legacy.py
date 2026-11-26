@@ -15,7 +15,7 @@ from roost.cawlang import CawProgram  # noqa: E402
 
 def load_rook_caw() -> object:
     sys.modules["rook_client"] = rook_client
-    path = Path(__file__).resolve().parents[1] / "bin" / "rook-caw"
+    path = Path(__file__).resolve().parents[1] / "bin" / "rook-caw-legacy"
     loader = importlib.machinery.SourceFileLoader("rook_caw", str(path))
     spec = importlib.util.spec_from_loader("rook_caw", loader)
     module = importlib.util.module_from_spec(spec)
@@ -372,7 +372,8 @@ class CawDebuggerTest(RookHomeTest):
 
 
 class CawHookTest(RookHomeTest):
-    """The session's hooks moving its program on, and the agent answering from its pane."""
+    """The session's hooks moving on a program rook-caw started before rook moved to rookrt, and the agent
+    answering from its pane."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -382,9 +383,14 @@ class CawHookTest(RookHomeTest):
         resolved = rook_client.RookPaths.state_dir() / "playbooks" / "pb.json"
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(json.dumps({"id": "pb", "program": CawProgram.parse(ISSUES)}))
-        patcher = mock.patch.object(rook_caw.CawSession, "playbook_of_pane", return_value="pb")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for owner in (rook_caw.CawSession, rook_client.PlaybookRun):
+            patcher = mock.patch.object(owner, "playbook_of_pane", return_value="pb")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.start_legacy(ISSUES)
+
+    def start_legacy(self, source: str) -> None:
+        rook_caw.CawRun.start(SESSION, "pb", CawProgram.parse(source), str(self.home), "use").save()
 
     def hook(self, map_payload: dict[str, object]) -> str:
         stdout = io.StringIO()
@@ -410,8 +416,7 @@ class CawHookTest(RookHomeTest):
         self.assertIn("Reproduce #7.", output["reason"])
 
     def test_a_subagent_running_a_job_is_kept_going_with_its_steps(self) -> None:
-        resolved = rook_client.RookPaths.state_dir() / "playbooks" / "pb.json"
-        resolved.write_text(json.dumps({"id": "pb", "program": CawProgram.parse(CawRunTest.SHIP)}))
+        self.start_legacy(CawRunTest.SHIP)
         output = json.loads(self.hook({"hook_event_name": "Stop"}))
         self.assertIn("[rook job j1 of playbook pb]", output["reason"])
         transcript = self.home / "agent-j1.jsonl"
@@ -430,3 +435,16 @@ class CawHookTest(RookHomeTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CawLegacyHandOverTest(RookHomeTest):
+    """A run rook-caw finished, or one of a playbook the pane no longer follows, is rook-caw's no more."""
+
+    def test_only_a_running_run_of_the_panes_playbook_stays_with_rook_caw(self) -> None:
+        run = rook_caw.CawRun.start(SESSION, "pb", CawProgram.parse('task t\n  do "One."\nstart t\n'), str(self.home), "use")
+        run.save()
+        self.assertTrue(rook_client.LegacyCawRun.is_active(SESSION, "pb"))
+        self.assertFalse(rook_client.LegacyCawRun.is_active(SESSION, "other"))
+        run.map_state["status"] = "done"
+        run.save()
+        self.assertFalse(rook_client.LegacyCawRun.is_active(SESSION))

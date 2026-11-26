@@ -421,10 +421,13 @@ if _rook_install_or_fail bin/rook-client "$HOME/.local/bin/rook-client" "rook-cl
   info "Installed rook-client"
 fi
 
-if _rook_install_or_fail bin/rook-caw "$HOME/.local/bin/rook-caw" "rook-caw"; then
-  chmod +x "$HOME/.local/bin/rook-caw"
-  info "Installed rook-caw"
-fi
+# rook-caw is a shim for prompts that still name it; rook-caw-legacy finishes the runs it started before rookrt.
+for ROOK_CAW_TOOL in rook-caw rook-caw-legacy; do
+  if _rook_install_or_fail "bin/$ROOK_CAW_TOOL" "$HOME/.local/bin/$ROOK_CAW_TOOL" "$ROOK_CAW_TOOL"; then
+    chmod +x "$HOME/.local/bin/$ROOK_CAW_TOOL"
+    info "Installed $ROOK_CAW_TOOL"
+  fi
+done
 
 if _rook_install_or_fail bin/rook-gdb "$HOME/.local/bin/rook-gdb" "rook-gdb"; then
   chmod +x "$HOME/.local/bin/rook-gdb"

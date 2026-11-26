@@ -13,7 +13,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
-from rook.tests.test_rook_client import SESSION, QueueAndSendTest, RookHomeTest, rook_client
+from rook.tests.test_rook_client import SESSION, FakeRookrtTest, QueueAndSendTest, RookHomeTest, rook_client
 from roost.resources import ResourceRef
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -671,6 +671,90 @@ class RookLinkTest(QueueAndSendTest):
         self.wait_for(lambda: server.deliveries.get(delivery.id).status == "delivered", "the delivery")
         self.assertEqual(typer.list_typed, ["run the tests"])
 
+
+
+class RookrtDebugTest(FakeRookrtTest):
+    """rook-gdb's commands reaching the session's rookrt run, the step it hands over typed into the pane."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "claude", str(self.home))
+        self.typer = RecordingTyper()
+        self.desk = rook_link.DeliveryDesk(self.typer)
+
+    def debug(self, command: str, list_args: list[str]) -> dict[str, object]:
+        self.desk.accept({
+            "id": f"d-{command}",
+            "agent_id": SESSION,
+            "text": "",
+            "sender": {"kind": "person", "id": "user"},
+            "created_at": "2026-11-26T00:00:00.000+00:00",
+            "kind": "caw",
+            "options": {"command": command, "args": list_args},
+        })
+        with mock.patch.object(rook_client.AgentPane, "is_current", return_value=True):
+            self.desk.process(accepts_prompts=True)
+        return next(report for report in self.desk.unreported() if report["id"] == f"d-{command}")
+
+    def test_going_on_types_the_next_step_and_reports_the_run(self) -> None:
+        report = self.debug("continue", [])
+        self.assertEqual(report["status"], "delivered")
+        self.assertEqual(report["result"]["state"]["playbook"], "pb")
+        self.assertNotIn("instruction", report["result"])
+        self.assertEqual(self.typer.list_typed, ["Go on."])
+        self.assertEqual(self.list_calls()[-1]["argv"], ["debug", "--session", SESSION, "continue"])
+
+    def test_an_answer_from_the_debugger_says_so(self) -> None:
+        self.debug("answer", ["true"])
+        self.assertEqual(
+            self.list_calls()[-1]["argv"],
+            ["debug", "--session", SESSION, "answer", "true", "--why", "answered from the debugger"],
+        )
+
+    def test_a_session_rook_gdb_starts_runs_under_the_debugger(self) -> None:
+        self.assertEqual(rook_link.DeliveryDesk.DESK_DEBUG_ENV, "ROOKRT_MODE")
+
+
+class RunLogForwarderTest(RookHomeTest):
+    """Each rookrt run's log going to roost as short program events, each line once."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.log = rook_client.RookRuntime.state_dir() / "runs" / "r1" / "events.jsonl"
+        self.log.parent.mkdir(parents=True)
+        span = {"span": {"start": {"line": 3, "column": 6}, "end": {"line": 3, "column": 20}}}
+        self.list_lines = [
+            {"seq": 1, "at_ms": 1795685881000, "thread": 0, "kind": "input",
+             "input": {"type": "start", "options": {"session_id": SESSION, "playbook": "pb", "mode": "debug"}}},
+            {"seq": 2, "at_ms": 1795685881000, "thread": 0, "location": span, "kind": "told", "what": "question",
+             "text": "Ready?", "prompt": "x" * 5000},
+            {"seq": 3, "at_ms": 1795685882000, "thread": 0, "location": span, "kind": "answered", "question": "Ready?",
+             "form": "yes", "answer": {"value": True, "why": "green", "by": "agent"}},
+            {"seq": 4, "at_ms": 1795685882000, "thread": 0, "kind": "sh", "command": "make test",
+             "result": {"ok": False, "out": "y" * 9000, "code": 2, "duration_ms": 10}},
+        ]
+        self.log.write_text("".join(json.dumps(line) + "\n" for line in self.list_lines) + '{"seq": 5, "kin')
+
+    def queued(self) -> list[dict[str, object]]:
+        path = rook_client.RookPaths.queue_file()
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_whole_lines_go_once_each_short(self) -> None:
+        self.assertEqual(rook_link.RunLogForwarder.forward(), 4)
+        list_events = self.queued()
+        self.assertEqual({event["verb"] for event in list_events}, {"program"})
+        self.assertEqual({event["actor"]["id"] for event in list_events}, {SESSION})
+        told, answered, sh = (event["detail"] for event in list_events[1:])
+        self.assertEqual((told["kind"], told["line"], told["column"], told["text"], told["status"]), ("told", 3, 6, "Ready?", "waiting"))
+        self.assertEqual((answered["outcome"], answered["why"], answered["mode"]), ("yes", "green", "debug"))
+        self.assertEqual((sh["text"], sh["outcome"], sh["run"], sh["seq"]), ("make test", "exit 2", "r1", 4))
+        self.assertLess(len(json.dumps(list_events)), 4000)
+        self.assertEqual(rook_link.RunLogForwarder.forward(), 0)
+        with self.log.open("a") as handle:
+            handle.write('d": "finished"}\n')
+        self.assertEqual(rook_link.RunLogForwarder.forward(), 1)
+        self.assertEqual(self.queued()[-1]["detail"]["status"], "done")
 
 if __name__ == "__main__":
     unittest.main()

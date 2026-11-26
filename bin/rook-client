@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -817,6 +818,317 @@ class AgentPane:
         return "pane-" + RookPaths.key_of(f"{tmux_socket}\n{pane}")
 
 
+class RookRuntime:
+    """rookrt, the RookLang runtime, which runs a playbook's compiled program (its rookbin) between the
+    agent's turns: rook starts a run of it for each session whose pane follows a playbook, passes it the
+    session's hooks, and debugs it for rook-gdb. Each run keeps its own event log under rookrt's state
+    directory, which rook-link forwards to roost."""
+
+    RUNTIME_BIN_ENV = "ROOKRT_BIN"
+    """Where setup installs the runtime, out of PATH: `rookrt` on PATH is rook's own command line, which
+    hands the runtime's subcommands to it."""
+    RUNTIME_INSTALLED = ".local/lib/rookrt/rookrt"
+    RUNTIME_STATE_ENV = "ROOKRT_STATE_DIR"
+    RUNTIME_STATE_NAME = "rookrt"
+    """Set to `debug` in a session rook-gdb starts, whose program runs under the debugger; old sessions
+    were started with the second."""
+    RUNTIME_MODE_ENVS = ("ROOKRT_MODE", "ROOK_CAW_MODE")
+    RUNTIME_MODE_DEBUG = "debug"
+    RUNTIME_MODE_USE = "use"
+    """How long one call may take: a hook runs the program's `sh` commands, whose own timeout is rookrt's."""
+    RUNTIME_TIMEOUT_SECONDS = 600
+    RUNTIME_HARNESSES = frozenset({"claude", "codex"})
+
+    @classmethod
+    def binary(cls) -> Path | None:
+        """The runtime's executable, or None when it is not installed."""
+        named = os.environ.get(cls.RUNTIME_BIN_ENV)
+        for path in [Path(named)] if named else [Path.home() / cls.RUNTIME_INSTALLED]:
+            if path.is_file() and os.access(path, os.X_OK):
+                return path
+        return None
+
+    @classmethod
+    def state_dir(cls) -> Path:
+        """Where rookrt keeps its runs, as it finds it itself."""
+        named = os.environ.get(cls.RUNTIME_STATE_ENV)
+        if named:
+            return Path(named)
+        return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / cls.RUNTIME_STATE_NAME
+
+    @classmethod
+    def mode_here(cls) -> str:
+        """The mode a run started from this process takes: debug in a session rook-gdb started."""
+        is_debug = any(os.environ.get(name) == cls.RUNTIME_MODE_DEBUG for name in cls.RUNTIME_MODE_ENVS)
+        return cls.RUNTIME_MODE_DEBUG if is_debug else cls.RUNTIME_MODE_USE
+
+    @classmethod
+    def call(cls, list_args: list[str], stdin: str = "") -> str:
+        """Run one rookrt command and return what it printed.
+
+        Args:
+            list_args: its arguments, after `rookrt`
+            stdin: what to feed it
+
+        Returns:
+            its standard output
+
+        Raises:
+            RookClientError: if rookrt is not installed, fails or takes too long
+        """
+        binary = cls.binary()
+        if binary is None:
+            raise RookClientError("rookrt is not installed; run rook's setup.sh again")
+        try:
+            completed = subprocess.run(
+                [str(binary), *list_args],
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=cls.RUNTIME_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RookClientError(f"rookrt {list_args[0]} did not run: {err}") from err
+        if completed.returncode != 0:
+            raise RookClientError(completed.stderr.strip().removeprefix("rookrt: ") or f"rookrt {list_args[0]} failed")
+        return completed.stdout
+
+    @classmethod
+    def hook(cls, harness: str, event: str, map_payload: dict[str, object]) -> dict[str, object]:
+        """Pass one hook to the run its session drives.
+
+        Returns:
+            what rookrt prints for the harness, empty when nothing
+        """
+        output = cls.call(["hook", harness, event], json.dumps(map_payload))
+        if not output.strip():
+            return {}
+        map_output = json.loads(output)
+        return map_output if isinstance(map_output, dict) else {}
+
+    @classmethod
+    def debug(cls, session_id: str, command: str, list_args: list[str]) -> dict[str, object]:
+        """Carry out one rook-gdb command on the run a session drives.
+
+        Returns:
+            what rookrt shows: `state`, and after a command that moves the run, the `instruction` to hand
+            the agent; `breakpoints`, `frames` or `value` for info, backtrace and print
+
+        Raises:
+            RookClientError: if the command or its arguments are unusable, or no run is driven
+        """
+        if command == "answer" and "--why" not in list_args:
+            list_args = [*list_args, "--why", "answered from the debugger"]
+        map_result = json.loads(cls.call(["debug", "--session", session_id, command, *list_args]))
+        return map_result if isinstance(map_result, dict) else {}
+
+
+class PlaybookRun:
+    """The rookrt run a session's pane drives: started from the playbook the pane follows, as rook-playbook
+    keeps it, with the program roost compiled for it, and started again when the pane takes another. Each
+    session's run is noted in rook's state, one file a session."""
+
+    PANE_OPTION = "@rook-playbook-pane"
+    PANE_NO_PLAYBOOK = "-"
+    PANE_TMUX_TIMEOUT_SECONDS = 5
+    RUN_PROGRAM_SUFFIX = ".rookbin"
+    """A local rookcc, used only when roost sent a playbook without its compiled program."""
+    RUN_COMPILER = "rookcc"
+    RUN_COMPILE_TIMEOUT_SECONDS = 30
+
+    @classmethod
+    def runs_dir(cls) -> Path:
+        """Where each session's run is noted."""
+        return RookPaths.state_dir() / "rookrt-runs"
+
+    @classmethod
+    def playbooks_dir(cls) -> Path:
+        """Where rook-playbook keeps the playbooks it loaded, as roost resolved them."""
+        return RookPaths.state_dir() / "playbooks"
+
+    @classmethod
+    def playbook_of_pane(cls, tmux_socket: str, pane: str) -> str:
+        """The playbook a pane follows, or empty for none: its pane option where tmux has them, else the file
+        rook-playbook keeps it in, named for the tmux server's pid and the pane."""
+        try:
+            output = subprocess.run(
+                ["tmux", "-S", tmux_socket, "display-message", "-p", "-t", pane, "#{pid}\t#{" + cls.PANE_OPTION + "}"],
+                capture_output=True,
+                text=True,
+                timeout=cls.PANE_TMUX_TIMEOUT_SECONDS,
+                check=False,
+            ).stdout.rstrip("\n")
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        server_pid, _, value = output.partition("\t")
+        if not value and server_pid:
+            state = RookPaths.state_dir() / "pane-options" / f"{server_pid}-{pane.lstrip('%')}.{cls.PANE_OPTION.lstrip('@')}"
+            try:
+                value = state.read_text(encoding="utf-8").strip()
+            except OSError:
+                value = ""
+        return "" if value == cls.PANE_NO_PLAYBOOK else value
+
+    @classmethod
+    def noted(cls, session_id: str) -> dict[str, object] | None:
+        """The run noted for a session: its `playbook`, `run` and `mode`; None when none is."""
+        try:
+            map_noted = json.loads((cls.runs_dir() / RookPaths.key_of(session_id)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return map_noted if isinstance(map_noted, dict) else None
+
+    @classmethod
+    def drive(cls, session_id: str, project: str, harness: str, model: str = "") -> bool:
+        """Make sure a run drives the session when its pane follows a playbook with a program, starting one
+        when none does yet or the pane took another playbook since.
+
+        Args:
+            session_id: the session a hook fires in
+            project: the directory it works in
+            harness: the code agent running it
+            model: the model it runs on, when the hook says
+
+        Returns:
+            whether a run drives the session now
+
+        Raises:
+            RookClientError: if the run cannot be started
+        """
+        agent_pane = AgentPane.of(session_id)
+        if agent_pane is None or harness not in RookRuntime.RUNTIME_HARNESSES:
+            return False
+        playbook_id = cls.playbook_of_pane(agent_pane.tmux_socket, agent_pane.pane)
+        if not playbook_id:
+            return False
+        map_noted = cls.noted(session_id)
+        if map_noted is not None and map_noted.get("playbook") == playbook_id:
+            return True
+        program = cls.program_file(playbook_id)
+        if program is None:
+            return False
+        mode = str(map_noted.get("mode")) if map_noted else RookRuntime.mode_here()
+        list_args = [
+            "run",
+            "start",
+            "--program",
+            str(program),
+            "--session",
+            session_id,
+            "--playbook",
+            playbook_id,
+            "--project",
+            project or agent_pane.cwd or os.getcwd(),
+            "--mode",
+            mode,
+            "--harness",
+            harness,
+        ]
+        if model:
+            list_args += ["--model", model]
+        map_started = json.loads(RookRuntime.call(list_args))
+        directory = cls.runs_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / RookPaths.key_of(session_id)).write_text(
+            json.dumps({"playbook": playbook_id, "run": map_started.get("run"), "mode": mode}),
+            encoding="utf-8",
+        )
+        return True
+
+    @classmethod
+    def program_file(cls, playbook_id: str) -> Path | None:
+        """The compiled program of a playbook as it was loaded here, written beside it from the `rookbin` roost
+        resolved it with, or compiled from its source by a local rookcc for a roost that sent none; None
+        for a playbook without a program.
+
+        Raises:
+            RookClientError: if the playbook has a source but no program could be had for it
+        """
+        resolved_path = cls.playbooks_dir() / f"{playbook_id}.json"
+        program_path = resolved_path.with_suffix(cls.RUN_PROGRAM_SUFFIX)
+        try:
+            resolved_stamp = resolved_path.stat().st_mtime
+        except OSError:
+            return None
+        if program_path.is_file() and program_path.stat().st_mtime >= resolved_stamp:
+            return program_path
+        try:
+            map_resolved = json.loads(resolved_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        rookbin = map_resolved.get("rookbin")
+        source = str(map_resolved.get("source") or "")
+        if isinstance(rookbin, dict):
+            text = json.dumps(rookbin, ensure_ascii=False)
+        elif source.strip():
+            text = cls._compile(playbook_id, source)
+        else:
+            return None
+        program_path.write_text(text, encoding="utf-8")
+        return program_path
+
+    @classmethod
+    def _compile(cls, playbook_id: str, source: str) -> str:
+        compiler = shutil.which(cls.RUN_COMPILER) or str(Path.home() / ".local" / "bin" / cls.RUN_COMPILER)
+        try:
+            completed = subprocess.run(
+                [compiler, "build", "-", "-o", "-"],
+                input=source,
+                capture_output=True,
+                text=True,
+                timeout=cls.RUN_COMPILE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RookClientError(
+                f"roost sent playbook {playbook_id} without its compiled program and no rookcc is here; update roost"
+            ) from err
+        if completed.returncode != 0:
+            raise RookClientError(f"playbook {playbook_id} does not compile: {completed.stderr.strip()[-500:]}")
+        return completed.stdout
+
+
+class LegacyCawRun:
+    """A run rook-caw, rookrt's Python predecessor, started before rook moved to rookrt, left to finish under
+    rook-caw: its prompts tell the agent to answer with `rook-caw answer`."""
+
+    LEGACY_ACTIVE = frozenset({"running", "paused"})
+
+    @classmethod
+    def path_of(cls, session_id: str) -> Path:
+        """Where rook-caw kept a session's run."""
+        return RookPaths.state_dir() / "caw" / f"{RookPaths.key_of(session_id)}.json"
+
+    @classmethod
+    def is_active(cls, session_id: str, playbook_id: str | None = None) -> bool:
+        """Whether rook-caw still runs the session's program, for the playbook its pane follows when given."""
+        try:
+            map_state = json.loads(cls.path_of(session_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(map_state, dict) or map_state.get("status") not in cls.LEGACY_ACTIVE:
+            return False
+        return playbook_id is None or map_state.get("playbook_id") == playbook_id
+
+    @classmethod
+    def module(cls) -> object:
+        """rook-caw's engine, as a module sharing this one."""
+        if "rook_client" not in sys.modules:
+            module_self = types.ModuleType("rook_client")
+            module_self.__dict__.update(globals())
+            sys.modules["rook_client"] = module_self
+        if "rook_caw" in sys.modules:
+            return sys.modules["rook_caw"]
+        path = Path(__file__).resolve().with_name("rook-caw-legacy")
+        loader = importlib.machinery.SourceFileLoader("rook_caw", str(path))
+        spec = importlib.util.spec_from_loader("rook_caw", loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["rook_caw"] = module
+        loader.exec_module(module)
+        return module
+
+
 class Mailbox:
     """Messages held for a busy agent until it stops, when its Stop hook hands them over and keeps it going.
     rook-link puts and withdraws them; the hook takes them and leaves a receipt for each."""
@@ -1423,7 +1735,7 @@ class ProposeCommands:
         install_parser.add_argument("--name", default="", help="the name its rook goes by on roost; the host's alias by default")
         edit_parser = commands.add_parser(
             "edit-playbook",
-            help="propose replacing lines of a playbook's CawLang program, which RollRook saves once the user takes it",
+            help="propose replacing lines of a playbook's RookLang program, which RollRook saves once the user takes it",
         )
         edit_parser.add_argument("playbook", help="the playbook's id")
         edit_parser.add_argument("--lines", required=True, help="the lines replaced, from 1: N or N-M")
@@ -1795,12 +2107,28 @@ class MessageCommands:
 
 
 class GdbCommands:
-    """`rook-gdb`: debug the CawLang program a session's playbook runs, from anywhere roost reaches. It
+    """`rook-gdb`: debug the RookLang program a session's playbook runs, from anywhere roost reaches. It
     starts a session under the debugger on a rook, and carries each command to the session's rook through
     roost, waiting for what it shows: where the run is, its variables, what it waits on, its breakpoints
     and its latest trace. A person debugs any session; an agent, as Raven, only one started under rook-gdb."""
 
-    GDB_COMMANDS = ("inspect", "break", "clear", "continue", "step", "pause", "set", "answer")
+    GDB_COMMANDS = (
+        "inspect",
+        "break",
+        "watch",
+        "delete",
+        "clear",
+        "continue",
+        "step",
+        "next",
+        "finish",
+        "pause",
+        "set",
+        "answer",
+        "info",
+        "backtrace",
+        "print",
+    )
     GDB_WAIT_SECONDS = 30.0
     GDB_POLL_SECONDS = 0.5
     GDB_TRACE_SHOWN = 12
@@ -1819,6 +2147,7 @@ class GdbCommands:
             command_parser = commands.add_parser(name, help=f"{name} on a session's run")
             command_parser.add_argument("agent", help="the session's agent id")
             command_parser.add_argument("args", nargs="*")
+            command_parser.add_argument("--job", help="the job whose subagent's thread it is about")
             command_parser.add_argument("--as-agent", help="the agent sending it; ROOK_AGENT_ID by default")
             command_parser.add_argument("--json", action="store_true", help="print what it shows as JSON")
 
@@ -1845,7 +2174,7 @@ class GdbCommands:
         map_body: dict[str, object] = {
             "kind": "caw",
             "to": args.agent,
-            "options": {"command": args.gdb_command, "args": list(args.args)},
+            "options": {"command": args.gdb_command, "args": list(args.args) + (["--job", args.job] if args.job else [])},
         }
         session_id = args.as_agent or os.environ.get(AgentPane.PANE_AGENT_ENV) or AgentPane.session_here()
         if session_id:
@@ -1875,7 +2204,13 @@ class GdbCommands:
 
     @classmethod
     def _print(cls, map_result: dict[str, object]) -> None:
-        state = map_result.get("state") or {}
+        state = map_result.get("state")
+        if not isinstance(state, dict):
+            print(json.dumps(map_result, indent=2, ensure_ascii=False))
+            return
+        if isinstance(state.get("threads"), list):
+            cls._print_run(state)
+            return
         print(f"playbook {state.get('playbook')}, {state.get('mode')} mode, {state.get('status')}")
         for frame in state.get("frames") or []:
             print(f"  {frame.get('kind'):<7} {frame.get('label') or '':<24} line {frame.get('line')}")
@@ -1898,8 +2233,43 @@ class GdbCommands:
             elif "ok" in event:
                 extra = f" -> exit {event.get('code')}"
             print(f"    #{event.get('seq')} line {event.get('line')} {event.get('kind')}: {str(summary)[:120]}{extra}")
-        if map_result.get("typing_error"):
-            print(f"  could not hand the agent its next step: {map_result['typing_error']}")
+
+    @classmethod
+    def _print_run(cls, state: dict[str, object]) -> None:
+        """Print a run as rookrt shows it: its threads' frames and variables, what each waits on, the
+        breakpoints and the latest events."""
+        map_status = state.get("status") or {}
+        status = map_status.get("status") if isinstance(map_status, dict) else map_status
+        print(f"run {state.get('run_id')}, playbook {state.get('playbook')}, {state.get('mode')} mode, {status}")
+        for thread in state.get("threads") or []:
+            if thread.get("job"):
+                print(f"  job {thread['job']}:")
+            for frame in thread.get("frames") or []:
+                print(f"  {frame.get('name') or '':<24} line {frame.get('line')}")
+                for name, value in (frame.get("variables") or {}).items():
+                    print(f"      {name} = {json.dumps(value, ensure_ascii=False)[:200]}")
+            pending = thread.get("pending")
+            if pending:
+                print(f"  waiting on: {pending.get('kind')} at line {pending.get('line')}: {pending.get('question') or pending.get('text') or ', '.join(pending.get('jobs') or [])}")
+        list_breakpoints = [
+            f"{breakpoint.get('id')}: {json.dumps(breakpoint.get('target'), ensure_ascii=False)}"
+            for breakpoint in state.get("breakpoints") or []
+        ]
+        print(f"  breakpoints: {'; '.join(list_breakpoints) or 'none'}")
+        list_trace = state.get("trace") or []
+        if list_trace:
+            print("  latest:")
+        for event in list_trace[-cls.GDB_TRACE_SHOWN:]:
+            line = (((event.get("location") or {}).get("span") or {}).get("start") or {}).get("line", 0)
+            summary = event.get("question") or event.get("text") or event.get("command") or event.get("message") or event.get("error") or ""
+            extra = ""
+            if isinstance(event.get("answer"), dict):
+                extra = f" -> {json.dumps(event['answer'].get('value'), ensure_ascii=False)} because {event['answer'].get('why') or ''}"
+            elif "holds" in event:
+                extra = " -> taken" if event["holds"] else " -> not taken"
+            elif isinstance(event.get("result"), dict) and "code" in event["result"]:
+                extra = f" -> exit {event['result']['code']}"
+            print(f"    #{event.get('seq')} line {line} {event.get('kind')}: {str(summary)[:120]}{extra}")
 
 
 class PlaybookCommands:
@@ -2384,12 +2754,18 @@ class RookClient:
             list_reasons: list[str] = []
             if hook == cls.CLIENT_STOP_HOOK and mapper.session_id:
                 list_reasons += [message["text"] for message in Mailbox.take(mapper.session_id)]
-            list_reasons += cls._run_playbook(mapper, map_payload, list_contexts)
+            list_warnings: list[str] = []
+            list_reasons += cls._run_playbook(mapper, map_payload, list_contexts, list_warnings)
+            map_output: dict[str, object] = {}
             if list_reasons:
-                json.dump({"decision": "block", "reason": cls.CLIENT_MESSAGE_SEPARATOR.join(list_reasons)}, sys.stdout)
+                map_output = {"decision": "block", "reason": cls.CLIENT_MESSAGE_SEPARATOR.join(list_reasons)}
                 list_events = [cls._still_thinking(event) for event in list_events]
                 if hook == cls.CLIENT_SUBAGENT_STOP_HOOK:
                     list_events = [event for event in list_events if event["verb"] != "ended"]
+            if list_warnings:
+                map_output["systemMessage"] = "\n".join(list_warnings)
+            if map_output:
+                json.dump(map_output, sys.stdout)
             list_events = [event for event in list_events if cls._is_worth_sending(mapper, event)]
             briefing = cls._brief(harness, mapper, map_payload)
             if briefing:
@@ -2414,9 +2790,17 @@ class RookClient:
         mapper: HookEventMapper,
         map_payload: dict[str, object],
         list_contexts: list[str],
+        list_warnings: list[str],
     ) -> list[str]:
-        """Move on the CawLang program the session's playbook runs, if it runs one: its rules as a turn
-        starts, the handlers a tool call sets off, and its next step as the agent finishes a turn.
+        """Move on the program the session's playbook runs, if it runs one, under rookrt: its rules as a turn
+        starts, the handlers a tool call sets off, and its next step as the agent finishes a turn. A run
+        rook-caw started before rook moved to rookrt finishes under rook-caw.
+
+        Args:
+            mapper: the hook's events
+            map_payload: the hook's payload
+            list_contexts: what to tell the agent as its turn starts, added to
+            list_warnings: what to show the user, added to
 
         Returns:
             the step to hand the agent, as a reason to keep going; empty for none
@@ -2424,9 +2808,41 @@ class RookClient:
         session_id = mapper.session_id
         if not session_id or "~" in session_id or AgentPane.of(session_id) is None:
             return []
+        hook = str(map_payload.get("hook_event_name") or "")
+        project = str(map_payload.get("cwd") or "")
+        try:
+            if LegacyCawRun.is_active(session_id):
+                agent_pane = AgentPane.of(session_id)
+                playbook_id = PlaybookRun.playbook_of_pane(agent_pane.tmux_socket, agent_pane.pane) if agent_pane else ""
+                if LegacyCawRun.is_active(session_id, playbook_id):
+                    return cls._run_legacy_playbook(mapper, map_payload, list_contexts)
+            if not PlaybookRun.drive(session_id, project, mapper.harness, str(map_payload.get("model") or "")):
+                return []
+            map_output = RookRuntime.hook(mapper.harness, hook, map_payload)
+        except (RookClientError, OSError, ValueError) as err:
+            EventQueue.log(f"playbook program of {session_id} stopped on {type(err).__name__}: {getattr(err, 'message', err)}")
+            return []
+        map_specific = map_output.get("hookSpecificOutput")
+        if isinstance(map_specific, dict) and map_specific.get("additionalContext"):
+            list_contexts.append(str(map_specific["additionalContext"]))
+        if map_output.get("systemMessage"):
+            list_warnings.append(str(map_output["systemMessage"]))
+        if map_output.get("decision") == "block" and map_output.get("reason"):
+            return [str(map_output["reason"])]
+        return []
+
+    @classmethod
+    def _run_legacy_playbook(
+        cls,
+        mapper: HookEventMapper,
+        map_payload: dict[str, object],
+        list_contexts: list[str],
+    ) -> list[str]:
+        """Move on a run rook-caw started, as rook did before rookrt."""
+        session_id = mapper.session_id
         hook = map_payload.get("hook_event_name")
         project = str(map_payload.get("cwd") or "")
-        caw = cls._caw()
+        caw = LegacyCawRun.module()
         try:
             if hook in (cls.CLIENT_START_HOOK, cls.CLIENT_PROMPT_HOOK):
                 context = caw.CawHook.context(
@@ -2462,30 +2878,8 @@ class RookClient:
                 if instruction:
                     return [instruction]
         except (RookClientError, OSError, ValueError, KeyError, TypeError) as err:
-            EventQueue.log(f"playbook program of {session_id} stopped on {type(err).__name__}: {err}")
+            EventQueue.log(f"rook-caw program of {session_id} stopped on {type(err).__name__}: {err}")
         return []
-
-    @classmethod
-    def caw_module(cls) -> object:
-        """rook-caw, which runs playbooks' programs, as a module sharing this one."""
-        return cls._caw()
-
-    @classmethod
-    def _caw(cls) -> object:
-        """rook-caw, which runs playbooks' programs, as a module sharing this one."""
-        if "rook_client" not in sys.modules:
-            module_self = types.ModuleType("rook_client")
-            module_self.__dict__.update(globals())
-            sys.modules["rook_client"] = module_self
-        if "rook_caw" in sys.modules:
-            return sys.modules["rook_caw"]
-        path = cls.CLIENT_SELF.with_name("rook-caw")
-        loader = importlib.machinery.SourceFileLoader("rook_caw", str(path))
-        spec = importlib.util.spec_from_loader("rook_caw", loader)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["rook_caw"] = module
-        loader.exec_module(module)
-        return module
 
     @classmethod
     def _brief(

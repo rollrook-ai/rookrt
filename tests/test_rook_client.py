@@ -577,6 +577,120 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertIn("has ended", stderr.getvalue())
 
 
+
+FAKE_ROOKRT = r"""#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_ROOKRT_LOG"], "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\n")
+if sys.argv[1:3] == ["run", "start"]:
+    print(json.dumps({"run": "r1", "session": sys.argv[sys.argv.index("--session") + 1]}))
+elif sys.argv[1] == "hook" and sys.argv[3] == "Stop":
+    print(json.dumps({"decision": "block", "reason": "[playbook pb, line 2] Step one.", "systemMessage": "playbook warning: w"}))
+elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "Standing rules of playbook pb:\n- be brief"}}))
+elif sys.argv[1] == "debug":
+    print(json.dumps({"state": {"playbook": "pb", "threads": []}, "instruction": "Go on."}))
+"""
+
+
+class FakeRookrtTest(RookHomeTest):
+    """rook-client against a stand-in rookrt that logs how it was called and answers as rookrt does."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        binary = self.home / "rookrt"
+        binary.write_text(FAKE_ROOKRT)
+        binary.chmod(0o755)
+        self.calls = self.home / "rookrt-calls.jsonl"
+        patcher = mock.patch.dict(os.environ, {"ROOKRT_BIN": str(binary), "FAKE_ROOKRT_LOG": str(self.calls)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("ROOKRT_MODE", "ROOK_CAW_MODE"):
+            os.environ.pop(name, None)
+
+    def list_calls(self) -> list[dict[str, object]]:
+        if not self.calls.exists():
+            return []
+        return [json.loads(line) for line in self.calls.read_text().splitlines()]
+
+
+class PlaybookRunTest(FakeRookrtTest):
+    """The session's hooks going to the rookrt run its pane's playbook drives."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/t.sock,1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "claude", str(self.home))
+        rook_client.AgentStateMemo.is_new(SESSION, "idle")
+        self.write_playbook("pb")
+        self.pane_playbook = "pb"
+        patcher = mock.patch.object(
+            rook_client.PlaybookRun,
+            "playbook_of_pane",
+            side_effect=lambda socket, pane: self.pane_playbook,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_playbook(self, playbook_id: str) -> None:
+        resolved = rook_client.PlaybookRun.playbooks_dir() / f"{playbook_id}.json"
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_text(json.dumps({"id": playbook_id, "source": "...", "rookbin": {"format": "rookbin", "id": playbook_id}}))
+
+    def hook(self, map_payload: dict[str, object]) -> str:
+        stdout = io.StringIO()
+        payload = {"session_id": SESSION, "cwd": str(self.home), **map_payload}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(rook_client.RookClient, "start_sender"):
+            self.assertEqual(rook_client.RookClient.hook("claude"), 0)
+        return stdout.getvalue()
+
+    def test_a_run_starts_once_and_takes_every_hook(self) -> None:
+        output = json.loads(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))
+        self.assertIn("- be brief", output["hookSpecificOutput"]["additionalContext"])
+        output = json.loads(self.hook({"hook_event_name": "Stop"}))
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("Step one.", output["reason"])
+        self.assertEqual(output["systemMessage"], "playbook warning: w")
+        list_calls = self.list_calls()
+        self.assertEqual([call["argv"][:2] for call in list_calls], [["run", "start"], ["hook", "claude"], ["hook", "claude"]])
+        start = list_calls[0]["argv"]
+        self.assertEqual(start[start.index("--mode") + 1], "use")
+        self.assertEqual(start[start.index("--playbook") + 1], "pb")
+        program = Path(start[start.index("--program") + 1])
+        self.assertEqual(json.loads(program.read_text()), {"format": "rookbin", "id": "pb"})
+        self.assertEqual(json.loads(list_calls[2]["stdin"])["hook_event_name"], "Stop")
+
+    def test_the_held_messages_and_the_step_go_in_one_reason(self) -> None:
+        rook_client.Mailbox.put(SESSION, "d-1", "the api is up")
+        output = json.loads(self.hook({"hook_event_name": "Stop"}))
+        self.assertIn("the api is up", output["reason"])
+        self.assertIn("Step one.", output["reason"])
+
+    def test_a_new_playbook_in_the_pane_starts_a_new_run_in_the_same_mode(self) -> None:
+        with mock.patch.dict(os.environ, {"ROOKRT_MODE": "debug"}):
+            self.hook({"hook_event_name": "Stop"})
+        self.write_playbook("other")
+        self.pane_playbook = "other"
+        self.hook({"hook_event_name": "Stop"})
+        list_starts = [call["argv"] for call in self.list_calls() if call["argv"][:2] == ["run", "start"]]
+        self.assertEqual(len(list_starts), 2)
+        self.assertEqual([start[start.index("--mode") + 1] for start in list_starts], ["debug", "debug"])
+        self.assertEqual(list_starts[1][list_starts[1].index("--playbook") + 1], "other")
+
+    def test_a_pane_without_a_playbook_or_a_program_drives_no_run(self) -> None:
+        self.pane_playbook = ""
+        self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
+        self.pane_playbook = "missing"
+        self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
+        self.assertEqual(self.list_calls(), [])
+
+    def test_the_old_debug_variable_still_starts_a_run_under_the_debugger(self) -> None:
+        with mock.patch.dict(os.environ, {"ROOK_CAW_MODE": "debug"}):
+            self.assertEqual(rook_client.RookRuntime.mode_here(), "debug")
+        self.assertEqual(rook_client.RookRuntime.mode_here(), "use")
+
 if __name__ == "__main__":
     unittest.main()
 
