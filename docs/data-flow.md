@@ -55,7 +55,7 @@ Because the fork's events carry the same numbers as the parent's up to the point
 | `status` | where each run stands |
 | `time_ms` | how long each ran after they parted, from the first differing event to its last |
 | `total_ms` | each run's whole span; a fork's includes its parent's time up to the fork |
-| `tokens` | the tokens each run's turns used, summed, when the harness reported them; `null` otherwise. Claude Code and Codex hooks do not report them today |
+| `tokens` | the tokens each run's turns used, summed, when the harness reported them; `null` otherwise. read from the session's transcript at each `Stop` ([hooks.md](hooks.md#tokens)) |
 
 ## For the site
 

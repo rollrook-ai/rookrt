@@ -579,7 +579,8 @@ impl App {
         )
     }
 
-    fn log(&self, message: &str) {
+    /// Write a line to the state directory's log, for what a hook cannot tell the agent.
+    pub fn log(&self, message: &str) {
         let path = self.store.root().join(App::APP_LOG_FILE);
         if std::fs::create_dir_all(self.store.root()).is_err() {
             return;

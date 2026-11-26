@@ -5,6 +5,7 @@
 mod app;
 mod cli;
 mod hook;
+mod tokens;
 
 use app::App;
 use clap::Parser;

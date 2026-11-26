@@ -419,3 +419,45 @@ fn codex_is_shown_warnings_as_claude_code_is() {
     );
     assert!(output["reason"].as_str().unwrap().contains("Ship it."));
 }
+
+#[test]
+fn a_turn_counts_the_tokens_its_transcript_records_since_the_last() {
+    let rt = Rt::new("tokens");
+    let run = rt.start(SHIP, "s12", &[]);
+    let claude = rt.path("claude.jsonl");
+    let assistant = |id: &str, input: u64, output: u64| {
+        json!({"type": "assistant", "message": {"id": id, "usage": {
+            "input_tokens": input, "cache_read_input_tokens": 100, "output_tokens": output}}})
+        .to_string()
+            + "\n"
+    };
+    write(&claude, &assistant("m0", 1000, 1000));
+    let payload = |event: &str, path: &std::path::Path| json!({"hook_event_name": event, "transcript_path": path.to_string_lossy()});
+    rt.hook("claude", "s12", payload("UserPromptSubmit", &claude));
+    let mut text = std::fs::read_to_string(&claude).unwrap();
+    text += &assistant("m1", 10, 5);
+    text += &assistant("m1", 10, 7);
+    text += &assistant("m2", 1, 2);
+    write(&claude, &text);
+    rt.hook("claude", "s12", payload("Stop", &claude));
+    let codex = rt.path("codex.jsonl");
+    let count = |total: u64| {
+        json!({"type": "event_msg", "payload": {"type": "token_count",
+            "info": {"total_token_usage": {"total_tokens": total}}}})
+        .to_string()
+            + "\n"
+    };
+    write(&codex, &count(5000));
+    rt.hook("codex", "s12", payload("Stop", &codex));
+    write(&codex, &(count(5000) + &count(5600) + &count(5750)));
+    rt.hook("codex", "s12", payload("Stop", &codex));
+    let list_tokens: Vec<serde_json::Value> = rt
+        .ok(&["events", "--run", &run])
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["input"]["type"] == "turn_ended")
+        .map(|event| event["input"]["tokens"].clone())
+        .collect();
+    assert_eq!(list_tokens, vec![json!(220), json!(null), json!(750)]);
+}

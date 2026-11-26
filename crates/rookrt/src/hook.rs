@@ -1,5 +1,6 @@
 use crate::app::{App, CliError};
 use crate::cli::Harness;
+use crate::tokens::TokenMeter;
 use rookrt_core::{Input, Reply, RunState, SubagentTurn};
 use serde_json::{Value as Json, json};
 use std::io::Read;
@@ -67,7 +68,8 @@ impl Hook {
         };
         app.note_pane(&session_id);
         let mut run = app.store().open(&run_id)?;
-        let Some(input) = self.input(run.machine.state()) else {
+        let tokens = self.turn_tokens(app, &run_id);
+        let Some(input) = self.input(run.machine.state(), tokens) else {
             return Ok(String::new());
         };
         let model = Some(Hook::text(&self.payload, "model")).filter(|model| !model.is_empty());
@@ -82,7 +84,7 @@ impl Hook {
         Ok(self.output(&reply))
     }
 
-    fn input(&self, state: &RunState) -> Option<Input> {
+    fn input(&self, state: &RunState, tokens: Option<u64>) -> Option<Input> {
         let input = match self.event.as_str() {
             Hook::HOOK_SESSION_START => Input::Context {
                 is_session_start: true,
@@ -102,7 +104,7 @@ impl Hook {
                 agent_id: Some(Hook::text(&self.payload, "agent_id")).filter(|id| !id.is_empty()),
             },
             Hook::HOOK_STOP => Input::TurnEnded {
-                tokens: Hook::tokens(&self.payload),
+                tokens: Hook::tokens(&self.payload).or(tokens),
             },
             Hook::HOOK_SUBAGENT_STOP if self.harness == Harness::Claude => {
                 let agent_id = Hook::text(&self.payload, "agent_id");
@@ -165,6 +167,31 @@ impl Hook {
         } else {
             Json::Object(map_output).to_string()
         }
+    }
+
+    /// The tokens the agent's turn used, read from its transcript past where the run's last `Stop`
+    /// left it. The run's first hook with a transcript only notes where it ends; any other hook than
+    /// `Stop` reads nothing.
+    fn turn_tokens(&self, app: &App, run_id: &str) -> Option<u64> {
+        let transcript = Hook::text(&self.payload, "transcript_path");
+        if transcript.is_empty() {
+            return None;
+        }
+        let meter_path = app.store().run_dir(run_id).join(TokenMeter::METER_FILE);
+        let transcript_path = std::path::Path::new(&transcript);
+        let mut meter = TokenMeter::load(&meter_path, &transcript);
+        let tokens = if meter.is_new() {
+            meter.start_at_end(self.harness, transcript_path);
+            None
+        } else if self.event == Hook::HOOK_STOP {
+            meter.read_on(self.harness, transcript_path)
+        } else {
+            return None;
+        };
+        if !meter.save(&meter_path) {
+            app.log(&format!("could not keep the token meter of run {run_id}"));
+        }
+        tokens
     }
 
     fn job_in_transcript(&self) -> Option<String> {
