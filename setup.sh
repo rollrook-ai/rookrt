@@ -451,15 +451,86 @@ if mkdir -p "$ROOK_TEAM_SKILL_DIR" \
   info "Installed the rook-team skill into $ROOK_TEAM_SKILL_DIR"
 fi
 
-# ─── 4. install rook command ─────────────────────────────────────
+# ─── 4. install the rookrt command ─────────────────────────────────
 echo ""
-echo "── rook command ──────────────────────────────"
+echo "── rookrt command ────────────────────────────"
 
-ROOK_BIN="$HOME/.local/bin/rook"
+# rookrt is rook's command line; `rook` stays a name for it for a while.
+ROOK_BIN="$HOME/.local/bin/rookrt"
 
-if _rook_install_or_fail bin/rook "$ROOK_BIN" "rook"; then
+if _rook_install_or_fail bin/rookrt "$ROOK_BIN" "rookrt"; then
   chmod +x "$ROOK_BIN"
-  info "Installed rook command to $ROOK_BIN"
+  ln -sf rookrt "$HOME/.local/bin/rook"
+  info "Installed the rookrt command to $ROOK_BIN, and rook as another name for it"
+fi
+
+# ─── 5. install the RookLang runtime ──────────────────────────────
+echo ""
+echo "── RookLang runtime ──────────────────────────"
+
+# The runtime binary lives out of PATH: `rookrt` on PATH is the command above, which hands the runtime's
+# own subcommands to it. It comes, in order, from ROOKRT_BIN, the latest release of rollrook-ai/rookrt
+# (anonymously once the repository is public, else through a signed-in gh), or cargo install --git.
+ROOKRT_REPO="rollrook-ai/rookrt"
+ROOKRT_DEST="$HOME/.local/lib/rookrt/rookrt"
+
+rookrt_target() {
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64)  echo aarch64-apple-darwin ;;
+    Darwin-x86_64) echo x86_64-apple-darwin ;;
+    Linux-x86_64)  echo x86_64-unknown-linux-gnu ;;
+    Linux-aarch64|Linux-arm64) echo aarch64-unknown-linux-gnu ;;
+    *) return 1 ;;
+  esac
+}
+
+rookrt_install() {
+  local work target asset
+  work="$(mktemp -d)"
+  mkdir -p "$(dirname "$ROOKRT_DEST")"
+  if [ -n "${ROOKRT_BIN:-}" ]; then
+    if [ -x "$ROOKRT_BIN" ] && cp "$ROOKRT_BIN" "$work/rookrt"; then
+      ROOKRT_FROM="$ROOKRT_BIN"
+    else
+      ROOKRT_FROM=""
+      warn "ROOKRT_BIN names no executable: $ROOKRT_BIN"
+    fi
+  elif target="$(rookrt_target)"; then
+    asset="rookrt-$target.tar.gz"
+    if curl -fsSL "https://github.com/$ROOKRT_REPO/releases/latest/download/$asset" -o "$work/$asset" 2>/dev/null \
+      && tar -xzf "$work/$asset" -C "$work" rookrt 2>/dev/null; then
+      ROOKRT_FROM="the latest release of $ROOKRT_REPO"
+    elif command -v gh >/dev/null 2>&1 \
+      && gh release download --repo "$ROOKRT_REPO" --pattern "$asset" --dir "$work" >/dev/null 2>&1 \
+      && tar -xzf "$work/$asset" -C "$work" rookrt 2>/dev/null; then
+      ROOKRT_FROM="the latest release of $ROOKRT_REPO, through gh"
+    elif command -v cargo >/dev/null 2>&1 \
+      && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --quiet --locked --git "https://github.com/$ROOKRT_REPO" rookrt --root "$work/cargo" >/dev/null 2>&1 \
+      && cp "$work/cargo/bin/rookrt" "$work/rookrt"; then
+      ROOKRT_FROM="cargo install --git https://github.com/$ROOKRT_REPO"
+    else
+      ROOKRT_FROM=""
+    fi
+  else
+    ROOKRT_FROM=""
+    warn "No rookrt is built for $(uname -s) $(uname -m)"
+  fi
+  if [ -n "$ROOKRT_FROM" ] && chmod +x "$work/rookrt" && mv -f "$work/rookrt" "$ROOKRT_DEST"; then
+    rm -rf "$work"
+    return 0
+  fi
+  rm -rf "$work"
+  return 1
+}
+
+if rookrt_install; then
+  info "Installed the RookLang runtime to $ROOKRT_DEST, from $ROOKRT_FROM ($("$ROOKRT_DEST" --version 2>/dev/null || echo "version unknown"))"
+elif [ -x "$ROOKRT_DEST" ]; then
+  warn "Could not fetch a newer RookLang runtime; keeping $ROOKRT_DEST ($("$ROOKRT_DEST" --version 2>/dev/null))"
+else
+  warn "Could not install the RookLang runtime: playbook programs will not run on this machine until it is."
+  warn "$ROOKRT_REPO is private: sign gh in with access to it (gh auth login; gh auth setup-git), or install"
+  warn "Rust and run setup again, or build it yourself and run setup with ROOKRT_BIN=/path/to/rookrt."
 fi
 
 # ensure ~/.local/bin is in PATH
@@ -524,7 +595,7 @@ with open(path, "w") as handle:
 PY
 info "Agents here go by $ROOK_NAME/<tab>"
 
-# ─── 5. code-agent hooks ─────────────────────────────────────────────
+# ─── 6. code-agent hooks ─────────────────────────────────────────────
 echo ""
 echo "── code-agent hooks ──────────────────────────────"
 
@@ -670,7 +741,7 @@ else
   }
 fi
 
-# ─── 6. hot reload ───────────────────────────────────────────────────
+# ─── 7. hot reload ───────────────────────────────────────────────────
 echo ""
 echo "── reload ────────────────────────────────────────"
 

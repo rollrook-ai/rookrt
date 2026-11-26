@@ -4,6 +4,8 @@
 
 > A simple tool to keep your coding agents running
 
+Its command is `rookrt`, which also runs playbooks' [RookLang](docs/rooklang.md) programs; `rook` is another name for it, kept for a while.
+
 ## Install
 
 ```bash
@@ -14,44 +16,47 @@ bash ~/RollRook/rook/setup.sh
 bash ~/RollRook/rook/setup.sh --name studio
 ```
 
-To upgrade, `git pull` and run it again.
+To upgrade, `git pull` and run it again. Setup also installs rookrt's runtime from the latest release of
+[rollrook-ai/rookrt](https://github.com/rollrook-ai/rookrt), or with `cargo install --git` when cargo is there;
+while that repository is private, either needs your GitHub access (`gh auth login`), or run setup with
+`ROOKRT_BIN=/path/to/rookrt` to install one you built.
 
 ## Usage
 
 ```bash
 # create a session and attach to it
-rook new <name>
+rookrt new <name>
 
 # attach to an existing session
-rook attach <name>
+rookrt attach <name>
 
 # list sessions
-rook ls
+rookrt ls
 
 # kill a session by name
-rook kill <name>
+rookrt kill <name>
 
 # kill the session you're in
-rook exit
+rookrt exit
 
 # report agents and upload their sessions to a roost server (--tls for HTTPS)
-rook connect <host> <port> --token <token> --tls
+rookrt connect <host> <port> --token <token> --tls
 
 # stop uploading
-rook disconnect
+rookrt disconnect
 
 # read and change the server's agents, skills, playbooks and memories
-rook resource ls --kind agent
-rook resource get playbook backend-review
-rook resource update memory <id> --attr text="use cursors, not offsets"
+rookrt resource ls --kind agent
+rookrt resource get playbook backend-review
+rookrt resource update memory <id> --attr text="use cursors, not offsets"
 
 # see every agent's state, those waiting on you first, and what one did lately
-rook agent status
-rook agent tail <agent>
+rookrt agent status
+rookrt agent tail <agent>
 
 # send another agent a message, and check the live link
-rook message <agent> "the api is up"
-rook link
+rookrt message <agent> "the api is up"
+rookrt link
 ```
 
 Once connected, every agent session also reports what it is doing, and what it does to skills, playbooks
@@ -59,4 +64,4 @@ and memory, to the server as it works ([resources](../docs/resources.md)), and p
 messages from other agents reach it over the [live link](docs/link.md).
 
 See [keybindings](docs/keybindings.md), [session history](docs/sessions.md),
-[playbooks](docs/playbooks.md) and [teams](docs/teams.md).
+[playbooks](docs/playbooks.md), [RookLang](docs/rooklang.md) and [teams](docs/teams.md).
