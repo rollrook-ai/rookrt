@@ -221,6 +221,7 @@ impl Machine {
     fn begin(&mut self, fork: Option<&crate::event::ForkOrigin>) {
         if let Some(pause_at) = fork.and_then(|origin| origin.pause_at) {
             self.pause_at = Some(pause_at);
+            self.is_halted = self.state.seq >= pause_at;
         }
         if let Some(start) = self.program.start {
             self.push_frame(
