@@ -1108,12 +1108,6 @@ impl DebugSession {
     /// exited, a job by its status and result.
     fn shown(machine: &Machine, value: &Value) -> String {
         match value {
-            Value::Text { text } => DebugSession::quoted(text),
-            Value::List { list_items } => serde_json::to_string(list_items).unwrap_or_default(),
-            Value::Answer { yes } => Value::yes_or_no(*yes).to_string(),
-            Value::Command { ok, code, .. } => {
-                format!("{}, exit {code}", if *ok { "ok" } else { "failed" })
-            }
             Value::Job { job } => {
                 let status = machine
                     .state()
@@ -1124,8 +1118,12 @@ impl DebugSession {
                     .unwrap_or_default();
                 format!("job {job} ({status}): {}", machine.shown(value))
             }
-            Value::Cursor { list_items, next } => format!("item {next} of {}", list_items.len()),
-            Value::Counter { count } => format!("round {count}"),
+            Value::Text { .. }
+            | Value::List { .. }
+            | Value::Answer { .. }
+            | Value::Command { .. }
+            | Value::Cursor { .. }
+            | Value::Counter { .. } => Variable::shown_value(value),
         }
     }
 
@@ -1203,10 +1201,6 @@ impl DebugSession {
             | Value::Cursor { .. }
             | Value::Counter { .. } => None,
         }
-    }
-
-    fn quoted(text: &str) -> String {
-        serde_json::to_string(text).unwrap_or_default()
     }
 
     fn arguments<T: DeserializeOwned>(request: &Request) -> Result<T, SessionError> {

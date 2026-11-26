@@ -642,6 +642,29 @@ pub struct Variable {
     pub evaluate_name: String,
 }
 
+impl Variable {
+    /// A value as a debugger shows it: text quoted, a list as JSON, an answer as yes or no, a
+    /// command by how it exited, a job by its id (the server adds its status and result), a loop's
+    /// own bookkeeping by where it is.
+    pub fn shown_value(value: &rookrt_core::Value) -> String {
+        match value {
+            rookrt_core::Value::Text { text } => serde_json::to_string(text).unwrap_or_default(),
+            rookrt_core::Value::List { list_items } => {
+                serde_json::to_string(list_items).unwrap_or_default()
+            }
+            rookrt_core::Value::Answer { yes } => rookrt_core::Value::yes_or_no(*yes).to_string(),
+            rookrt_core::Value::Command { ok, code, .. } => {
+                format!("{}, exit {code}", if *ok { "ok" } else { "failed" })
+            }
+            rookrt_core::Value::Job { job } => format!("job {job}"),
+            rookrt_core::Value::Cursor { list_items, next } => {
+                format!("item {next} of {}", list_items.len())
+            }
+            rookrt_core::Value::Counter { count } => format!("round {count}"),
+        }
+    }
+}
+
 /// What `variables` gives.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariablesBody {
