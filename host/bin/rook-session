@@ -1,0 +1,702 @@
+#!/bin/sh
+# [rook] rook-session — ship a code agent's session transcript to a
+# roost server as it is written.
+#
+#   rook-session connect <host> <port> --token <t> [--tls] [--insecure] [--no-email]
+#   rook-session disconnect
+#   rook-session status
+#   rook-session upload <claude|codex>    hook entry point; payload on stdin
+#   rook-session flush                    retry whatever is behind
+#
+# The server, not this script, is the authority on how much of a
+# transcript has already been stored: every flush asks it for the stored
+# length and the digest of the stored leading bytes, then sends only what
+# follows. That means a corrupt local cursor, two machines uploading the
+# same session, a transcript rewritten rather than appended to, and a
+# flush that died halfway all heal by themselves on the next event.
+#
+# The local ledger is only a hint about what is worth retrying, so losing
+# it costs one catch-up, not any data.
+
+set -u
+
+ROOK_CONNECT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json"
+ROOK_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rook"
+ROOK_LEDGER="$ROOK_STATE_DIR/sessions.tsv"
+ROOK_LOCK_DIR="$ROOK_STATE_DIR/locks"
+ROOK_LOG="$ROOK_STATE_DIR/upload.log"
+ROOK_SELF="$HOME/.local/bin/rook-session"
+ROOK_CLIENT="$HOME/.local/bin/rook-client"
+ROOK_PREFIX_BYTES=4096
+# The most bytes one write sends, well under the server's body limit.
+ROOK_CHUNK_BYTES="${ROOK_CHUNK_BYTES:-$((16 * 1024 * 1024))}"
+ROOK_FLUSH_MAX=20
+ROOK_LOG_MAX_LINES=2000
+ROOK_HTTP_TIMEOUT=60
+ROOK_LOCK_STALE_MINUTES=10
+ROOK_ADOPT_WINDOW_MINUTES=240
+ROOK_ADOPT_MAX=50
+
+# The log is opened by redirection in several places, and a redirection
+# that cannot be opened makes the command it is attached to fail without
+# running — which on a machine where this directory does not exist yet
+# turned every server request into a bogus "http 0". Settle it once, here,
+# and fall back to discarding rather than failing.
+if mkdir -p "$ROOK_STATE_DIR" 2>/dev/null && : >> "$ROOK_LOG" 2>/dev/null; then
+  :
+else
+  ROOK_LOG=/dev/null
+fi
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  rook-session connect <host> <port> --token <token> [--tls] [--insecure] [--no-email]
+  rook-session disconnect
+  rook-session status
+  rook-session flush
+  rook-session adopt [--all | --since-minutes <n>]
+  rook-session upload <claude|codex>     hook entry point; payload on stdin
+EOF
+  exit 1
+}
+
+log() {
+  mkdir -p "$ROOK_STATE_DIR" 2>/dev/null || return 0
+  printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$ROOK_LOG" 2>/dev/null || true
+}
+
+# ─── read one scalar out of a JSON file ───────────────────────────────
+# Agent hook payloads and the agents' own config are the only JSON this
+# script reads, and it only ever needs single scalars out of them, so jq
+# is preferred, python3 is next, and a grep over the raw text is the last
+# resort for machines that have neither.
+json_get() {
+  # json_get <file> <dotted.path>
+  _jf="$1"
+  _jp="$2"
+  [ -f "$_jf" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg p "$_jp" '
+      try (getpath($p | split(".")) | select(. != null) | tostring) catch empty
+    ' "$_jf" 2>/dev/null
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    ROOK_JSON_PATH="$_jp" python3 -I -c '
+import json, os, sys
+value = json.load(open(sys.argv[1]))
+for key in os.environ["ROOK_JSON_PATH"].split("."):
+    if not isinstance(value, dict):
+        raise SystemExit(0)
+    value = value.get(key)
+if value is None or isinstance(value, (dict, list)):
+    raise SystemExit(0)
+sys.stdout.write(str(value))
+' "$_jf" 2>/dev/null
+    return 0
+  fi
+  _jk="${_jp##*.}"
+  tr -d '\n' < "$_jf" |
+    grep -o "\"$_jk\"[[:space:]]*:[[:space:]]*\(\"[^\"]*\"\|-\{0,1\}[0-9][0-9]*\|true\|false\)" |
+    head -1 |
+    sed -e "s/^\"$_jk\"[[:space:]]*:[[:space:]]*//" -e 's/^"//' -e 's/"$//'
+}
+
+json_escape() {
+  # json_escape <text> — enough for the paths, branches and ids we send
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g'
+}
+
+json_field() {
+  # json_field <name> <value> — a JSON string member, or null when empty
+  if [ -z "$2" ]; then
+    printf '"%s":null' "$1"
+  else
+    printf '"%s":"%s"' "$1" "$(json_escape "$2")"
+  fi
+}
+
+json_bool() {
+  # json_bool <text> <default-1-or-0> — jq writes true/false, python3 True/False
+  case "$1" in
+    true|True|1)   printf '1' ;;
+    false|False|0) printf '0' ;;
+    *)             printf '%s' "$2" ;;
+  esac
+}
+
+file_mtime() {
+  stat -f '%m' "$1" 2>/dev/null || stat -c '%Y' "$1" 2>/dev/null
+}
+
+file_size() {
+  [ -f "$1" ] || { printf '0'; return 0; }
+  wc -c < "$1" | tr -d ' '
+}
+
+sha256_prefix() {
+  # sha256_prefix <file> <bytes>
+  # The byte count is the caller's business: the server hashes the first
+  # 4096 bytes of what it holds, which for a transcript shorter than that
+  # is the whole stored file. Hashing more of the local copy than the
+  # server hashed of its own would differ on every append and read as a
+  # rewritten transcript.
+  [ -f "$1" ] || return 0
+  if command -v shasum >/dev/null 2>&1; then
+    head -c "$2" "$1" | shasum -a 256 | cut -d' ' -f1
+  elif command -v sha256sum >/dev/null 2>&1; then
+    head -c "$2" "$1" | sha256sum | cut -d' ' -f1
+  fi
+}
+
+# ─── connection state ─────────────────────────────────────────────────
+load_connection() {
+  [ -f "$ROOK_CONNECT_FILE" ] || return 1
+  ROOK_BASE_URL="$(json_get "$ROOK_CONNECT_FILE" base_url)"
+  ROOK_TOKEN="$(json_get "$ROOK_CONNECT_FILE" token)"
+  ROOK_INSECURE="$(json_bool "$(json_get "$ROOK_CONNECT_FILE" insecure)" 0)"
+  ROOK_SEND_EMAIL="$(json_bool "$(json_get "$ROOK_CONNECT_FILE" send_email)" 1)"
+  [ -n "$ROOK_BASE_URL" ] && [ -n "$ROOK_TOKEN" ]
+}
+
+api() {
+  # api <method> <path> [body-file] — sets ROOK_STATUS and ROOK_RESPONSE
+  _am="$1"
+  _ap="$2"
+  _ab="${3:-}"
+  ROOK_RESPONSE="$ROOK_WORK/response.json"
+  set -- -sS -X "$_am" \
+    -H "Authorization: Bearer $ROOK_TOKEN" \
+    -o "$ROOK_RESPONSE" -w '%{http_code}' \
+    --max-time "$ROOK_HTTP_TIMEOUT"
+  [ "$ROOK_INSECURE" = 1 ] && set -- "$@" -k
+  if [ -n "$_ab" ]; then
+    # A temp file, not a pipe: piping makes curl send a chunked body with
+    # no Content-Length, which the server refuses.
+    set -- "$@" --data-binary "@$_ab" -H 'Content-Type: application/octet-stream'
+  fi
+  ROOK_STATUS="$(curl "$@" "$ROOK_BASE_URL$_ap" 2>>"$ROOK_LOG")" || ROOK_STATUS=0
+  [ "$ROOK_STATUS" -ge 200 ] 2>/dev/null && [ "$ROOK_STATUS" -lt 300 ]
+}
+
+# ─── the agent's logged-in account ────────────────────────────────────
+# Only codex records the account in the transcript itself; Claude Code's
+# transcript carries no identity at all, so its account is read out of
+# the CLI's own config next to it.
+account_json() {
+  # account_json <agent> <transcript>
+  _acct_uuid=""
+  _acct_email=""
+  _acct_label=""
+  case "$1" in
+    claude)
+      for _cfg in "${CLAUDE_CONFIG_DIR:-}/.claude.json" "$HOME/.claude.json"; do
+        [ -f "$_cfg" ] || continue
+        _acct_uuid="$(json_get "$_cfg" oauthAccount.accountUuid)"
+        _acct_email="$(json_get "$_cfg" oauthAccount.emailAddress)"
+        _acct_label="$(json_get "$_cfg" oauthAccount.organizationUuid)"
+        [ -n "$_acct_uuid" ] && break
+      done
+      ;;
+    codex)
+      head -1 "$2" > "$ROOK_WORK/first-line.json" 2>/dev/null || true
+      _acct_uuid="$(json_get "$ROOK_WORK/first-line.json" payload.creator_account_id)"
+      _acct_label="$(json_get "$ROOK_WORK/first-line.json" payload.creator_user_id)"
+      ;;
+  esac
+  [ "$ROOK_SEND_EMAIL" = 1 ] || _acct_email=""
+  printf '{%s,%s,%s}' \
+    "$(json_field uuid "$_acct_uuid")" \
+    "$(json_field email "$_acct_email")" \
+    "$(json_field label "$_acct_label")"
+}
+
+# ─── the machine this session ran on ──────────────────────────────────
+# Recorded so that a session can be traced back to the box it happened on
+# — the same agent account is usually logged in on several of them.
+machine_json() {
+  _mc_host="$(hostname 2>/dev/null)"
+  _mc_fqdn="$(hostname -f 2>/dev/null)" || _mc_fqdn=""
+  printf '{%s,%s,%s,%s,%s,%s}' \
+    "$(json_field hostname "${_mc_host%%.*}")" \
+    "$(json_field fqdn "${_mc_fqdn:-$_mc_host}")" \
+    "$(json_field os "$(uname -s 2>/dev/null)")" \
+    "$(json_field os_release "$(uname -r 2>/dev/null)")" \
+    "$(json_field arch "$(uname -m 2>/dev/null)")" \
+    "$(json_field user "$(id -un 2>/dev/null)")"
+}
+
+find_transcript() {
+  # find_transcript <agent> <session-id> — for payloads that carry no path
+  case "$1" in
+    claude)
+      ls -t "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"/*/"$2.jsonl" 2>/dev/null | head -1
+      ;;
+    codex)
+      find "${CODEX_HOME:-$HOME/.codex}/sessions" -type f -name "*$2.jsonl" 2>/dev/null |
+        head -1
+      ;;
+  esac
+}
+
+# ─── adopt sessions that are already under way ────────────────────────
+# Installing rook, or connecting it to a server, in a box where agents
+# are already running leaves those sessions with nothing on the server
+# and no reason to push: their next turn would upload them, but only once
+# you type again, and codex will not fire a hook at all until its new
+# config is trusted. Adopting walks the transcripts the agents have been
+# writing and pushes them straight away.
+#
+# Liveness is judged by how recently a transcript was written, because
+# neither agent offers anything better: there is no reliable way to map a
+# running process back to its session id. A session idle since this
+# morning is still a session you have open, hence a window of hours
+# rather than minutes. A session that just ended is picked up too, which
+# is the behaviour you want anyway.
+adopt_scan() {
+  # adopt_scan <agent> — newest transcripts first, one path per line
+  case "$1" in
+    claude)
+      _as_root="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+      _as_name='*.jsonl'
+      ;;
+    codex)
+      _as_root="${CODEX_HOME:-$HOME/.codex}/sessions"
+      _as_name='rollout-*.jsonl'
+      ;;
+    *) return 0 ;;
+  esac
+  [ -d "$_as_root" ] || return 0
+  if [ "$ROOK_ADOPT_WINDOW" = all ]; then
+    find "$_as_root" -type f -name "$_as_name" 2>/dev/null
+  else
+    find "$_as_root" -type f -name "$_as_name" -mmin "-$ROOK_ADOPT_WINDOW" 2>/dev/null
+  fi > "$ROOK_WORK/adopt-paths"
+  while IFS= read -r _as_path; do
+    [ -n "$_as_path" ] || continue
+    printf '%s\t%s\n' "$(file_mtime "$_as_path")" "$_as_path"
+  done < "$ROOK_WORK/adopt-paths" |
+    sort -rn |
+    head -n "$ROOK_ADOPT_MAX" |
+    cut -f2-
+}
+
+adopt_session_id() {
+  # adopt_session_id <agent> <transcript>
+  _ai_base="$(basename "$2" .jsonl)"
+  case "$1" in
+    claude) printf '%s' "$_ai_base" ;;
+    codex)
+      printf '%s' "$_ai_base" |
+        sed -n 's/^rollout-.*-\([0-9a-fA-F]\{8\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{12\}\)$/\1/p'
+      ;;
+  esac
+}
+
+transcript_cwd() {
+  # transcript_cwd <transcript> — both agents write it into their own lines
+  head -n 50 "$1" 2>/dev/null |
+    grep -m1 -o '"cwd":"[^"]*"' |
+    sed -e 's/^"cwd":"//' -e 's/"$//'
+}
+
+ledger_size_of() {
+  # ledger_size_of <session-id>
+  [ -f "$ROOK_LEDGER" ] || return 0
+  awk -F'\t' -v id="$1" '$2 == id { print $4; exit }' "$ROOK_LEDGER"
+}
+
+adopt_backlog() {
+  ROOK_ADOPT_UPLOADED=0
+  for _ab_agent in claude codex; do
+    adopt_scan "$_ab_agent" > "$ROOK_WORK/adopt-$_ab_agent"
+    while IFS= read -r _ab_file; do
+      [ -n "$_ab_file" ] && [ -f "$_ab_file" ] || continue
+      if [ -x "$ROOK_CLIENT" ] && ! "$ROOK_CLIENT" event reports "$_ab_agent" --transcript "$_ab_file" >/dev/null 2>&1; then
+        continue
+      fi
+      _ab_id="$(adopt_session_id "$_ab_agent" "$_ab_file")"
+      [ -n "$_ab_id" ] || continue
+      # Already up to date as far as we know; the hooks have it from here.
+      [ "$(ledger_size_of "$_ab_id")" = "$(file_size "$_ab_file")" ] && continue
+      with_session_lock "$_ab_id" || continue
+      if upload_session "$_ab_agent" "$_ab_id" "$_ab_file" \
+           "$(transcript_cwd "$_ab_file")" ""; then
+        ROOK_ADOPT_UPLOADED=$((ROOK_ADOPT_UPLOADED + 1))
+      fi
+      release_session_lock "$_ab_id"
+    done < "$ROOK_WORK/adopt-$_ab_agent"
+  done
+  log "adopted $ROOK_ADOPT_UPLOADED session(s)"
+}
+
+cmd_adopt() {
+  ROOK_ADOPT_WINDOW="$ROOK_ADOPT_WINDOW_MINUTES"
+  _ad_quiet=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all)           ROOK_ADOPT_WINDOW=all; shift ;;
+      --since-minutes) ROOK_ADOPT_WINDOW="${2:-}"; shift 2 ;;
+      --quiet)         _ad_quiet=1; shift ;;
+      *) printf 'rook-session: unknown flag %s\n' "$1" >&2; usage ;;
+    esac
+  done
+  case "$ROOK_ADOPT_WINDOW" in
+    all) ;;
+    ''|*[!0-9]*) printf 'rook-session: --since-minutes takes a number\n' >&2; exit 1 ;;
+  esac
+  open_work_dir || exit 0
+  # Not connected: there is nothing to upload to, and nothing to say.
+  load_connection || exit 0
+  adopt_backlog
+  trim_log
+  [ "$_ad_quiet" -eq 1 ] || printf 'Pushed %s session(s).\n' "$ROOK_ADOPT_UPLOADED"
+  exit 0
+}
+
+# ─── the ledger of what might still be behind ─────────────────────────
+ledger_record() {
+  # ledger_record <agent> <session-id> <transcript> <uploaded-bytes> <cwd>
+  mkdir -p "$ROOK_STATE_DIR" 2>/dev/null || return 0
+  _lt="$ROOK_WORK/ledger.tsv"
+  if [ -f "$ROOK_LEDGER" ]; then
+    awk -F'\t' -v id="$2" '$2 != id' "$ROOK_LEDGER" > "$_lt" 2>/dev/null || : > "$_lt"
+  else
+    : > "$_lt"
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" >> "$_lt"
+  mv "$_lt" "$ROOK_LEDGER" 2>/dev/null || true
+}
+
+ledger_forget() {
+  # ledger_forget <session-id>
+  [ -f "$ROOK_LEDGER" ] || return 0
+  _lt="$ROOK_WORK/ledger.tsv"
+  awk -F'\t' -v id="$1" '$2 != id' "$ROOK_LEDGER" > "$_lt" 2>/dev/null || return 0
+  mv "$_lt" "$ROOK_LEDGER" 2>/dev/null || true
+}
+
+# ─── push one session's new bytes ─────────────────────────────────────
+upload_session() {
+  # upload_session <agent> <session-id> <transcript> <cwd> <event>
+  _up_agent="$1"
+  _up_id="$2"
+  _up_file="$3"
+  _up_cwd="$4"
+  _up_event="$5"
+
+  [ -f "$_up_file" ] || { log "no transcript for $_up_id"; return 1; }
+
+  _up_branch="$(git -C "$_up_cwd" rev-parse --abbrev-ref HEAD 2>/dev/null)" || _up_branch=""
+  printf '{"agent":"%s",%s,%s,%s,"account":%s,"machine":%s}' \
+    "$_up_agent" \
+    "$(json_field cwd "$_up_cwd")" \
+    "$(json_field git_branch "$_up_branch")" \
+    "$(json_field transcript_path "$_up_file")" \
+    "$(account_json "$_up_agent" "$_up_file")" \
+    "$(machine_json)" \
+    > "$ROOK_WORK/begin.json"
+
+  if ! api POST "/v1/sessions/$_up_id/begin" "$ROOK_WORK/begin.json"; then
+    log "begin failed for $_up_id (status $ROOK_STATUS)"
+    return 1
+  fi
+  _up_cursor="$(json_get "$ROOK_RESPONSE" cursor)"
+  _up_remote_prefix="$(json_get "$ROOK_RESPONSE" prefix_sha256)"
+
+  if ! send_from "$_up_id" "$_up_file" "$_up_cursor" "$_up_remote_prefix"; then
+    return 1
+  fi
+
+  case "$_up_event" in
+    SessionEnd|sessionEnd|session_end)
+      api POST "/v1/sessions/$_up_id/close" "$ROOK_WORK/empty.json" || true
+      ledger_forget "$_up_id"
+      log "closed $_up_agent $_up_id"
+      return 0
+      ;;
+  esac
+  ledger_record "$_up_agent" "$_up_id" "$_up_file" "$(file_size "$_up_file")" "$_up_cwd"
+  return 0
+}
+
+send_from() {
+  # send_from <session-id> <transcript> <cursor> <remote-prefix>
+  _sf_id="$1"
+  _sf_file="$2"
+  _sf_cursor="$3"
+  _sf_remote_prefix="$4"
+  case "$_sf_cursor" in ''|*[!0-9]*) _sf_cursor=0 ;; esac
+  _sf_size="$(file_size "$_sf_file")"
+  _sf_reset=0
+
+  # The transcript is supposed to only ever grow. When the stored prefix
+  # no longer matches, or the local file is shorter than what is stored,
+  # it was rewritten instead, and the whole thing goes up again.
+  if [ "$_sf_cursor" -gt 0 ] 2>/dev/null; then
+    if [ "$_sf_size" -lt "$_sf_cursor" ]; then
+      _sf_reset=1
+    else
+      _sf_hashed="$ROOK_PREFIX_BYTES"
+      [ "$_sf_cursor" -lt "$_sf_hashed" ] && _sf_hashed="$_sf_cursor"
+      if [ -n "$_sf_remote_prefix" ] &&
+         [ "$_sf_remote_prefix" != "$(sha256_prefix "$_sf_file" "$_sf_hashed")" ]; then
+        _sf_reset=1
+      fi
+    fi
+  fi
+  [ "$_sf_reset" -eq 1 ] && _sf_cursor=0
+
+  if [ "$_sf_size" -eq "$_sf_cursor" ] && [ "$_sf_reset" -eq 0 ]; then
+    return 0
+  fi
+
+  # The rest goes up a chunk at a time, as the server refuses a body past
+  # its limit and a long session's transcript outgrows it. A conflict means
+  # something else moved the cursor between the begin and the write; the
+  # server hands back the offset to resume from, and one retry is enough.
+  _sf_reset_query=""
+  [ "$_sf_reset" -eq 1 ] && _sf_reset_query="&reset=1"
+  _sf_conflicts=0
+  while [ "$_sf_cursor" -lt "$_sf_size" ] || [ -n "$_sf_reset_query" ]; do
+    tail -c "+$((_sf_cursor + 1))" "$_sf_file" 2>/dev/null \
+      | head -c "$ROOK_CHUNK_BYTES" > "$ROOK_WORK/chunk" || return 1
+    _sf_sent="$(file_size "$ROOK_WORK/chunk")"
+    if api PUT "/v1/sessions/$_sf_id/data?offset=$_sf_cursor$_sf_reset_query" "$ROOK_WORK/chunk"; then
+      log "sent $_sf_sent bytes of $_sf_id from $_sf_cursor"
+      _sf_cursor=$((_sf_cursor + _sf_sent))
+      _sf_reset_query=""
+      [ "$_sf_sent" -gt 0 ] || return 0
+      continue
+    fi
+    if [ "$ROOK_STATUS" = "409" ] && [ "$_sf_conflicts" -eq 0 ]; then
+      _sf_conflicts=1
+      _sf_cursor="$(json_get "$ROOK_RESPONSE" cursor)"
+      case "$_sf_cursor" in ''|*[!0-9]*) log "data failed for $_sf_id (no cursor in the conflict)"; return 1 ;; esac
+      log "cursor conflict on $_sf_id, resuming from $_sf_cursor"
+      continue
+    fi
+    log "data failed for $_sf_id (status $ROOK_STATUS)"
+    return 1
+  done
+  return 0
+}
+
+# ─── work area, held for one invocation ───────────────────────────────
+open_work_dir() {
+  ROOK_WORK="$(mktemp -d "${TMPDIR:-/tmp}/rook-session.XXXXXX")" || return 1
+  trap 'rm -rf "$ROOK_WORK"' EXIT HUP INT TERM
+  printf '{}' > "$ROOK_WORK/empty.json"
+}
+
+trim_log() {
+  [ -f "$ROOK_LOG" ] || return 0
+  _tl_lines="$(wc -l < "$ROOK_LOG" | tr -d ' ')"
+  [ "$_tl_lines" -le "$ROOK_LOG_MAX_LINES" ] 2>/dev/null && return 0
+  tail -n "$((ROOK_LOG_MAX_LINES / 2))" "$ROOK_LOG" > "$ROOK_WORK/log" 2>/dev/null || return 0
+  mv "$ROOK_WORK/log" "$ROOK_LOG" 2>/dev/null || true
+}
+
+# ─── commands ─────────────────────────────────────────────────────────
+cmd_connect() {
+  [ $# -ge 2 ] || usage
+  _host="$1"
+  _port="$2"
+  shift 2
+  _token=""
+  _scheme="http"
+  _insecure=false
+  _send_email=true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --token)    _token="${2:-}"; shift 2 ;;
+      --tls)      _scheme="https"; shift ;;
+      --insecure) _insecure=true; _scheme="https"; shift ;;
+      --no-email) _send_email=false; shift ;;
+      *) printf 'rook-session: unknown flag %s\n' "$1" >&2; usage ;;
+    esac
+  done
+  if [ -z "$_token" ] && [ -f "$ROOK_CONNECT_FILE" ]; then
+    _token="$(json_get "$ROOK_CONNECT_FILE" token)"
+  fi
+  if [ -z "$_token" ]; then
+    printf 'rook-session: --token is required\n' >&2
+    exit 1
+  fi
+
+  _base="$_scheme://$_host:$_port"
+  _curl_flags="-fsS"
+  [ "$_insecure" = true ] && _curl_flags="-fsSk"
+  if ! curl $_curl_flags --max-time 10 "$_base/v1/healthz" >/dev/null 2>&1; then
+    printf 'rook-session: no roost answering at %s\n' "$_base" >&2
+    exit 1
+  fi
+
+  mkdir -p "$(dirname "$ROOK_CONNECT_FILE")"
+  umask 077
+  printf '{\n  "base_url": "%s",\n  "token": "%s",\n  "insecure": %s,\n  "send_email": %s\n}\n' \
+    "$(json_escape "$_base")" "$(json_escape "$_token")" "$_insecure" "$_send_email" \
+    > "$ROOK_CONNECT_FILE"
+  chmod 600 "$ROOK_CONNECT_FILE"
+  printf 'Connected to %s\n' "$_base"
+  "$HOME/.local/bin/rook-hooks" install >/dev/null 2>&1 ||
+    printf 'rook-session: could not install the upload hooks\n' >&2
+  rook_warn_codex_trust
+  # Sessions already under way have nothing on the server and no reason to
+  # push until you next type, so push them now.
+  ROOK_ADOPT_WINDOW="$ROOK_ADOPT_WINDOW_MINUTES"
+  open_work_dir || exit 0
+  load_connection || exit 0
+  adopt_backlog
+  printf 'Pushed %s session(s) already under way; the rest follow each turn.\n' \
+    "$ROOK_ADOPT_UPLOADED"
+  exit 0
+}
+
+rook_warn_codex_trust() {
+  # codex hashes hooks.json into the trust it persists, so any change to
+  # that file leaves its hooks disabled until they are trusted again.
+  command -v codex >/dev/null 2>&1 || return 0
+  printf 'codex: run /hooks and trust them again, or codex tabs will not upload.\n'
+}
+
+cmd_disconnect() {
+  if [ -f "$ROOK_CONNECT_FILE" ]; then
+    rm -f "$ROOK_CONNECT_FILE"
+    printf 'Disconnected.\n'
+  else
+    printf 'Not connected.\n'
+  fi
+  "$HOME/.local/bin/rook-hooks" install >/dev/null 2>&1 || true
+  rook_warn_codex_trust
+  exit 0
+}
+
+cmd_status() {
+  if ! load_connection; then
+    printf 'Not connected. Run: rook connect <host> <port> --token <token>\n'
+    exit 0
+  fi
+  printf 'server:  %s\n' "$ROOK_BASE_URL"
+  if curl -fsSk --max-time 10 "$ROOK_BASE_URL/v1/healthz" >/dev/null 2>&1; then
+    printf 'health:  reachable\n'
+  else
+    printf 'health:  UNREACHABLE\n'
+  fi
+  if [ -f "$ROOK_LEDGER" ]; then
+    printf 'tracked: %s session(s)\n' "$(wc -l < "$ROOK_LEDGER" | tr -d ' ')"
+  else
+    printf 'tracked: 0 session(s)\n'
+  fi
+  printf 'log:     %s\n' "$ROOK_LOG"
+  exit 0
+}
+
+cmd_upload() {
+  # The hook entry point. Everything here must be cheap and must never
+  # fail the agent, so stdin is drained to a file and the real work is
+  # handed to a detached copy of this script.
+  _agent="${1:-}"
+  case "$_agent" in claude|codex) ;; *) exit 0 ;; esac
+  [ -f "$ROOK_CONNECT_FILE" ] || exit 0
+  mkdir -p "$ROOK_STATE_DIR" 2>/dev/null || exit 0
+  _payload="$(mktemp "$ROOK_STATE_DIR/payload.XXXXXX")" || exit 0
+  cat > "$_payload" 2>/dev/null || true
+  _self="$ROOK_SELF"
+  [ -x "$_self" ] || _self="$0"
+  nohup "$_self" run-upload "$_agent" "$_payload" >/dev/null 2>&1 &
+  exit 0
+}
+
+cmd_run_upload() {
+  [ $# -eq 2 ] || exit 0
+  _agent="$1"
+  _payload="$2"
+  # A session another program started for itself, as Raft's agents, is no agent of the user's.
+  if [ -x "$ROOK_CLIENT" ] && ! "$ROOK_CLIENT" event reports "$_agent" >/dev/null 2>&1; then
+    rm -f "$_payload"
+    exit 0
+  fi
+  open_work_dir || exit 0
+  trap 'rm -rf "$ROOK_WORK"; rm -f "$_payload"' EXIT HUP INT TERM
+  load_connection || exit 0
+
+  _session_id="$(json_get "$_payload" session_id)"
+  [ -n "$_session_id" ] || exit 0
+  _event="$(json_get "$_payload" hook_event_name)"
+  _cwd="$(json_get "$_payload" cwd)"
+  _transcript="$(json_get "$_payload" transcript_path)"
+  if [ -z "$_transcript" ] || [ ! -f "$_transcript" ]; then
+    _transcript="$(find_transcript "$_agent" "$_session_id")"
+  fi
+
+  if with_session_lock "$_session_id"; then
+    upload_session "$_agent" "$_session_id" "$_transcript" "$_cwd" "$_event" || true
+    release_session_lock "$_session_id"
+  fi
+
+  case "$_event" in
+    SessionStart|sessionStart|session_start) flush_backlog ;;
+  esac
+  trim_log
+  exit 0
+}
+
+with_session_lock() {
+  mkdir -p "$ROOK_LOCK_DIR" 2>/dev/null || return 1
+  mkdir "$ROOK_LOCK_DIR/$1" 2>/dev/null && return 0
+  # An uploader killed mid-flight leaves its lock behind, and the session
+  # would then never upload again. Anything this old is not a live flush.
+  if [ -n "$(find "$ROOK_LOCK_DIR/$1" -maxdepth 0 -mmin "+$ROOK_LOCK_STALE_MINUTES" 2>/dev/null)" ]; then
+    rmdir "$ROOK_LOCK_DIR/$1" 2>/dev/null || return 1
+    mkdir "$ROOK_LOCK_DIR/$1" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+release_session_lock() {
+  rmdir "$ROOK_LOCK_DIR/$1" 2>/dev/null || true
+}
+
+# ─── catch up on whatever is behind ───────────────────────────────────
+# A flush that died with the machine, an agent killed mid-turn, or a
+# server that was down all leave a session short on the server. Nothing
+# is lost — the local transcript is still the whole truth — so the next
+# SessionStart walks the ledger and pushes the difference.
+flush_backlog() {
+  [ -f "$ROOK_LEDGER" ] || return 0
+  _fb_pending="$ROOK_WORK/pending.tsv"
+  tail -n "$ROOK_FLUSH_MAX" "$ROOK_LEDGER" > "$_fb_pending" 2>/dev/null || return 0
+  while IFS='	' read -r _fb_agent _fb_id _fb_file _fb_sent _fb_cwd; do
+    [ -n "${_fb_id:-}" ] || continue
+    [ -f "${_fb_file:-}" ] || continue
+    [ "$(file_size "$_fb_file")" = "${_fb_sent:-0}" ] && continue
+    with_session_lock "$_fb_id" || continue
+    upload_session "$_fb_agent" "$_fb_id" "$_fb_file" "${_fb_cwd:-}" "" || true
+    release_session_lock "$_fb_id"
+  done < "$_fb_pending"
+}
+
+cmd_flush() {
+  open_work_dir || exit 0
+  load_connection || exit 0
+  flush_backlog
+  trim_log
+  exit 0
+}
+
+[ $# -ge 1 ] || usage
+CMD="$1"
+shift
+case "$CMD" in
+  connect)     cmd_connect "$@" ;;
+  disconnect)  cmd_disconnect ;;
+  status)      cmd_status ;;
+  upload)      cmd_upload "$@" ;;
+  run-upload)  cmd_run_upload "$@" ;;
+  adopt)       cmd_adopt "$@" ;;
+  flush)       cmd_flush ;;
+  -h|--help)   usage ;;
+  *)           usage ;;
+esac

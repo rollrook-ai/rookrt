@@ -1,0 +1,1861 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
+from websockets.sync.client import ClientConnection, connect
+
+ROOK_CLIENT_LOADER = importlib.machinery.SourceFileLoader(
+    "rook_client",
+    str(Path(__file__).resolve().parent / "rook-client"),
+)
+ROOK_CLIENT_SPEC = importlib.util.spec_from_loader("rook_client", ROOK_CLIENT_LOADER)
+rook_client = importlib.util.module_from_spec(ROOK_CLIENT_SPEC)
+ROOK_CLIENT_LOADER.exec_module(rook_client)
+
+
+class RookLinkError(rook_client.RookClientError):
+    """A failure on the link, or in reaching an agent's pane."""
+
+
+class PaneTyper:
+    """Types text into an agent's tmux pane as one paste followed by Enter, as a person would."""
+
+    TYPER_TIMEOUT_SECONDS = 5
+    TYPER_SETTLE_SECONDS = 0.3
+    TYPER_SHELLS = frozenset({"bash", "zsh", "sh", "dash", "fish", "ksh", "tcsh", "csh"})
+    TYPER_WINDOW_NAME = "rook"
+    TYPER_FALLBACK_SHELL = "/bin/sh"
+    TYPER_PRESENCE_RUNNING = "running"
+    TYPER_PRESENCE_EXITED = "exited"
+    TYPER_PRESENCE_DEAD = "dead"
+    TYPER_PRESENCE_GONE = "gone"
+
+    def press(self, agent_pane: "rook_client.AgentPane", key: str) -> None:
+        """Press one key in a pane, as tmux names it (`Escape`, `1`).
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        self._tmux(agent_pane, ["display-message", "-p", "-t", agent_pane.pane, "#{pane_id}"])
+        self._tmux(agent_pane, ["send-keys", "-t", agent_pane.pane, key])
+
+    def open_window(
+        self,
+        tmux_socket: str | None,
+        cwd: str,
+        command: str,
+        session_name: str = "",
+        window_name: str = "",
+    ) -> str:
+        """Open a window in a tmux server, starting one if none runs, that runs a command in the user's login
+        shell and then stays at that shell's prompt.
+
+        Args:
+            tmux_socket: the server's socket, or None for the default one
+            cwd: the directory the window starts in
+            command: the shell command to run
+            session_name: the tmux session to open it in, made when the server has none by that name; empty
+                for the server's current one, else one named `rook`
+            window_name: the window's name; empty for `rook`
+
+        Returns:
+            the new window's pane id
+
+        Raises:
+            RookLinkError: if tmux cannot open the window
+        """
+        shell = pwd.getpwuid(os.getuid()).pw_shell or self.TYPER_FALLBACK_SHELL
+        marked_command = f"export {rook_client.RookConfig.CONFIG_SESSION_ENV}=1; {command}; exec {shlex.quote(shell)} -l"
+        shell_command = f"{shlex.quote(shell)} -lc {shlex.quote(marked_command)}"
+        list_socket = ["-S", tmux_socket] if tmux_socket else []
+        list_format = ["-P", "-F", "#{pane_id}"]
+        list_target = ["-t", f"{session_name}:"] if session_name else []
+        window = window_name or self.TYPER_WINDOW_NAME
+        try:
+            pane = self._run([*list_socket, "new-window", "-d", *list_target, "-c", cwd, "-n", window, *list_format, shell_command])
+        except RookLinkError:
+            pane = self._run([
+                "-u",
+                *list_socket,
+                "new-session",
+                "-d",
+                "-c",
+                cwd,
+                "-s",
+                session_name or self.TYPER_WINDOW_NAME,
+                "-n",
+                window,
+                *list_format,
+                shell_command,
+            ])
+        self._run([*list_socket, "set-option", "-w", "-t", pane.strip(), rook_client.RookConfig.CONFIG_SESSION_MARK, "1"])
+        return pane.strip()
+
+    def screen(self, agent_pane: "rook_client.AgentPane") -> str:
+        """What a pane shows now, as text.
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        return self._tmux(agent_pane, ["capture-pane", "-p", "-t", agent_pane.pane])
+
+    def current_path(self, agent_pane: "rook_client.AgentPane") -> str:
+        """The directory a pane's program works in.
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        return self._tmux(agent_pane, ["display-message", "-p", "-t", agent_pane.pane, "#{pane_current_path}"]).strip()
+
+    def runs_agent(self, agent_pane: "rook_client.AgentPane") -> bool:
+        """Whether the pane is still there and its harness still runs in it, anywhere under the pane's shell.
+
+        Args:
+            agent_pane: where the agent started
+
+        Returns:
+            False when the pane is gone or dead, or nothing under it runs the harness
+        """
+        return self.agent_presence(agent_pane) == self.TYPER_PRESENCE_RUNNING
+
+    def agent_presence(self, agent_pane: "rook_client.AgentPane") -> str:
+        """How an agent's pane stands: its harness still running under the pane's shell, exited back to the
+        shell, the pane dead, or gone. The pane's current command does not tell: a session rook starts runs
+        in its shell's process group, which tmux names after the shell.
+
+        Args:
+            agent_pane: where the agent started
+
+        Returns:
+            one of the `TYPER_PRESENCE_*` values
+        """
+        try:
+            pane_pid = self._tmux(
+                agent_pane,
+                ["display-message", "-p", "-t", agent_pane.pane, "#{?pane_dead,dead,#{pane_pid}}"],
+            ).strip()
+        except RookLinkError:
+            return self.TYPER_PRESENCE_GONE
+        if pane_pid == "dead":
+            return self.TYPER_PRESENCE_DEAD
+        if not pane_pid.isdigit():
+            return self.TYPER_PRESENCE_GONE
+        if self.is_running_under(int(pane_pid), agent_pane.harness):
+            return self.TYPER_PRESENCE_RUNNING
+        return self.TYPER_PRESENCE_EXITED
+
+    @staticmethod
+    def is_running_under(root_pid: int, harness: str) -> bool:
+        """Whether a process or one of its descendants runs a harness, as its program or a script it runs.
+
+        Args:
+            root_pid: the process at the top
+            harness: `claude` or `codex`
+
+        Returns:
+            True when one of them runs it
+        """
+        try:
+            listing = subprocess.run(
+                ["ps", "-Ao", "pid=,ppid=,args="],
+                capture_output=True,
+                text=True,
+                timeout=PaneTyper.TYPER_TIMEOUT_SECONDS,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return True
+        map_children: dict[int, list[int]] = {}
+        map_args: dict[int, list[str]] = {}
+        for line in listing.splitlines():
+            list_fields = line.split(None, 2)
+            if len(list_fields) < 3 or not list_fields[0].isdigit() or not list_fields[1].isdigit():
+                continue
+            pid = int(list_fields[0])
+            map_children.setdefault(int(list_fields[1]), []).append(pid)
+            map_args[pid] = list_fields[2].split()[:2]
+        list_pending = [root_pid]
+        set_seen: set[int] = set()
+        while list_pending:
+            pid = list_pending.pop()
+            if pid in set_seen:
+                continue
+            set_seen.add(pid)
+            if any(os.path.basename(word).lstrip("-") == harness for word in map_args.get(pid, [])):
+                return True
+            list_pending.extend(map_children.get(pid, []))
+        return False
+
+    def type(self, agent_pane: "rook_client.AgentPane", buffer_name: str, text: str) -> None:
+        """Paste text into a pane and submit it.
+
+        Args:
+            agent_pane: where the agent runs
+            buffer_name: a tmux paste buffer name of its own
+            text: what to type
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        self._tmux(agent_pane, ["display-message", "-p", "-t", agent_pane.pane, "#{pane_id}"])
+        self._tmux(agent_pane, ["load-buffer", "-b", buffer_name, "-"], text)
+        self._tmux(agent_pane, ["paste-buffer", "-p", "-d", "-b", buffer_name, "-t", agent_pane.pane])
+        time.sleep(self.TYPER_SETTLE_SECONDS)
+        self._tmux(agent_pane, ["send-keys", "-t", agent_pane.pane, "Enter"])
+
+    def _tmux(self, agent_pane: "rook_client.AgentPane", list_arguments: list[str], text: str | None = None) -> str:
+        list_socket = ["-S", agent_pane.tmux_socket] if agent_pane.tmux_socket else []
+        return self._run([*list_socket, *list_arguments], text)
+
+    def _run(self, list_arguments: list[str], text: str | None = None) -> str:
+        try:
+            completed = subprocess.run(
+                ["tmux", *list_arguments],
+                input=text,
+                capture_output=True,
+                text=True,
+                timeout=self.TYPER_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RookLinkError(f"tmux failed: {err}") from err
+        if completed.returncode != 0:
+            raise RookLinkError(f"tmux {list_arguments[0]}: {completed.stderr.strip() or 'failed'}")
+        return completed.stdout
+
+
+class CodeAgentAccounts:
+    """The code agent accounts on this machine, as roost shows them: Claude Code's own and each folder
+    `~/.claude-<name>` that holds a sign-in of its own, and Codex's own and each `~/.codex-<name>` likewise;
+    each with who it is signed in as, as the account's own files say, and whether its harness is installed.
+    An account's folder is the harness's configuration folder, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names
+    it."""
+
+    ACCOUNTS_CLAUDE = "claude"
+    ACCOUNTS_CODEX = "codex"
+    ACCOUNTS_CLAUDE_STATE = ".claude.json"
+    ACCOUNTS_CLAUDE_FOLDERS = ".claude-*"
+    ACCOUNTS_CODEX_HOME = ".codex"
+    ACCOUNTS_CODEX_FOLDERS = ".codex-*"
+    ACCOUNTS_CODEX_AUTH = "auth.json"
+    ACCOUNTS_CODEX_CONFIG = "config.toml"
+    """The variable naming an account's folder to its harness."""
+    ACCOUNTS_FOLDER_ENV = {ACCOUNTS_CLAUDE: "CLAUDE_CONFIG_DIR", ACCOUNTS_CODEX: "CODEX_HOME"}
+    """An account's folder as a delivery names it, for each harness."""
+    ACCOUNTS_FOLDER_PATTERN = {
+        ACCOUNTS_CLAUDE: re.compile(r"~/\.claude-[A-Za-z0-9._-]+"),
+        ACCOUNTS_CODEX: re.compile(r"~/\.codex-[A-Za-z0-9._-]+"),
+    }
+
+    @classmethod
+    def discover(cls, home: Path) -> list[dict[str, object]]:
+        """Every code agent account under a home folder.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            each account's `harness`, its `account` folder (`~/...`, empty for the harness's own), the
+            `email` it is signed in as, and whether its harness is `installed` and it is `logged_in`
+        """
+        is_claude_installed = cls._is_installed(cls.ACCOUNTS_CLAUDE, home)
+        list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed)]
+        for folder in sorted(home.glob(cls.ACCOUNTS_CLAUDE_FOLDERS)):
+            state = folder / cls.ACCOUNTS_CLAUDE_STATE
+            if folder.is_dir() and state.exists():
+                list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed))
+        is_codex_installed = cls._is_installed(cls.ACCOUNTS_CODEX, home)
+        codex_own = cls._codex_account(home / cls.ACCOUNTS_CODEX_HOME, "", is_codex_installed)
+        if is_codex_installed or codex_own["logged_in"]:
+            list_accounts.append(codex_own)
+        for folder in sorted(home.glob(cls.ACCOUNTS_CODEX_FOLDERS)):
+            if folder.is_dir() and ((folder / cls.ACCOUNTS_CODEX_AUTH).exists() or (folder / cls.ACCOUNTS_CODEX_CONFIG).exists()):
+                list_accounts.append(cls._codex_account(folder, f"~/{folder.name}", is_codex_installed))
+        return list_accounts
+
+    @classmethod
+    def folder_env(cls, harness: str, account: str) -> dict[str, str]:
+        """The variable that starts a harness as an account, by its folder.
+
+        Args:
+            harness: `claude` or `codex`
+            account: the account's folder as a delivery names it; empty for the harness's own
+
+        Returns:
+            the variable and the folder it names, or nothing for the harness's own
+
+        Raises:
+            RookLinkError: if the folder is not one of the harness's accounts
+        """
+        if not account:
+            return {}
+        pattern = cls.ACCOUNTS_FOLDER_PATTERN.get(harness)
+        if pattern is None or not pattern.fullmatch(account):
+            raise RookLinkError(f"not an account of {harness}: {account!r}")
+        return {cls.ACCOUNTS_FOLDER_ENV[harness]: os.path.expanduser(account)}
+
+    @classmethod
+    def _codex_account(cls, folder: Path, account: str, is_installed: bool) -> dict[str, object]:
+        """A Codex account from its folder: signed in when it holds its sign-in, as the email its id token
+        names."""
+        auth = folder / cls.ACCOUNTS_CODEX_AUTH
+        email = ""
+        try:
+            map_auth = json.loads(auth.read_text(encoding="utf-8")) if auth.exists() else {}
+        except (OSError, ValueError):
+            map_auth = {}
+        map_tokens = map_auth.get("tokens") if isinstance(map_auth, dict) else None
+        id_token = map_tokens.get("id_token") if isinstance(map_tokens, dict) else None
+        if isinstance(id_token, str) and id_token.count(".") == 2:
+            payload = id_token.split(".")[1]
+            try:
+                map_claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            except (ValueError, UnicodeDecodeError):
+                map_claims = {}
+            if isinstance(map_claims, dict) and isinstance(map_claims.get("email"), str):
+                email = map_claims["email"]
+        return {
+            "harness": cls.ACCOUNTS_CODEX,
+            "account": account,
+            "email": email,
+            "installed": is_installed,
+            "logged_in": auth.exists(),
+        }
+
+    @classmethod
+    def _claude_account(cls, state: Path, account: str, is_installed: bool) -> dict[str, object]:
+        email = ""
+        try:
+            map_state = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_state = {}
+        map_account = map_state.get("oauthAccount") if isinstance(map_state, dict) else None
+        if isinstance(map_account, dict) and isinstance(map_account.get("emailAddress"), str):
+            email = map_account["emailAddress"]
+        return {
+            "harness": cls.ACCOUNTS_CLAUDE,
+            "account": account,
+            "email": email,
+            "installed": is_installed,
+            "logged_in": bool(email),
+        }
+
+    @staticmethod
+    def _is_installed(harness: str, home: Path) -> bool:
+        return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
+
+
+class ClaudePrompts:
+    """Keeps Claude Code from stopping an unattended session on a panel of its own: each account on this
+    machine is marked as having turned each such panel down for good, and a panel that shows anyway is
+    closed. A session rook watches has no one at its keyboard, and a panel open in it holds back its work,
+    its subagents' reports included, until someone answers it."""
+
+    PROMPTS_STATE = ".claude.json"
+    """What each account's state file holds once each panel was turned down for good: the environment
+    setup auto mode offers after it has blocked enough actions, answered "Don't show again"."""
+    PROMPTS_DECLINED: dict[str, dict[str, object]] = {"autoModeEnvSetup": {"dismissed": True}}
+    """Text only each blocking panel shows, and the key that closes it without taking it up."""
+    PROMPTS_PANELS = (
+        ("Teach auto mode about your environment", "Escape"),
+        ("Auto mode works better when it knows your environment", "Escape"),
+    )
+    PROMPTS_SCREEN_LINES = 40
+
+    @classmethod
+    def decline_for_all(cls, home: Path) -> list[Path]:
+        """Mark every Claude Code account under a home as having turned the panels down.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            the state files changed
+        """
+        list_states = [home / cls.PROMPTS_STATE]
+        list_states += [folder / cls.PROMPTS_STATE for folder in sorted(home.glob(CodeAgentAccounts.ACCOUNTS_CLAUDE_FOLDERS))]
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if config_dir:
+            list_states.append(Path(config_dir) / cls.PROMPTS_STATE)
+        return [state for state in dict.fromkeys(list_states) if cls.decline(state)]
+
+    @classmethod
+    def decline(cls, state: Path) -> bool:
+        """Mark one account's state file as having turned the panels down, leaving the rest as it is.
+
+        Args:
+            state: the account's `.claude.json`
+
+        Returns:
+            True when it changed
+        """
+        try:
+            map_state = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(map_state, dict):
+            return False
+        is_changed = False
+        for key, map_declined in cls.PROMPTS_DECLINED.items():
+            map_current = map_state.get(key)
+            if not isinstance(map_current, dict):
+                map_current = {}
+            if all(map_current.get(field) == value for field, value in map_declined.items()):
+                continue
+            map_state[key] = {**map_current, **map_declined}
+            is_changed = True
+        if is_changed:
+            FolderTrust.replace(state, json.dumps(map_state, indent=2, ensure_ascii=False))
+        return is_changed
+
+    @classmethod
+    def close_panels(cls, typer: PaneTyper) -> list[str]:
+        """Close a blocking panel in any Claude Code session still on record as live.
+
+        Args:
+            typer: what looks into and presses keys in the panes
+
+        Returns:
+            a line for each panel closed: the session and the panel
+        """
+        directory = rook_client.RookPaths.agent_panes_dir()
+        if not directory.is_dir():
+            return []
+        list_closed: list[str] = []
+        for path in directory.iterdir():
+            if path.name.startswith("pane-"):
+                continue
+            try:
+                map_record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            session_id = str(map_record.get("session_id") or "")
+            if map_record.get("harness") != CodeAgentAccounts.ACCOUNTS_CLAUDE or rook_client.AgentStateMemo.current(session_id) is None:
+                continue
+            agent_pane = rook_client.AgentPane.of(session_id)
+            if agent_pane is None or not agent_pane.is_current():
+                continue
+            marker = cls.close_panel_in(typer, agent_pane)
+            if marker:
+                list_closed.append(f"{session_id}: {marker}")
+        return list_closed
+
+    @classmethod
+    def close_panel_in(cls, typer: PaneTyper, agent_pane: "rook_client.AgentPane") -> str:
+        """Close the blocking panel a pane shows, if it shows one.
+
+        Args:
+            typer: what looks into and presses keys in the pane
+            agent_pane: the pane
+
+        Returns:
+            the panel's marker, or empty when it shows none or the pane could not be read
+        """
+        try:
+            screen = "\n".join(typer.screen(agent_pane).splitlines()[-cls.PROMPTS_SCREEN_LINES:])
+        except RookLinkError:
+            return ""
+        for marker, key in cls.PROMPTS_PANELS:
+            if marker not in screen:
+                continue
+            try:
+                typer.press(agent_pane, key)
+            except RookLinkError:
+                return ""
+            return marker
+        return ""
+
+
+class BootClock:
+    """When this machine last started."""
+
+    @staticmethod
+    def boot_time() -> float:
+        """The machine's boot time, as a Unix time; 0 when it cannot be read.
+
+        Returns:
+            seconds since the epoch
+        """
+        try:
+            for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+        except OSError:
+            pass
+        try:
+            output = subprocess.run(
+                ["sysctl", "-n", "kern.boottime"],
+                capture_output=True,
+                text=True,
+                timeout=PaneTyper.TYPER_TIMEOUT_SECONDS,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return 0.0
+        match = re.search(r"sec\s*=\s*(\d+)", output)
+        return float(match.group(1)) if match else 0.0
+
+
+class SessionResume:
+    """Starts a session again, as the same session, in a new window of the tmux session it ran in, in its
+    directory and as its account: when the user asks, or for every session the machine's restart stopped."""
+
+    RESUME_COMMANDS = {"claude": ["claude", "--resume"], "codex": ["codex", "resume"]}
+    """What a session that was working when the machine restarted is told as it starts again."""
+    RESUME_AFTER_RESTART_PROMPT = (
+        "The machine restarted while you were working, and rook started this session again. Everything you "
+        "had running stopped with it: background jobs, servers, training and benchmark runs, monitors. Check "
+        "what was running, start again what still matters, and carry on with your task."
+    )
+    """How long a session may have gone quiet before the restart and still be started again after it."""
+    RESUME_QUIET_MAX_SECONDS = 7 * 24 * 3600
+    RESUME_MARKER = "restored-boot"
+
+    @classmethod
+    def command(cls, agent_pane: "rook_client.AgentPane", prompt: str) -> str:
+        """The shell command that starts a session again as it was, telling it a prompt if any.
+
+        Args:
+            agent_pane: the session's record
+            prompt: what it is told as it starts, or empty
+
+        Returns:
+            the command
+
+        Raises:
+            RookLinkError: if its harness cannot be started again
+        """
+        list_words = cls.RESUME_COMMANDS.get(agent_pane.harness)
+        if list_words is None:
+            raise RookLinkError(f"rook does not start {agent_pane.harness} sessions again")
+        list_parts = [f"{name}={shlex.quote(folder)}" for name, folder in sorted(agent_pane.map_account_env.items())]
+        list_parts += [*list_words, shlex.quote(agent_pane.session_id)]
+        if prompt:
+            list_parts += [DeliveryDesk.DESK_END_OF_OPTIONS, shlex.quote(prompt)]
+        return " ".join(list_parts)
+
+    @classmethod
+    def resume(cls, typer: PaneTyper, agent_pane: "rook_client.AgentPane", prompt: str) -> str:
+        """Start a session again in a new window of its tmux session, and keep the new pane as its own.
+
+        Args:
+            typer: what opens the window
+            agent_pane: the session's record
+            prompt: what it is told as it starts, or empty
+
+        Returns:
+            the new pane's id
+
+        Raises:
+            RookLinkError: if the session still runs, has no directory, or tmux cannot open the window
+        """
+        if agent_pane.is_current() and typer.runs_agent(agent_pane):
+            raise RookLinkError("the session still runs in its pane")
+        cwd = agent_pane.cwd
+        if not cwd or not os.path.isdir(cwd):
+            raise RookLinkError(f"the session's directory is gone: {cwd or 'not on record'}")
+        FolderTrust.grant(agent_pane.harness, cwd, cls._account_of(agent_pane))
+        pane = typer.open_window(
+            agent_pane.tmux_socket or None,
+            cwd,
+            cls.command(agent_pane, prompt),
+            session_name=agent_pane.tmux_session,
+            window_name=agent_pane.window_name,
+        )
+        agent_pane.pane = pane
+        agent_pane.save()
+        return pane
+
+    @classmethod
+    def restore_after_boot(cls, typer: PaneTyper) -> list[str]:
+        """Start again, once per boot, every session the machine's restart stopped: each still on record as
+        live, started before the machine did, gone quiet no longer than a week, and no longer running. One
+        that was busy is told why it starts again and to carry on. The first boot rook-link sees is only
+        noted, as it cannot tell what that boot stopped.
+
+        Args:
+            typer: what looks into the panes and opens windows
+
+        Returns:
+            a line for each session started again or that could not be
+        """
+        boot_time = BootClock.boot_time()
+        marker = rook_client.RookPaths.state_dir() / cls.RESUME_MARKER
+        if boot_time <= 0:
+            return []
+        try:
+            seen_boot_time = float(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            seen_boot_time = 0.0
+        if seen_boot_time == boot_time:
+            return []
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        if seen_boot_time <= 0:
+            marker.write_text(str(boot_time), encoding="utf-8")
+            return []
+        list_lines: list[str] = []
+        for agent_pane in rook_client.AgentPane.list_recorded():
+            state = rook_client.AgentStateMemo.current(agent_pane.session_id)
+            last_heard = max(rook_client.AgentStateMemo.changed_at(agent_pane.session_id), agent_pane.recorded_at())
+            if (
+                state is None
+                or agent_pane.recorded_at() >= boot_time
+                or boot_time - last_heard > cls.RESUME_QUIET_MAX_SECONDS
+                or not agent_pane.is_current()
+                or typer.runs_agent(agent_pane)
+            ):
+                continue
+            prompt = "" if state in DeliveryDesk.DESK_READY_STATES else cls.RESUME_AFTER_RESTART_PROMPT
+            try:
+                pane = cls.resume(typer, agent_pane, prompt)
+            except RookLinkError as err:
+                list_lines.append(f"could not start {agent_pane.session_id} again after the restart: {err.message}")
+                continue
+            list_lines.append(f"started {agent_pane.session_id} again after the restart, in pane {pane}")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(boot_time), encoding="utf-8")
+        return list_lines
+
+    @staticmethod
+    def _account_of(agent_pane: "rook_client.AgentPane") -> str:
+        """The account folder a session started with, as a spawn names it, or empty for the harness's own."""
+        name = CodeAgentAccounts.ACCOUNTS_FOLDER_ENV.get(agent_pane.harness, "")
+        folder = agent_pane.map_account_env.get(name, "")
+        if not folder:
+            return ""
+        home = str(Path.home())
+        return "~" + folder[len(home):] if folder.startswith(home + os.sep) else folder
+
+
+class SessionWatch:
+    """Notices a session that ended without saying so, its harness gone from its pane, the pane dead or
+    closed, or the pane taken by another session, and tells roost it ended and why. A session that ends as
+    it should says so through its own hook, and is not watched after."""
+
+    WATCH_REASONS = {
+        PaneTyper.TYPER_PRESENCE_EXITED: "its process exited, leaving its pane at the shell",
+        PaneTyper.TYPER_PRESENCE_DEAD: "its pane died",
+        PaneTyper.TYPER_PRESENCE_GONE: "its pane was closed",
+    }
+
+    @staticmethod
+    def ended_sessions(typer: PaneTyper) -> list[dict[str, object]]:
+        """The `ended` events of the sessions still on record as live whose agent no longer runs, each with
+        why; their state is forgotten, so each is told once.
+
+        Args:
+            typer: what looks into the panes
+
+        Returns:
+            the events to send
+        """
+        directory = rook_client.RookPaths.agent_panes_dir()
+        if not directory.is_dir():
+            return []
+        list_events: list[dict[str, object]] = []
+        for path in directory.iterdir():
+            if path.name.startswith("pane-"):
+                continue
+            try:
+                map_record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            session_id = str(map_record.get("session_id") or "")
+            if not session_id or rook_client.AgentStateMemo.current(session_id) is None:
+                continue
+            agent_pane = rook_client.AgentPane.of(session_id)
+            if agent_pane is None:
+                continue
+            if not agent_pane.is_current():
+                reason = "its pane runs another session now"
+            else:
+                reason = SessionWatch.WATCH_REASONS.get(typer.agent_presence(agent_pane), "")
+            if not reason:
+                continue
+            rook_client.AgentStateMemo.forget(session_id)
+            list_events.append({
+                "actor": {"kind": "agent", "id": session_id},
+                "verb": "ended",
+                "at": rook_client.HookEventMapper.now(),
+                "detail": {"reason": reason},
+            })
+        return list_events
+
+
+class RookSignIn:
+    """One code agent account signing in on this machine, in a terminal of its own: the page it names, the
+    one-time code to enter there or whether it waits for the code the page gives, and how it ended. As roost
+    reads a sign-in on its own machine, so both read alike."""
+
+    SIGNIN_OUTPUT_MAX_CHARS = 65536
+    SIGNIN_READ_BYTES = 4096
+    SIGNIN_HYPERLINK = re.compile(r"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)")
+    SIGNIN_ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+    SIGNIN_URL = re.compile(r"https://[^\s\x1b\x07]+")
+    SIGNIN_DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
+    SIGNIN_CODE_PROMPTS = ("paste code", "paste the code", "enter the code", "authentication code")
+    SIGNIN_COMMANDS = {"claude": ["auth", "login"], "codex": ["login", "--device-auth"]}
+
+    def __init__(self, harness: str, account: str) -> None:
+        binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
+        if not Path(binary).exists():
+            raise RookLinkError(f"{harness} is not installed on this machine")
+        map_folder = CodeAgentAccounts.folder_env(harness, account)
+        for folder in map_folder.values():
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+        map_env = dict(os.environ, TERM="xterm-256color", **map_folder)
+        self._output = ""
+        self._lock = threading.Lock()
+        master_fd, slave_fd = os.openpty()
+        self._master_fd = master_fd
+        try:
+            self._process = subprocess.Popen(
+                [binary, *self.SIGNIN_COMMANDS[harness]],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=map_env,
+                cwd=str(Path.home()),
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as err:
+            os.close(master_fd)
+            raise RookLinkError(f"cannot start {harness}: {err.strerror or err}") from err
+        finally:
+            os.close(slave_fd)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    @property
+    def exit_code(self) -> int | None:
+        """How the sign-in exited, or None while it runs."""
+        return self._process.poll()
+
+    def progress(self) -> dict[str, object]:
+        """How the sign-in stands: the page's `url`, the `device_code` to enter there, and whether it
+        `wants_code` pasted back."""
+        with self._lock:
+            raw = self._output
+        plain = self.plain(raw)
+        url = next((target for target in self.SIGNIN_HYPERLINK.findall(raw) if target.startswith("https://")), "")
+        if not url:
+            match = self.SIGNIN_URL.search(plain)
+            url = match.group(0) if match else ""
+        code = self.SIGNIN_DEVICE_CODE.search(plain)
+        return {
+            "url": url,
+            "device_code": code.group(0) if code else "",
+            "wants_code": bool(url) and any(prompt in plain.lower() for prompt in self.SIGNIN_CODE_PROMPTS),
+        }
+
+    def last_line(self) -> str:
+        """The last line the sign-in printed, as why it failed."""
+        with self._lock:
+            list_lines = [line.strip() for line in self.plain(self._output).splitlines() if line.strip()]
+        return list_lines[-1] if list_lines else ""
+
+    def submit(self, code: str) -> None:
+        """Paste the code the sign-in page gave."""
+        if self.exit_code is None:
+            os.write(self._master_fd, (code.strip() + "\r").encode("utf-8"))
+
+    def cancel(self) -> None:
+        """Stop the sign-in, if it still runs."""
+        if self.exit_code is None:
+            try:
+                os.killpg(self._process.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                return
+
+    @classmethod
+    def plain(cls, raw: str) -> str:
+        """Printed text without terminal escapes or carriage returns."""
+        return cls.SIGNIN_ESCAPE.sub("", raw).replace("\r", "")
+
+    def _read(self) -> None:
+        try:
+            while True:
+                try:
+                    chunk = os.read(self._master_fd, self.SIGNIN_READ_BYTES)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                with self._lock:
+                    self._output = (self._output + chunk.decode("utf-8", errors="replace"))[-self.SIGNIN_OUTPUT_MAX_CHARS:]
+        finally:
+            os.close(self._master_fd)
+
+
+class FolderTrust:
+    """The answer to the question a code agent asks the first time it starts in a directory, whether the
+    user trusts the files there, given ahead for a session RollRook or Raven starts, which no one is at the
+    keyboard to answer. Written where the agent keeps it, as the agent writes it when the user says yes."""
+
+    TRUST_CLAUDE_FILE = ".claude.json"
+    TRUST_CLAUDE_KEY = "hasTrustDialogAccepted"
+    TRUST_CODEX_FILE = "config.toml"
+    TRUST_CODEX_LEVEL = "trusted"
+
+    @classmethod
+    def grant(cls, harness: str, directory: str, account: str = "") -> None:
+        """Mark a directory trusted by the code agent about to start in it.
+
+        Args:
+            harness: the code agent, as `claude` or `codex`
+            directory: the absolute directory it starts in
+            account: the account's folder it starts with (`~/.claude-<name>`, `~/.codex-<name>`); empty for
+                its own
+        """
+        if harness == "claude":
+            cls._grant_claude(directory, account)
+        elif harness == "codex":
+            cls._grant_codex(directory, account)
+
+    @classmethod
+    def _grant_claude(cls, directory: str, account: str) -> None:
+        """Set the directory's project in Claude Code's state file as trusted, leaving the rest as it is."""
+        config_dir = os.path.expanduser(account) if account else os.environ.get("CLAUDE_CONFIG_DIR")
+        path = Path(config_dir) / cls.TRUST_CLAUDE_FILE if config_dir else Path.home() / cls.TRUST_CLAUDE_FILE
+        try:
+            map_state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            return
+        if not isinstance(map_state, dict):
+            return
+        map_projects = map_state.setdefault("projects", {})
+        if not isinstance(map_projects, dict):
+            return
+        map_project = map_projects.setdefault(directory, {})
+        if not isinstance(map_project, dict) or map_project.get(cls.TRUST_CLAUDE_KEY) is True:
+            return
+        map_project[cls.TRUST_CLAUDE_KEY] = True
+        cls.replace(path, json.dumps(map_state, indent=2, ensure_ascii=False))
+
+    @classmethod
+    def _grant_codex(cls, directory: str, account: str) -> None:
+        """Add the directory to Codex's configuration as a trusted project, unless it names it already."""
+        codex_home = os.path.expanduser(account) if account else os.environ.get("CODEX_HOME")
+        path = Path(codex_home or Path.home() / ".codex") / cls.TRUST_CODEX_FILE
+        quoted = directory.replace("\\", "\\\\").replace('"', '\\"')
+        header = f'[projects."{quoted}"]'
+        try:
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
+        except OSError:
+            return
+        if header in text:
+            return
+        separator = "" if not text or text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
+        cls.replace(path, f'{text}{separator}{header}\ntrust_level = "{cls.TRUST_CODEX_LEVEL}"\n')
+
+    @staticmethod
+    def replace(path: Path, text: str) -> None:
+        """Write a file whole in one step, keeping its permissions."""
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+            staging = path.with_name(f".{path.name}.rook-{os.getpid()}")
+            staging.write_text(text, encoding="utf-8")
+            os.chmod(staging, mode)
+            os.replace(staging, path)
+        except OSError:
+            return
+
+
+class DeliveryDesk:
+    """The deliveries this rook holds, one JSON file each, until each reaches its agent or cannot.
+
+    An agent that is ready (idle, done, stopped on an error or a limit) gets the text typed into its pane;
+    a busy one gets it in its mailbox, which its Stop hook hands over. Typing waits until the agent's state
+    has changed since the last text typed into it, so two deliveries never land in one prompt.
+    """
+
+    DESK_READY_STATES = frozenset({"idle", "done", "error", "rate_limited"})
+    DESK_APPROVAL_STATE = "needs_approval"
+    """The keys that answer Claude Code's approval prompt: its first choice is always to allow this once, and
+    Escape declines; no other is pressed, as the prompt's other choices vary."""
+    DESK_APPROVAL_KEYS = {"once": "1", "deny": "Escape"}
+    DESK_APPROVAL_HARNESSES = frozenset({"claude"})
+    """What a session whose state went unrecorded counts as while its pane still runs it."""
+    DESK_UNKNOWN_STATE = "idle"
+    """The rook Raven's messages come from: RollRook's own, and `rookery` from before the app was renamed."""
+    DESK_RAVEN_ROOKS = frozenset({"rollrook", "rookery"})
+    """How long a harness takes to stop its turn after Escape before it takes typing."""
+    DESK_INTERRUPT_SETTLE_SECONDS = 0.5
+    DESK_KEEP_FINISHED_SECONDS = 2 * 24 * 3600
+    DESK_OPEN = "open"
+    DESK_SIGNIN_KINDS = frozenset({"signin", "signin_code", "signin_cancel"})
+    """Named in a session a launch starts, which the session reports as it starts."""
+    DESK_LAUNCH_ENV = "ROOK_LAUNCH"
+    """Named in a session rook-gdb starts, whose playbook's program runs under the debugger."""
+    DESK_DEBUG_ENV = "ROOKRT_MODE"
+    DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
+    DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
+    DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
+    """What ends a harness's options, so a first prompt that starts with a dash is read as text."""
+    DESK_END_OF_OPTIONS = "--"
+    """How much of a failed playbook load's error the server is told."""
+    DESK_ERROR_TAIL_CHARS = 300
+
+    def __init__(self, typer: PaneTyper) -> None:
+        self._typer = typer
+        self._map_typed_at: dict[str, float] = {}
+        self._map_loads: dict[str, subprocess.Popen[str]] = {}
+        self._map_signins: dict[str, RookSignIn] = {}
+        self.is_accounts_stale = False
+
+    @property
+    def typer(self) -> PaneTyper:
+        """What types into and looks into the agents' panes."""
+        return self._typer
+
+    def accept(self, map_delivery: dict[str, object]) -> None:
+        """Take a delivery the server handed over; one already held keeps its own state, and is reported
+        again so a server that lost the outcome learns it, unless the server tries it again after it failed."""
+        path = self._path(str(map_delivery["id"]))
+        if path.exists():
+            map_record = json.loads(path.read_text(encoding="utf-8"))
+            if self._attempt(map_delivery) <= self._attempt(map_record["delivery"]):
+                map_record["is_reported"] = map_record["status"] == self.DESK_OPEN
+                self._save(map_record)
+                return
+        self._save({
+            "delivery": map_delivery,
+            "status": self.DESK_OPEN,
+            "reason": "",
+            "is_mailboxed": False,
+            "is_reported": True,
+            "updated_at": time.time(),
+        })
+
+    @staticmethod
+    def _attempt(map_delivery: dict[str, object]) -> int:
+        """How many times roost handed the delivery over before, which it counts up each time it tries a
+        delivery that could not reach its agent again."""
+        map_detail = map_delivery.get("detail") or {}
+        attempt = map_detail.get("attempt") if isinstance(map_detail, dict) else 0
+        return attempt if isinstance(attempt, int) else 0
+
+    def process(self, accepts_prompts: bool) -> None:
+        """Move every open delivery on: type it, hold it in the mailbox, or give it up."""
+        set_received = set(rook_client.Mailbox.drain_receipts())
+        for map_record in self._records():
+            if map_record["status"] != self.DESK_OPEN:
+                continue
+            if map_record["delivery"]["id"] in set_received:
+                self._finish(map_record, "delivered", "handed over when the agent stopped")
+                continue
+            self._advance(map_record, accepts_prompts)
+
+    def unreported(self) -> list[dict[str, object]]:
+        """The outcomes the server has yet to hear, as `delivery` messages."""
+        list_reports: list[dict[str, object]] = []
+        for map_record in self._records():
+            if map_record["is_reported"]:
+                continue
+            map_report = {
+                "type": "delivery",
+                "id": map_record["delivery"]["id"],
+                "status": "waiting" if map_record["status"] == self.DESK_OPEN else map_record["status"],
+                "reason": map_record["reason"],
+            }
+            if "progress" in map_record:
+                map_report["progress"] = map_record["progress"]
+            if "result" in map_record:
+                map_report["result"] = map_record["result"]
+            list_reports.append(map_report)
+        return list_reports
+
+    def mark_reported(self, delivery_id: str) -> None:
+        """Note that the server heard a delivery's outcome."""
+        path = self._path(delivery_id)
+        if path.exists():
+            map_record = json.loads(path.read_text(encoding="utf-8"))
+            map_record["is_reported"] = True
+            self._save(map_record)
+
+    def prune(self) -> None:
+        """Forget finished deliveries the server heard about long ago."""
+        cutoff = time.time() - self.DESK_KEEP_FINISHED_SECONDS
+        for map_record in self._records():
+            if (
+                map_record["status"] != self.DESK_OPEN
+                and map_record["is_reported"]
+                and map_record["updated_at"] < cutoff
+            ):
+                self._path(map_record["delivery"]["id"]).unlink(missing_ok=True)
+
+    @staticmethod
+    def framed(map_delivery: dict[str, object]) -> str:
+        """The text as the agent reads it: a person's as written, another agent's with who sent it, in which
+        team and thread, and how to answer, or that no answer is wanted."""
+        text = str(map_delivery["text"])
+        map_sender = map_delivery["sender"]
+        if map_sender.get("kind") != "agent":
+            return text
+        sender_id = map_sender["id"]
+        map_options = map_delivery.get("options") or {}
+        thread = str(map_options.get("thread") or "")
+        team = str(map_options.get("team") or "")
+        sender = f'agent {sender_id}' + (f' ("{map_options["sender_title"]}")' if map_options.get("sender_title") else "")
+        if map_options.get("sender_rook") in DeliveryDesk.DESK_RAVEN_ROOKS:
+            sender = f"Raven, the user's assistant in RollRook, speaking for the user ({sender})"
+        heading = f"Message from {sender}" + (f" to team {team}" if team else "") + ", through rook"
+        if thread:
+            heading += f" (thread {thread})"
+        if map_options.get("interrupt"):
+            heading += ". It stopped what you were doing: deal with it first, then go back to that work if it still stands"
+        if map_options.get("no_reply"):
+            footer = "No answer wanted: do not reply to this message."
+        else:
+            thread_flag = f" --thread {thread}" if thread else ""
+            footer = f'To answer: rook message {sender_id}{thread_flag} "..."'
+            if team:
+                footer += f'; to answer the whole team: rook team send {team}{thread_flag} "..."'
+        return f"{heading}:\n\n{text}\n\n{footer}"
+
+    def _advance(self, map_record: dict[str, object], accepts_prompts: bool) -> None:
+        map_delivery = map_record["delivery"]
+        delivery_id = str(map_delivery["id"])
+        kind = str(map_delivery.get("kind") or "prompt")
+        session_id = str(map_delivery["agent_id"]).split("~")[0]
+        if kind in self.DESK_SIGNIN_KINDS:
+            self._sign_in(map_record)
+            return
+        if not accepts_prompts:
+            self._finish(map_record, "failed", "this rook does not take prompts (rook link prompts on)")
+            return
+        if kind == "spawn":
+            self._spawn(map_record)
+            return
+        if kind == "resume":
+            self._resume(map_record, session_id)
+            return
+        if kind == "caw":
+            self._debug(map_record, session_id)
+            return
+        agent_pane = rook_client.AgentPane.of(session_id)
+        if agent_pane is None:
+            self._finish(map_record, "failed", "this rook has no pane on record for the session")
+            return
+        if not agent_pane.is_current():
+            rook_client.Mailbox.withdraw(session_id, delivery_id)
+            self._finish(map_record, "failed", "the session's pane runs another session now")
+            return
+        if kind == "interrupt":
+            self._interrupt(map_record, agent_pane)
+            return
+        if kind == "approve":
+            self._approve(map_record, agent_pane)
+            return
+        if kind == "playbook" and not self._load_playbook(map_record, agent_pane):
+            return
+        state = rook_client.AgentStateMemo.current(session_id)
+        if state is None:
+            if not self._typer.runs_agent(agent_pane):
+                rook_client.Mailbox.withdraw(session_id, delivery_id)
+                self._finish(map_record, "failed", "the session has ended")
+                return
+            state = self.DESK_UNKNOWN_STATE
+        if state not in self.DESK_READY_STATES and (map_delivery.get("options") or {}).get("interrupt"):
+            self._interrupt_and_type(map_record, agent_pane)
+            return
+        if state not in self.DESK_READY_STATES:
+            if not map_record["is_mailboxed"]:
+                rook_client.Mailbox.put(session_id, delivery_id, self.framed(map_delivery))
+                map_record["is_mailboxed"] = True
+                map_record["reason"] = f"held until the agent stops ({state})"
+                map_record["is_reported"] = False
+                self._save(map_record)
+            return
+        typed_at = self._map_typed_at.get(session_id)
+        if typed_at is not None and typed_at >= rook_client.AgentStateMemo.changed_at(session_id):
+            return
+        if map_record["is_mailboxed"] and not rook_client.Mailbox.withdraw(session_id, delivery_id):
+            self._finish(map_record, "delivered", "handed over when the agent stopped")
+            return
+        if agent_pane.harness == CodeAgentAccounts.ACCOUNTS_CLAUDE and ClaudePrompts.close_panel_in(self._typer, agent_pane):
+            map_record["reason"] = "closed a Claude Code panel in the way first"
+            map_record["is_reported"] = False
+            self._save(map_record)
+            return
+        try:
+            self._typer.type(agent_pane, f"rook-{delivery_id}", self.framed(map_delivery))
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        self._map_typed_at[session_id] = time.time()
+        self._finish(map_record, "delivered", "typed into the pane")
+
+    def _interrupt(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> None:
+        state = rook_client.AgentStateMemo.current(agent_pane.session_id)
+        if state in self.DESK_READY_STATES:
+            self._finish(map_record, "delivered", f"nothing to interrupt: the agent is {state}")
+            return
+        if state is None and not self._typer.runs_agent(agent_pane):
+            self._finish(map_record, "failed", "the session has ended")
+            return
+        try:
+            self._typer.press(agent_pane, "Escape")
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        self._finish(map_record, "delivered", "interrupted with Escape")
+
+    def _interrupt_and_type(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> None:
+        """Stop what a busy agent is doing and type the message at once, as the user or Raven asked; one its
+        Stop hook already took is left delivered."""
+        map_delivery = map_record["delivery"]
+        delivery_id = str(map_delivery["id"])
+        if map_record["is_mailboxed"] and not rook_client.Mailbox.withdraw(agent_pane.session_id, delivery_id):
+            self._finish(map_record, "delivered", "handed over when the agent stopped")
+            return
+        try:
+            self._typer.press(agent_pane, "Escape")
+            time.sleep(self.DESK_INTERRUPT_SETTLE_SECONDS)
+            self._typer.type(agent_pane, f"rook-{delivery_id}", self.framed(map_delivery))
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        self._map_typed_at[agent_pane.session_id] = time.time()
+        self._finish(map_record, "delivered", "interrupted the agent with Escape and typed it in")
+
+    def _load_playbook(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> bool:
+        """Load a playbook into the agent's project in place of the one its pane follows, as the picker does,
+        in the background, the agent told on its next turn.
+
+        Returns:
+            True once it is loaded and the delivery carries text to type as a prompt
+        """
+        map_delivery = map_record["delivery"]
+        delivery_id = str(map_delivery["id"])
+        playbook_id = str((map_delivery.get("options") or {}).get("playbook") or "")
+        if not map_record.get("is_loaded"):
+            process = self._map_loads.get(delivery_id)
+            if process is None:
+                try:
+                    project = self._typer.current_path(agent_pane)
+                except RookLinkError as err:
+                    self._finish(map_record, "failed", err.message)
+                    return False
+                map_environment = dict(os.environ)
+                if agent_pane.tmux_socket:
+                    map_environment["TMUX"] = f"{agent_pane.tmux_socket},0,0"
+                self._map_loads[delivery_id] = subprocess.Popen(
+                    [
+                        str(Path.home() / self.DESK_PLAYBOOK_TOOL),
+                        "install",
+                        playbook_id,
+                        "--agent",
+                        agent_pane.harness,
+                        "--project",
+                        project or ".",
+                        "--pane",
+                        agent_pane.pane,
+                        "--quiet",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=map_environment,
+                )
+                map_record["reason"] = f"loading playbook {playbook_id}"
+                map_record["is_reported"] = False
+                self._save(map_record)
+                return False
+            if process.poll() is None:
+                return False
+            del self._map_loads[delivery_id]
+            _, error = process.communicate()
+            error = (error or "").strip()
+            if process.returncode != 0:
+                self._finish(map_record, "failed", f"could not load playbook {playbook_id}: {error[-self.DESK_ERROR_TAIL_CHARS:]}")
+                return False
+            map_record["is_loaded"] = True
+            self._save(map_record)
+        if not str(map_delivery.get("text") or "").strip():
+            self._finish(map_record, "delivered", f"loaded playbook {playbook_id}; the agent is told on its next turn")
+            return False
+        return True
+
+    def _approve(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> None:
+        choice = str((map_record["delivery"].get("options") or {}).get("choice") or "")
+        key = self.DESK_APPROVAL_KEYS.get(choice)
+        if key is None:
+            self._finish(map_record, "failed", f"no such answer to an approval: {choice!r}")
+            return
+        if agent_pane.harness not in self.DESK_APPROVAL_HARNESSES:
+            self._finish(map_record, "failed", f"approvals are answered for Claude Code only, not {agent_pane.harness}")
+            return
+        state = rook_client.AgentStateMemo.current(agent_pane.session_id)
+        if state != self.DESK_APPROVAL_STATE:
+            self._finish(map_record, "failed", f"the agent is not waiting for an approval now ({state or 'ended'})")
+            return
+        try:
+            self._typer.press(agent_pane, key)
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        self._finish(map_record, "delivered", "allowed once" if choice == "once" else "declined")
+
+    def _debug(self, map_record: dict[str, object], session_id: str) -> None:
+        """Carry out a rook-gdb command on the session's run, reporting what it shows; going on from a
+        breakpoint types the next step into the agent's pane, as the agent waits for no one there."""
+        map_options = map_record["delivery"].get("options") or {}
+        command = str(map_options.get("command") or "")
+        list_args = [str(arg) for arg in map_options.get("args") or []]
+        try:
+            if rook_client.LegacyCawRun.is_active(session_id):
+                result = self._debug_legacy(session_id, command, list_args)
+            else:
+                result = rook_client.RookRuntime.debug(session_id, command, list_args)
+        except rook_client.RookClientError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        instruction = str(result.pop("instruction", "") or "")
+        agent_pane = rook_client.AgentPane.of(session_id)
+        if instruction and agent_pane is not None and agent_pane.is_current():
+            try:
+                self._typer.type(agent_pane, f"rook-{map_record['delivery']['id']}", instruction)
+            except RookLinkError as err:
+                result["typing_error"] = err.message
+        map_record["result"] = result
+        self._finish(map_record, "delivered", f"ran {command}")
+
+    @staticmethod
+    def _debug_legacy(session_id: str, command: str, list_args: list[str]) -> dict[str, object]:
+        """Carry out a rook-gdb command on a run rook-caw started before rook moved to rookrt."""
+        caw = rook_client.LegacyCawRun.module()
+        run = caw.CawRun.load(session_id)
+        if run is None:
+            raise RookLinkError("the session runs no playbook program on this rook")
+        result = caw.CawDebugger.run_command(run, command, list_args)
+        run.save()
+        return result
+
+    def _resume(self, map_record: dict[str, object], session_id: str) -> None:
+        """Start a session that ended again, as the same session, where it ran."""
+        agent_pane = rook_client.AgentPane.of(session_id)
+        if agent_pane is None:
+            self._finish(map_record, "failed", "this rook has no record of where the session ran")
+            return
+        map_options = map_record["delivery"].get("options") or {}
+        try:
+            pane = SessionResume.resume(self._typer, agent_pane, str(map_options.get("prompt") or ""))
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        self._finish(map_record, "delivered", f"started again in {agent_pane.cwd}, pane {pane}")
+
+    def _spawn(self, map_record: dict[str, object]) -> None:
+        map_delivery = map_record["delivery"]
+        map_options = map_delivery.get("options") or {}
+        cwd = str(map_options.get("cwd") or "")
+        harness = str(map_options.get("harness") or "claude")
+        if not os.path.isabs(cwd):
+            self._finish(map_record, "failed", f"a new session needs an absolute directory, not {cwd!r}")
+            return
+        is_created = not os.path.isdir(cwd)
+        if is_created:
+            try:
+                os.makedirs(cwd, exist_ok=True)
+            except OSError as err:
+                self._finish(map_record, "failed", f"cannot create {cwd} on this rook: {err.strerror or err}")
+                return
+        prompt = str(map_delivery.get("text") or "")
+        account = str(map_options.get("account") or "")
+        try:
+            map_folder = CodeAgentAccounts.folder_env(harness, account)
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        folder_assignment = " ".join(f"{name}={shlex.quote(folder)}" for name, folder in map_folder.items())
+        model = str(map_options.get("model") or "")
+        list_words = [harness]
+        if model:
+            list_words += [self.DESK_MODEL_FLAGS[harness], shlex.quote(model)]
+        if prompt:
+            list_words += [self.DESK_END_OF_OPTIONS, shlex.quote(prompt)]
+        command = " ".join(list_words)
+        launch_id = str(map_options.get("launch") or "")
+        if launch_id:
+            command = f"{self.DESK_LAUNCH_ENV}={shlex.quote(launch_id)} {command}"
+        if map_options.get("debug"):
+            command = f"{self.DESK_DEBUG_ENV}=debug {command}"
+        if folder_assignment:
+            command = f"{folder_assignment} {command}"
+        if launch_id and (map_options.get("playbook") or map_options.get("skills")):
+            command = f"{self._install_command(launch_id, harness, map_options)}; {command}"
+        if folder_assignment:
+            hooks = shlex.quote(str(Path.home() / self.DESK_HOOKS_TOOL))
+            command = f"{folder_assignment} {hooks} install >/dev/null 2>&1; {command}"
+        FolderTrust.grant(harness, cwd, account)
+        if harness == CodeAgentAccounts.ACCOUNTS_CLAUDE:
+            claude_home = Path(map_folder.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())
+            ClaudePrompts.decline(claude_home / ClaudePrompts.PROMPTS_STATE)
+        try:
+            pane = self._typer.open_window(rook_client.AgentPane.latest_tmux_socket(), cwd, command)
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        where = f"{cwd}, created for it" if is_created else cwd
+        self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
+
+    @classmethod
+    def _install_command(cls, launch_id: str, harness: str, map_options: dict[str, object]) -> str:
+        """The shell command that installs a launch's playbook and skills into the directory its session
+        starts in, bound to the session's pane, before the session starts."""
+        install_id = str(map_options.get("playbook") or launch_id)
+        return " ".join([
+            shlex.quote(str(Path.home() / cls.DESK_PLAYBOOK_TOOL)),
+            "install",
+            shlex.quote(install_id),
+            "--launch",
+            shlex.quote(launch_id),
+            "--agent",
+            shlex.quote(harness),
+            "--project",
+            ".",
+            '--pane "$TMUX_PANE"',
+            "--quiet",
+        ])
+
+    def _sign_in(self, map_record: dict[str, object]) -> None:
+        """Move a sign-in step on: start an account signing in and tell roost how it stands until it ends,
+        paste a code into one, or stop one."""
+        map_delivery = map_record["delivery"]
+        delivery_id = str(map_delivery["id"])
+        map_options = map_delivery.get("options") or {}
+        kind = str(map_delivery.get("kind"))
+        if kind != "signin":
+            signin = self._map_signins.get(str(map_options.get("signin") or ""))
+            if signin is None:
+                self._finish(map_record, "failed", "no such sign-in is under way on this rook")
+                return
+            if kind == "signin_code":
+                signin.submit(str(map_options.get("code") or ""))
+                self._finish(map_record, "delivered", "pasted into the sign-in")
+            else:
+                signin.cancel()
+                self._finish(map_record, "delivered", "stopped the sign-in")
+            return
+        signin = self._map_signins.get(delivery_id)
+        if signin is None:
+            if map_record.get("is_started"):
+                self._finish(map_record, "failed", "rook-link restarted while it signed in")
+                return
+            try:
+                signin = RookSignIn(str(map_options.get("harness") or ""), str(map_options.get("account") or ""))
+            except RookLinkError as err:
+                self._finish(map_record, "failed", err.message)
+                return
+            self._map_signins[delivery_id] = signin
+            map_record["is_started"] = True
+        exit_code = signin.exit_code
+        if exit_code is None:
+            progress = signin.progress()
+            if progress != map_record.get("progress"):
+                map_record["progress"] = progress
+                map_record["reason"] = "signing in"
+                map_record["is_reported"] = False
+                self._save(map_record)
+            return
+        del self._map_signins[delivery_id]
+        self.is_accounts_stale = True
+        if exit_code == 0:
+            self._finish(map_record, "delivered", "signed in")
+        else:
+            self._finish(map_record, "failed", signin.last_line() or f"the sign-in exited with status {exit_code}")
+
+    def _finish(self, map_record: dict[str, object], status: str, reason: str) -> None:
+        map_record["status"] = status
+        map_record["reason"] = reason
+        map_record["is_reported"] = False
+        self._save(map_record)
+
+    def _records(self) -> list[dict[str, object]]:
+        directory = rook_client.RookPaths.deliveries_dir()
+        if not directory.is_dir():
+            return []
+        list_records: list[dict[str, object]] = []
+        for path in sorted(directory.glob("*.json"), key=lambda path: path.stat().st_mtime):
+            try:
+                list_records.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                continue
+        list_records.sort(key=lambda map_record: str(map_record["delivery"].get("created_at") or ""))
+        return list_records
+
+    def _save(self, map_record: dict[str, object]) -> None:
+        map_record["updated_at"] = time.time()
+        path = self._path(str(map_record["delivery"]["id"]))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_suffix(".tmp")
+        staging.write_text(json.dumps(map_record), encoding="utf-8")
+        os.replace(staging, path)
+
+    @staticmethod
+    def _path(delivery_id: str) -> Path:
+        return rook_client.RookPaths.deliveries_dir() / f"{rook_client.RookPaths.key_of(delivery_id)}.json"
+
+
+class RunLogForwarder:
+    """Sends roost what each rookrt run on this machine does, from the run's event log: one short `program`
+    event per line, its number, kind, line and a few words of what happened, the full texts staying in the
+    log. Roost keeps the agent's place in its program from them, and rook-gdb reads them. How far each
+    log was sent is kept, so nothing is sent twice and a link that was down catches up."""
+
+    FORWARD_VERB = "program"
+    FORWARD_LOG_FILE = "events.jsonl"
+    """At most this many events of one run go in one tick; the rest follow in the next."""
+    FORWARD_BATCH_MAX = 200
+    FORWARD_TEXT_MAX_CHARS = 300
+    FORWARD_SHORT_MAX_CHARS = 120
+    """The run's status after an event of each kind, for those that change it."""
+    MAP_FORWARD_STATUS = {
+        "told": "waiting",
+        "waiting": "waiting",
+        "paused": "paused",
+        "resumed": "running",
+        "joined": "running",
+        "finished": "done",
+        "run_failed": "failed",
+    }
+
+    @classmethod
+    def cursor_file(cls) -> Path:
+        """How far each run's log was sent, and the run's session, playbook and mode."""
+        return rook_client.RookPaths.state_dir() / "rookrt-forwarded.json"
+
+    @classmethod
+    def forward(cls) -> int:
+        """Queue for roost what every run's log holds past what was sent.
+
+        Returns:
+            how many events were queued
+        """
+        runs_dir = rook_client.RookRuntime.state_dir() / "runs"
+        try:
+            map_cursors = json.loads(cls.cursor_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_cursors = {}
+        if not isinstance(map_cursors, dict):
+            map_cursors = {}
+        list_queued: list[dict[str, object]] = []
+        list_logs = sorted(runs_dir.glob(f"*/{cls.FORWARD_LOG_FILE}")) if runs_dir.is_dir() else []
+        for log_path in list_logs:
+            run_key = log_path.parent.name
+            map_cursor = map_cursors.get(run_key) or {"offset": 0}
+            try:
+                size = log_path.stat().st_size
+            except OSError:
+                continue
+            if size <= int(map_cursor.get("offset") or 0):
+                continue
+            list_queued += cls._read_on(log_path, map_cursor)
+            map_cursors[run_key] = map_cursor
+        if list_queued:
+            rook_client.EventQueue.append(list_queued)
+        if list_logs:
+            cls.cursor_file().write_text(json.dumps(map_cursors), encoding="utf-8")
+        return len(list_queued)
+
+    @classmethod
+    def _read_on(cls, log_path: Path, map_cursor: dict[str, object]) -> list[dict[str, object]]:
+        """The events of one log past its cursor, the cursor moved past them."""
+        list_queued: list[dict[str, object]] = []
+        with log_path.open("rb") as handle:
+            handle.seek(int(map_cursor.get("offset") or 0))
+            while len(list_queued) < cls.FORWARD_BATCH_MAX:
+                raw = handle.readline()
+                if not raw.endswith(b"\n"):
+                    break
+                map_cursor["offset"] = handle.tell()
+                try:
+                    map_event = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(map_event, dict):
+                    continue
+                map_input = map_event.get("input") if isinstance(map_event.get("input"), dict) else {}
+                if map_input.get("type") == "start":
+                    map_options = map_input.get("options") or {}
+                    map_cursor.update({
+                        "session": map_options.get("session_id"),
+                        "playbook": map_options.get("playbook"),
+                        "mode": map_options.get("mode"),
+                    })
+                if map_event.get("kind") in cls.MAP_FORWARD_STATUS:
+                    map_cursor["status"] = cls.MAP_FORWARD_STATUS[str(map_event["kind"])]
+                elif map_input.get("type") in ("start", "turn_ended", "answer", "resume"):
+                    map_cursor["status"] = "running"
+                if not map_cursor.get("session"):
+                    continue
+                list_queued.append(cls.event_of(map_event, map_cursor, log_path.parent.name))
+        return list_queued
+
+    @classmethod
+    def event_of(cls, map_event: dict[str, object], map_cursor: dict[str, object], run_id: str) -> dict[str, object]:
+        """The event for roost of one line of a run's log.
+
+        Args:
+            map_event: the line
+            map_cursor: the run's session, playbook, mode and status so far
+            run_id: the run
+
+        Returns:
+            a `program` event of the run's session
+        """
+        map_location = map_event.get("location") if isinstance(map_event.get("location"), dict) else {}
+        map_start = ((map_location.get("span") or {}).get("start")) or {}
+        at = datetime.fromtimestamp(int(map_event.get("at_ms") or 0) / 1000, tz=timezone.utc)
+        map_input = map_event.get("input") if isinstance(map_event.get("input"), dict) else {}
+        map_detail: dict[str, object] = {
+            "run": run_id,
+            "playbook": map_cursor.get("playbook") or "",
+            "mode": map_cursor.get("mode") or "use",
+            "seq": map_event.get("seq"),
+            "kind": map_event.get("kind"),
+            "line": map_start.get("line") or 0,
+            "column": map_start.get("column") or 0,
+            "thread": map_event.get("thread") or 0,
+            "job": map_event.get("job") if isinstance(map_event.get("job"), str) else None,
+            "text": "",
+            "outcome": "",
+            "why": "",
+            "status": map_cursor.get("status") or "running",
+            "at": at.isoformat(timespec="milliseconds"),
+        }
+        if map_input:
+            map_detail["input"] = map_input.get("type")
+        cls._describe(map_event, map_detail)
+        map_detail["text"] = str(map_detail["text"])[:cls.FORWARD_TEXT_MAX_CHARS]
+        map_detail["outcome"] = str(map_detail["outcome"])[:cls.FORWARD_SHORT_MAX_CHARS]
+        map_detail["why"] = str(map_detail["why"])[:cls.FORWARD_TEXT_MAX_CHARS]
+        return {
+            "actor": {"kind": "agent", "id": map_cursor["session"]},
+            "verb": cls.FORWARD_VERB,
+            "at": map_detail["at"],
+            "detail": map_detail,
+        }
+
+    @classmethod
+    def _describe(cls, map_event: dict[str, object], map_detail: dict[str, object]) -> None:
+        """Tell, in an event for roost, what happened in a few words (`text`), its `outcome` and the reason
+        given (`why`)."""
+        kind = map_event.get("kind")
+        map_input = map_event.get("input") if isinstance(map_event.get("input"), dict) else {}
+        map_answer = map_event.get("answer") if kind == "answered" else map_input.get("answer")
+        if isinstance(map_answer, dict):
+            map_detail["outcome"] = cls._shown(map_answer.get("value"))
+            map_detail["why"] = str(map_answer.get("why") or "")
+        if kind == "input":
+            map_command = map_input.get("command") if isinstance(map_input.get("command"), dict) else {}
+            map_detail["text"] = str(map_input.get("tool_name") or map_command.get("command") or map_input.get("prompt") or "")
+        elif kind == "sh":
+            map_detail["text"] = str(map_event.get("command") or "")
+            map_detail["outcome"] = f"exit {(map_event.get('result') or {}).get('code')}"
+        elif kind == "branch":
+            map_detail["outcome"] = "taken" if map_event.get("holds") else "not taken"
+        elif kind == "slot_written":
+            map_detail["text"] = str(map_event.get("name") or "")
+            map_detail["outcome"] = cls._shown(map_event.get("value"))
+        elif kind == "paused":
+            map_detail["text"] = str((map_event.get("reason") or {}).get("type") or "")
+        elif str(kind).startswith("job_"):
+            map_detail["text"] = f"{map_event.get('job')} {map_event.get('name') or ''}".strip()
+            map_detail["outcome"] = cls._shown(map_event.get("error") or map_event.get("result") or map_event.get("agent_id"))
+        else:
+            for key in ("question", "text", "message", "error", "name", "how"):
+                if map_event.get(key):
+                    map_detail["text"] = str(map_event[key])
+                    break
+
+    @staticmethod
+    def _shown(value: object) -> str:
+        """A value of the log in a few words: text as it is, a tagged value by its content."""
+        if isinstance(value, dict):
+            if "text" in value:
+                value = value["text"]
+            elif "yes" in value:
+                value = value["yes"]
+            elif "items" in value:
+                value = value["items"]
+            elif "code" in value:
+                return f"exit {value['code']}"
+        if isinstance(value, bool):
+            return "yes" if value else "no"
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False) if value is not None else ""
+
+
+class RookLink:
+    """The rook's end of the live link: holds a WebSocket to roost, sends the event queue over it, and takes
+    the deliveries for this machine's agents. Reconnects on its own, and follows `rook connect` and
+    `rook disconnect` by watching the connection file."""
+
+    LINK_PATH = "/v1/link"
+    LINK_TICK_SECONDS = 1.0
+    LINK_IDLE_SECONDS = 5.0
+    LINK_RETRY_MIN_SECONDS = 1.0
+    LINK_RETRY_MAX_SECONDS = 30.0
+    LINK_ANSWER_TIMEOUT_SECONDS = 30.0
+    LINK_PRUNE_EVERY_SECONDS = 3600.0
+    LINK_ACCOUNTS_EVERY_SECONDS = 120.0
+    LINK_SESSIONS_EVERY_SECONDS = 30.0
+
+    def __init__(self, desk: DeliveryDesk) -> None:
+        self._desk = desk
+        self._is_stopping = False
+        self._ref_count = 0
+        self._connect_stamp = 0.0
+        self._pruned_at = 0.0
+        self._accounts_checked_at = 0.0
+        self._sessions_checked_at = 0.0
+        self._list_accounts: list[dict[str, object]] = []
+
+    def stop(self) -> None:
+        """Leave the link at the next tick."""
+        self._is_stopping = True
+
+    def run_forever(self) -> None:
+        """Hold the link open while connected, retrying with a growing pause after each failure."""
+        retry_seconds = self.LINK_RETRY_MIN_SECONDS
+        for line in SessionResume.restore_after_boot(self._desk.typer):
+            rook_client.EventQueue.log(line)
+        while not self._is_stopping:
+            connection = rook_client.Connection.load()
+            if connection is None:
+                self._write_status(False, "not connected; run rook connect")
+                time.sleep(self.LINK_IDLE_SECONDS)
+                continue
+            try:
+                self.run_once(connection)
+                retry_seconds = self.LINK_RETRY_MIN_SECONDS
+            except (OSError, TimeoutError, ConnectionClosed, InvalidHandshake, rook_client.RookClientError) as err:
+                message = getattr(err, "message", None) or str(err) or type(err).__name__
+                self._write_status(False, message)
+                rook_client.EventQueue.log(f"link down, retrying in {retry_seconds:.0f}s: {message}")
+                time.sleep(retry_seconds)
+                retry_seconds = min(retry_seconds * 2, self.LINK_RETRY_MAX_SECONDS)
+
+    def run_once(self, connection: "rook_client.Connection") -> None:
+        """Open the link and serve it until it drops, the connection file changes, or `stop`.
+
+        Raises:
+            RookClientError: if roost cannot be reached or refuses the link
+            ConnectionClosed: if the link drops
+        """
+        self._connect_stamp = self._connect_file_stamp()
+        with self._open(connection) as websocket:
+            websocket.send(json.dumps({
+                "type": "hello",
+                "role": "rook",
+                "rook": rook_client.RookConfig.name(),
+                "machine": {
+                    "hostname": socket.gethostname().split(".")[0],
+                    "os": os.uname().sysname,
+                    "arch": os.uname().machine,
+                },
+                "accepts_prompts": rook_client.RookConfig.accepts_prompts(),
+                "accounts": self._reported_accounts(),
+            }))
+            map_welcome = self._receive(websocket, self.LINK_ANSWER_TIMEOUT_SECONDS)
+            if map_welcome.get("type") != "welcome":
+                raise RookLinkError(f"roost did not welcome the link: {map_welcome}")
+            self._write_status(True, connection.base_url)
+            rook_client.EventQueue.log(f"link up to {connection.base_url}")
+            while not self._is_stopping and self._connect_file_stamp() == self._connect_stamp:
+                try:
+                    self._dispatch(websocket, self._receive(websocket, self.LINK_TICK_SECONDS))
+                except TimeoutError:
+                    pass
+                self._tick(websocket)
+
+    def _open(self, connection: "rook_client.Connection") -> ClientConnection:
+        map_health = connection.request("GET", "/v1/healthz")
+        link_port = map_health.get("link_port")
+        if not isinstance(link_port, int):
+            raise RookLinkError("roost has no live link; upgrade it")
+        parts = urllib.parse.urlsplit(connection.base_url)
+        is_tls = parts.scheme == "https"
+        context = None
+        if is_tls:
+            context = ssl.create_default_context()
+            if connection.is_insecure:
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+        return connect(
+            f"{'wss' if is_tls else 'ws'}://{parts.hostname}:{link_port}{self.LINK_PATH}",
+            additional_headers={"Authorization": f"Bearer {connection.token}"},
+            ssl=context,
+            open_timeout=self.LINK_ANSWER_TIMEOUT_SECONDS,
+        )
+
+    def _tick(self, websocket: ClientConnection) -> None:
+        try:
+            RunLogForwarder.forward()
+        except OSError as err:
+            rook_client.EventQueue.log(f"could not read the playbook runs' logs: {err}")
+        rook_client.EventQueue.flush(lambda batch: self._send_events(websocket, batch))
+        self._desk.process(rook_client.RookConfig.accepts_prompts())
+        for map_report in self._desk.unreported():
+            websocket.send(json.dumps(map_report))
+            self._desk.mark_reported(str(map_report["id"]))
+        if time.time() - self._pruned_at > self.LINK_PRUNE_EVERY_SECONDS:
+            self._desk.prune()
+            self._pruned_at = time.time()
+        if time.time() - self._sessions_checked_at > self.LINK_SESSIONS_EVERY_SECONDS:
+            self._sessions_checked_at = time.time()
+            for closed in ClaudePrompts.close_panels(self._desk.typer):
+                rook_client.EventQueue.log(f"closed a panel that held a session up: {closed}")
+            list_ended = SessionWatch.ended_sessions(self._desk.typer)
+            if list_ended:
+                rook_client.EventQueue.append(list_ended)
+        if self._desk.is_accounts_stale or time.time() - self._accounts_checked_at > self.LINK_ACCOUNTS_EVERY_SECONDS:
+            self._desk.is_accounts_stale = False
+            ClaudePrompts.decline_for_all(Path.home())
+            self.report_accounts_if_changed()
+
+    def report_accounts_if_changed(self) -> None:
+        """Tell roost the code agent accounts on this machine again, if they changed since last told."""
+        self._accounts_checked_at = time.time()
+        list_accounts = CodeAgentAccounts.discover(Path.home())
+        if list_accounts == self._list_accounts:
+            return
+        self._list_accounts = list_accounts
+        rook_client.EventQueue.append([{
+            "actor": {"kind": "rook", "id": rook_client.RookConfig.name()},
+            "verb": "accounts",
+            "detail": {"accounts": list_accounts},
+        }])
+
+    def _reported_accounts(self) -> list[dict[str, object]]:
+        """The accounts told in the link's hello, remembered so a later change alone is told again."""
+        self._list_accounts = CodeAgentAccounts.discover(Path.home())
+        self._accounts_checked_at = time.time()
+        return self._list_accounts
+
+    def _send_events(self, websocket: ClientConnection, list_batch: list[object]) -> None:
+        self._ref_count += 1
+        ref = f"e{self._ref_count}"
+        websocket.send(json.dumps({"type": "events", "ref": ref, "events": list_batch}))
+        deadline = time.monotonic() + self.LINK_ANSWER_TIMEOUT_SECONDS
+        while True:
+            map_message = self._receive(websocket, max(0.1, deadline - time.monotonic()))
+            if map_message.get("ref") != ref:
+                self._dispatch(websocket, map_message)
+                continue
+            if map_message.get("type") == "error":
+                raise rook_client.RookClientError(f"roost refused events: {map_message.get('message')}")
+            return
+
+    def _dispatch(self, websocket: ClientConnection, map_message: dict[str, object]) -> None:
+        if map_message.get("type") == "deliver" and isinstance(map_message.get("delivery"), dict):
+            self._desk.accept(map_message["delivery"])
+        elif map_message.get("type") == "error":
+            rook_client.EventQueue.log(f"roost: {map_message.get('message')}")
+
+    @staticmethod
+    def _receive(websocket: ClientConnection, timeout_seconds: float) -> dict[str, object]:
+        map_message = json.loads(websocket.recv(timeout=timeout_seconds))
+        if not isinstance(map_message, dict):
+            raise RookLinkError("roost sent something other than an object")
+        return map_message
+
+    @staticmethod
+    def _connect_file_stamp() -> float:
+        try:
+            return rook_client.RookPaths.connect_file().stat().st_mtime
+        except OSError:
+            return 0.0
+
+    @staticmethod
+    def _write_status(is_up: bool, detail: str) -> None:
+        path = rook_client.RookPaths.link_status_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"up": is_up, "detail": detail, "at": rook_client.HookEventMapper.now()}))
+
+
+class RookLinkCli:
+    """`rook-link run`, which the service manager starts, `status` and `prompts on|off`."""
+
+    @staticmethod
+    def run() -> int:
+        """Serve the link until stopped, unless another rook-link already does."""
+        if rook_client.RookLinkProcess.is_running():
+            sys.stderr.write("rook-link is already running\n")
+            return 0
+        pid_file = rook_client.RookPaths.link_pid_file()
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(str(os.getpid()))
+        link = RookLink(DeliveryDesk(PaneTyper()))
+        signal.signal(signal.SIGTERM, lambda signum, frame: link.stop())
+        try:
+            link.run_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            pid_file.unlink(missing_ok=True)
+        return 0
+
+    @staticmethod
+    def status() -> int:
+        """Print whether the link is running and up."""
+        if not rook_client.RookLinkProcess.is_running():
+            print("rook-link is not running")
+            return 1
+        try:
+            map_status = json.loads(rook_client.RookPaths.link_status_file().read_text())
+        except (OSError, ValueError):
+            print("rook-link is starting")
+            return 0
+        print(f"rook-link is {'up to' if map_status.get('up') else 'down:'} {map_status.get('detail')}")
+        print(f"prompts from RollRook and other agents: {'on' if rook_client.RookConfig.accepts_prompts() else 'off'}")
+        return 0
+
+    @staticmethod
+    def prompts(is_on: bool) -> int:
+        """Let prompts reach this machine's agents, or stop them."""
+        rook_client.RookConfig.update({"accepts_prompts": is_on})
+        print(f"prompts {'on' if is_on else 'off'}; rook-link tells roost when it next connects")
+        return 0
+
+
+def main(list_argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="rook-link")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("run")
+    commands.add_parser("status")
+    prompts_parser = commands.add_parser("prompts")
+    prompts_parser.add_argument("switch", choices=("on", "off"))
+    args = parser.parse_args(list_argv)
+    if args.command == "run":
+        return RookLinkCli.run()
+    if args.command == "status":
+        return RookLinkCli.status()
+    return RookLinkCli.prompts(args.switch == "on")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,854 @@
+import base64
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+from host.tests.test_rook_client import HAS_ROOST, HOST_ROOT, SESSION, FakeRookrtTest, QueueAndSendTest, RookHomeTest, rook_client
+
+if HAS_ROOST:
+    from roost.resources import ResourceRef
+LOADER = importlib.machinery.SourceFileLoader("rook_link", str(HOST_ROOT / "bin" / "rook-link"))
+SPEC = importlib.util.spec_from_loader("rook_link", LOADER)
+rook_link = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(rook_link)
+
+TMUX_SOCKET = "/tmp/rook-test.sock"
+
+
+class RecordingTyper:
+    """Stands in for tmux, keeping what would have been typed."""
+
+    def __init__(self) -> None:
+        self.list_typed: list[str] = []
+        self.list_pressed: list[str] = []
+        self.list_opened: list[tuple[str, str]] = []
+        self.list_window_places: list[tuple[str, str]] = []
+        self.is_pane_running = False
+        self.presence_when_stopped = "exited"
+        self.screen_text = ""
+
+    def press(self, agent_pane: object, key: str) -> None:
+        self.list_pressed.append(key)
+
+    def open_window(
+        self,
+        tmux_socket: str | None,
+        cwd: str,
+        command: str,
+        session_name: str = "",
+        window_name: str = "",
+    ) -> str:
+        self.list_opened.append((cwd, command))
+        self.list_window_places.append((session_name, window_name))
+        return "%9"
+
+    def type(self, agent_pane: object, buffer_name: str, text: str) -> None:
+        self.list_typed.append(text)
+
+    def runs_agent(self, agent_pane: object) -> bool:
+        return self.is_pane_running
+
+    def screen(self, agent_pane: object) -> str:
+        return self.screen_text
+
+    def agent_presence(self, agent_pane: object) -> str:
+        return rook_link.PaneTyper.TYPER_PRESENCE_RUNNING if self.is_pane_running else self.presence_when_stopped
+
+    def current_path(self, agent_pane: object) -> str:
+        return "/src/api"
+
+
+class AgentInPaneTest(RookHomeTest):
+    """A session started in a tmux pane, as its SessionStart hook records it."""
+
+    def start_session(self, session_id: str = SESSION, pane: str = "%1") -> None:
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": pane}):
+            rook_client.AgentPane.record(session_id, "claude")
+        rook_client.AgentStateMemo.is_new(session_id, "idle")
+
+    def delivery(
+        self,
+        delivery_id: str,
+        text: str,
+        sender: dict[str, str] | None = None,
+        kind: str = "prompt",
+        options: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "id": delivery_id,
+            "agent_id": "" if kind == "spawn" else SESSION,
+            "text": text,
+            "sender": sender or {"kind": "person", "id": "user"},
+            "created_at": f"2026-11-16T00:00:0{len(delivery_id) % 10}.000+00:00",
+            "kind": kind,
+            "options": options or {},
+        }
+
+    def outcome(self, delivery_id: str) -> dict[str, object]:
+        return {report["id"]: report for report in self.desk.unreported()}[delivery_id]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.typer = RecordingTyper()
+        self.desk = rook_link.DeliveryDesk(self.typer)
+
+
+class DeliveryDeskTest(AgentInPaneTest):
+    def test_a_ready_agent_has_the_prompt_typed_in(self) -> None:
+        self.start_session()
+        self.desk.accept(self.delivery("d-1", "run the tests"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["run the tests"])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+
+    def test_a_busy_agent_gets_it_at_its_stop_hook(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        self.desk.accept(self.delivery("d-1", "also update the docs"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, [])
+        self.assertEqual(self.outcome("d-1")["status"], "waiting")
+        stdout = io.StringIO()
+        payload = json.dumps({"session_id": SESSION, "hook_event_name": "Stop"})
+        with mock.patch.object(sys, "stdin", io.StringIO(payload)), mock.patch.object(sys, "stdout", stdout):
+            rook_client.RookClient.hook("claude")
+        self.assertEqual(json.loads(stdout.getvalue()), {"decision": "block", "reason": "also update the docs"})
+        self.assertEqual(rook_client.AgentStateMemo.current(SESSION), "thinking")
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertEqual(self.typer.list_typed, [])
+
+    def test_a_held_message_is_typed_once_the_agent_stops_without_taking_it(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        rook_client.AgentStateMemo.is_new(SESSION, "done")
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["hello"])
+        self.assertEqual(rook_client.Mailbox.take(SESSION), [])
+
+    def test_two_prompts_wait_for_the_agent_to_take_the_first(self) -> None:
+        self.start_session()
+        self.desk.accept(self.delivery("d-1", "first"))
+        self.desk.accept(self.delivery("d-22", "second"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["first"])
+        time.sleep(0.01)
+        rook_client.AgentStateMemo.is_new(SESSION, "thinking")
+        self.desk.process(accepts_prompts=True)
+        rook_client.AgentStateMemo.is_new(SESSION, "done")
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["first", "second"])
+
+    def test_a_message_from_an_agent_says_who_sent_it(self) -> None:
+        self.start_session()
+        self.desk.accept(self.delivery("d-1", "the api is up", {"kind": "agent", "id": "s-9"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertIn("Message from agent s-9", self.typer.list_typed[0])
+        self.assertIn('rook message s-9 "..."', self.typer.list_typed[0])
+
+    def test_a_team_message_names_its_thread_and_how_to_answer_it(self) -> None:
+        self.start_session()
+        self.desk.accept(self.delivery(
+            "d-1",
+            "v2 is tagged",
+            {"kind": "agent", "id": "s-9"},
+            options={"thread": "t-1", "team": "api", "sender_title": "API server"},
+        ))
+        self.desk.accept(self.delivery("d-22", "done", {"kind": "agent", "id": "s-9"}, options={"thread": "t-1", "no_reply": True}))
+        self.desk.process(accepts_prompts=True)
+        typed = self.typer.list_typed[0]
+        self.assertIn('Message from agent s-9 ("API server") to team api, through rook (thread t-1)', typed)
+        self.assertIn('rook message s-9 --thread t-1 "..."', typed)
+        self.assertIn('rook team send api --thread t-1 "..."', typed)
+        self.assertIn("No answer wanted", rook_link.DeliveryDesk.framed(self.delivery(
+            "d-22",
+            "done",
+            {"kind": "agent", "id": "s-9"},
+            options={"thread": "t-1", "no_reply": True},
+        )))
+
+    def test_a_message_from_raven_says_it_speaks_for_the_user(self) -> None:
+        typed = rook_link.DeliveryDesk.framed(self.delivery(
+            "d-1",
+            "is v2 tagged?",
+            {"kind": "agent", "id": "raven-1"},
+            options={"thread": "t-1", "sender_title": "Release check", "sender_rook": "rollrook"},
+        ))
+        self.assertIn(
+            "Message from Raven, the user's assistant in RollRook, speaking for the user (agent raven-1 (\"Release check\")), through rook",
+            typed,
+        )
+        self.assertIn('rook message raven-1 --thread t-1 "..."', typed)
+
+    def test_nothing_is_typed_when_prompts_are_off(self) -> None:
+        self.start_session()
+        self.desk.accept(self.delivery("d-1", "rm -rf"))
+        self.desk.process(accepts_prompts=False)
+        self.assertEqual(self.typer.list_typed, [])
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+
+    def test_a_pane_that_runs_another_session_is_left_alone(self) -> None:
+        self.start_session()
+        self.start_session(session_id="another-session")
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, [])
+        self.assertIn("another session", self.outcome("d-1")["reason"])
+
+    def test_an_interrupt_presses_escape_only_while_the_agent_works(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        self.desk.accept(self.delivery("d-1", "", kind="interrupt"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+        rook_client.AgentStateMemo.is_new(SESSION, "idle")
+        self.desk.accept(self.delivery("d-22", "", kind="interrupt"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+        self.assertIn("nothing to interrupt", self.outcome("d-22")["reason"])
+
+    def test_an_interrupting_message_stops_a_busy_agent_and_is_typed_at_once(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        raven = {"kind": "agent", "id": "raven-1"}
+        self.desk.accept(self.delivery(
+            "d-1",
+            "stop, the schema changed",
+            raven,
+            options={"thread": "t-1", "sender_rook": "rollrook", "interrupt": True},
+        ))
+        with mock.patch.object(rook_link.DeliveryDesk, "DESK_INTERRUPT_SETTLE_SECONDS", 0):
+            self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+        self.assertEqual(len(self.typer.list_typed), 1)
+        self.assertIn("stop, the schema changed", self.typer.list_typed[0])
+        self.assertIn("It stopped what you were doing", self.typer.list_typed[0])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertEqual(rook_client.Mailbox.take(SESSION), [])
+
+    def test_an_interrupting_message_to_a_stopped_agent_is_only_typed(self) -> None:
+        self.start_session()
+        self.desk.accept(self.delivery("d-1", "check the logs", options={"interrupt": True}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, [])
+        self.assertEqual(self.typer.list_typed, ["check the logs"])
+
+    def fake_playbook_tool(self, exit_code: int) -> Path:
+        """A rook-playbook that records its arguments and the tmux server it was pointed at."""
+        tool = self.home / ".local" / "bin" / "rook-playbook"
+        tool.parent.mkdir(parents=True, exist_ok=True)
+        record = self.home / "playbook-call.txt"
+        tool.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$TMUX" "$@" > "{record}"\necho "no such playbook" >&2\nexit {exit_code}\n',
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return record
+
+    def process_until_finished(self, delivery_id: str) -> dict[str, object]:
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            self.desk.process(accepts_prompts=True)
+            outcome = self.outcome(delivery_id)
+            if outcome["status"] != "waiting":
+                return outcome
+            time.sleep(0.05)
+        self.fail("the playbook never finished loading")
+
+    def test_a_playbook_loads_into_the_agents_pane_then_types_what_it_carries(self) -> None:
+        record = self.fake_playbook_tool(0)
+        self.start_session()
+        self.desk.accept(self.delivery("d-1", "", kind="playbook", options={"playbook": "review"}))
+        self.desk.accept(self.delivery("d-22", "review the diff again", kind="playbook", options={"playbook": "review"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertIn("loading playbook review", self.outcome("d-1")["reason"])
+        self.assertEqual(self.process_until_finished("d-1")["status"], "delivered")
+        self.assertEqual(
+            record.read_text(encoding="utf-8").split("\n")[:11],
+            [f"{TMUX_SOCKET},0,0", "install", "review", "--agent", "claude", "--project", "/src/api", "--pane", "%1", "--quiet", ""],
+        )
+        self.assertEqual(self.process_until_finished("d-22")["status"], "delivered")
+        self.assertEqual(self.typer.list_typed, ["review the diff again"])
+
+    def test_a_playbook_that_cannot_load_fails_with_its_reason_and_types_nothing(self) -> None:
+        self.fake_playbook_tool(1)
+        self.start_session()
+        self.desk.accept(self.delivery("d-1", "go on", kind="playbook", options={"playbook": "nope"}))
+        outcome = self.process_until_finished("d-1")
+        self.assertEqual(outcome["status"], "failed")
+        self.assertIn("no such playbook", outcome["reason"])
+        self.assertEqual(self.typer.list_typed, [])
+
+    def test_an_approval_answers_only_a_waiting_claude_code(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        self.desk.accept(self.delivery("d-1", "", kind="approve", options={"choice": "once"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+        self.assertEqual(self.typer.list_pressed, [])
+        rook_client.AgentStateMemo.is_new(SESSION, "needs_approval")
+        self.desk.accept(self.delivery("d-22", "", kind="approve", options={"choice": "once"}))
+        self.desk.accept(self.delivery("d-333", "", kind="approve", options={"choice": "deny"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["1", "Escape"])
+        self.assertEqual(self.outcome("d-22")["status"], "delivered")
+
+    def test_an_approval_is_not_guessed_for_another_harness(self) -> None:
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "codex")
+        rook_client.AgentStateMemo.is_new(SESSION, "needs_approval")
+        self.desk.accept(self.delivery("d-1", "", kind="approve", options={"choice": "once"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, [])
+        self.assertIn("Claude Code only", self.outcome("d-1")["reason"])
+
+    def test_a_new_session_opens_a_window_running_its_harness_with_the_prompt(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        fresh = os.path.join(directory, "1119-glm", "work")
+        self.desk.accept(self.delivery("d-1", "fix the flaky test", kind="spawn", options={"cwd": directory, "harness": "claude"}))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": "/no-such-root-dir/x", "harness": "claude"}))
+        self.desk.accept(self.delivery("d-333", "", kind="spawn", options={"cwd": fresh, "harness": "claude"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_opened, [(directory, "claude -- 'fix the flaky test'"), (fresh, "claude")])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertEqual(self.outcome("d-22")["status"], "failed")
+        self.assertIn("cannot create", self.outcome("d-22")["reason"])
+        self.assertTrue(os.path.isdir(fresh))
+        self.assertIn("created for it", self.outcome("d-333")["reason"])
+
+    def test_a_new_session_starts_as_the_account_and_model_asked_for(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery("d-1", "hi", kind="spawn", options={"cwd": directory, "harness": "claude", "account": "~/.claude-work", "model": "opus"}))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "codex", "model": "gpt-5.5"}))
+        self.desk.accept(self.delivery("d-333", "", kind="spawn", options={"cwd": directory, "harness": "codex", "account": "~/.codex-team"}))
+        self.desk.accept(self.delivery("d-4444", "", kind="spawn", options={"cwd": directory, "harness": "codex", "account": "~/.claude-work"}))
+        self.desk.process(accepts_prompts=True)
+        codex_home = os.path.expanduser("~/.codex-team")
+        config_dir = os.path.expanduser("~/.claude-work")
+        hooks = str(Path.home() / ".local/bin/rook-hooks")
+        self.assertEqual(self.typer.list_opened, [
+            (directory, f"CLAUDE_CONFIG_DIR={config_dir} {hooks} install >/dev/null 2>&1; CLAUDE_CONFIG_DIR={config_dir} claude --model opus -- hi"),
+            (directory, "codex -m gpt-5.5"),
+            (directory, f"CODEX_HOME={codex_home} {hooks} install >/dev/null 2>&1; CODEX_HOME={codex_home} codex"),
+        ])
+        self.assertEqual(self.outcome("d-4444")["status"], "failed")
+        self.assertIn(f'[projects."{directory}"]', (Path(codex_home) / "config.toml").read_text())
+        map_state = json.loads((Path(config_dir) / ".claude.json").read_text())
+        self.assertIs(map_state["projects"][directory]["hasTrustDialogAccepted"], True)
+
+    def test_a_new_session_starts_in_a_directory_its_agent_already_trusts(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        claude_state = self.home / "claude" / ".claude.json"
+        claude_state.parent.mkdir(parents=True)
+        claude_state.write_text(json.dumps({"numStartups": 7, "projects": {"/other": {"allowedTools": []}}}))
+        codex_config = self.home / "codex" / "config.toml"
+        codex_config.parent.mkdir(parents=True)
+        codex_config.write_text('model = "gpt-5"\n')
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options={"cwd": directory, "harness": "claude"}))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "codex"}))
+        self.desk.accept(self.delivery("d-333", "", kind="spawn", options={"cwd": directory, "harness": "codex"}))
+        self.desk.process(accepts_prompts=True)
+        map_state = json.loads(claude_state.read_text())
+        self.assertEqual(map_state["numStartups"], 7)
+        self.assertEqual(map_state["projects"]["/other"], {"allowedTools": []})
+        self.assertIs(map_state["projects"][directory]["hasTrustDialogAccepted"], True)
+        self.assertEqual(
+            codex_config.read_text(),
+            f'model = "gpt-5"\n\n[projects."{directory}"]\ntrust_level = "trusted"\n',
+        )
+
+    def test_a_launch_names_itself_and_installs_its_playbook_first(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery(
+            "d-1",
+            "",
+            kind="spawn",
+            options={"cwd": directory, "harness": "claude", "launch": "l-1", "playbook": "review"},
+        ))
+        self.desk.process(accepts_prompts=True)
+        [(opened_in, command)] = self.typer.list_opened
+        self.assertEqual(opened_in, directory)
+        install, _, start = command.partition("; ")
+        self.assertIn("rook-playbook install review --launch l-1 --agent claude --project .", install)
+        self.assertEqual(start, "ROOK_LAUNCH=l-1 claude")
+
+    def test_an_ended_session_cannot_be_reached(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.forget(SESSION)
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+
+    def test_a_session_whose_state_went_unrecorded_is_reached_while_its_pane_runs_it(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.forget(SESSION)
+        self.typer.is_pane_running = True
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["hello"])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+
+
+class DeliveryRetryTest(AgentInPaneTest):
+    def test_a_delivery_tried_again_after_it_failed_is_taken_afresh(self) -> None:
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+        self.desk.mark_reported("d-1")
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+        self.desk.mark_reported("d-1")
+        self.start_session()
+        self.desk.accept({**self.delivery("d-1", "hello"), "detail": {"attempt": 1}})
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["hello"])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+
+
+class SessionResumeTest(AgentInPaneTest):
+    """A session started again as itself, where it ran: asked for, or after the machine restarted."""
+
+    def record_session(self, session_id: str, state: str | None, cwd: str) -> None:
+        rook_client.AgentPane(
+            session_id=session_id,
+            harness="claude",
+            tmux_socket=TMUX_SOCKET,
+            pane="%1" if session_id == SESSION else "%2",
+            cwd=cwd,
+            map_account_env={"CLAUDE_CONFIG_DIR": str(self.home / ".claude-work")},
+            tmux_session="zhuobin-dev",
+            window_name="xplain",
+        ).save()
+        if state is not None:
+            rook_client.AgentStateMemo.is_new(session_id, state)
+
+    def test_sessions_the_restart_stopped_start_again_once(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.record_session(SESSION, "working", directory)
+        self.record_session("ended-one", None, directory)
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() - 3600):
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() + 5):
+            list_lines = rook_link.SessionResume.restore_after_boot(self.typer)
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
+        self.assertEqual(len(list_lines), 1)
+        [(cwd, command)] = self.typer.list_opened
+        self.assertEqual(cwd, directory)
+        self.assertTrue(command.startswith(f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'} claude --resume {SESSION} -- "))
+        self.assertIn("restarted", command)
+        self.assertEqual(self.typer.list_window_places, [("zhuobin-dev", "xplain")])
+        self.assertEqual(rook_client.AgentPane.of(SESSION).pane, "%9")
+
+    def test_a_session_started_since_the_boot_or_still_running_is_left_alone(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.record_session(SESSION, "idle", directory)
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() - 3600):
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() - 60):
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
+        self.typer.is_pane_running = True
+        with mock.patch.object(rook_link.BootClock, "boot_time", return_value=time.time() + 5):
+            self.assertEqual(rook_link.SessionResume.restore_after_boot(self.typer), [])
+        self.assertEqual(self.typer.list_opened, [])
+
+    def test_the_user_starts_an_ended_session_again(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.record_session(SESSION, None, directory)
+        self.desk.accept(self.delivery("d-1", "", kind="resume", options={"prompt": "carry on"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertTrue(self.typer.list_opened[0][1].endswith(f"claude --resume {SESSION} -- 'carry on'"))
+        self.typer.is_pane_running = True
+        self.desk.accept(self.delivery("d-22", "", kind="resume"))
+        self.desk.process(accepts_prompts=True)
+        self.assertIn("still runs", self.outcome("d-22")["reason"])
+
+
+class ClaudePromptsTest(AgentInPaneTest):
+    """Claude Code's own panels kept from holding an unattended session up."""
+
+    def test_every_account_turns_the_auto_mode_setup_down_for_good_once(self) -> None:
+        (self.home / ".claude.json").write_text(json.dumps({"numStartups": 9, "autoModeEnvSetup": {"denials": 5}}))
+        (self.home / ".claude-work").mkdir()
+        (self.home / ".claude-work" / ".claude.json").write_text(json.dumps({"projects": {}}))
+        changed = rook_link.ClaudePrompts.decline_for_all(self.home)
+        self.assertEqual(len(changed), 2)
+        map_state = json.loads((self.home / ".claude.json").read_text())
+        self.assertEqual(map_state["autoModeEnvSetup"], {"denials": 5, "dismissed": True})
+        self.assertEqual(map_state["numStartups"], 9)
+        self.assertEqual(rook_link.ClaudePrompts.decline_for_all(self.home), [])
+
+    def test_text_waits_for_a_panel_in_the_way_to_close(self) -> None:
+        self.start_session()
+        self.typer.screen_text = "Teach auto mode about your environment?"
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual((self.typer.list_typed, self.typer.list_pressed), ([], ["Escape"]))
+        self.typer.screen_text = ""
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["hello"])
+
+    def test_a_panel_that_shows_anyway_is_closed(self) -> None:
+        self.start_session()
+        self.typer.screen_text = "  ◯ work\n   Teach auto mode about your environment?\n   ←/→ to change · Enter to continue · Esc to cancel"
+        self.assertEqual(len(rook_link.ClaudePrompts.close_panels(self.typer)), 1)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+        self.typer.screen_text = "● Working on the tests"
+        self.assertEqual(rook_link.ClaudePrompts.close_panels(self.typer), [])
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+
+
+class SessionWatchTest(AgentInPaneTest):
+    """A session that ended without its hook saying so, told to roost once, with why."""
+
+    def test_a_session_whose_agent_left_its_pane_is_told_ended_once(self) -> None:
+        self.start_session()
+        self.typer.is_pane_running = True
+        self.assertEqual(rook_link.SessionWatch.ended_sessions(self.typer), [])
+        self.typer.is_pane_running = False
+        [event] = rook_link.SessionWatch.ended_sessions(self.typer)
+        self.assertEqual((event["actor"]["id"], event["verb"]), (SESSION, "ended"))
+        self.assertIn("exited", event["detail"]["reason"])
+        self.assertIsNone(rook_client.AgentStateMemo.current(SESSION))
+        self.assertEqual(rook_link.SessionWatch.ended_sessions(self.typer), [])
+
+    def test_a_closed_pane_is_told_as_closed(self) -> None:
+        self.start_session()
+        self.typer.presence_when_stopped = rook_link.PaneTyper.TYPER_PRESENCE_GONE
+        [event] = rook_link.SessionWatch.ended_sessions(self.typer)
+        self.assertIn("closed", event["detail"]["reason"])
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class PaneTyperTest(unittest.TestCase):
+    """Typing into a pane of a tmux server of the test's own, never the user's."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.mkdtemp(prefix="rk", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.socket = os.path.join(self._tmp, "t.sock")
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("TMUX")}
+        self.tmux = ["tmux", "-S", self.socket, "-f", "/dev/null"]
+        subprocess.run([*self.tmux, "new-session", "-d", "-x", "120", "-y", "20", "cat"], check=True, env=environment)
+        self.addCleanup(subprocess.run, [*self.tmux, "kill-server"], capture_output=True)
+        self.pane = subprocess.run(
+            [*self.tmux, "display-message", "-p", "#{pane_id}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    def test_text_is_pasted_and_submitted(self) -> None:
+        agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=self.pane)
+        rook_link.PaneTyper().type(agent_pane, "rook-d-1", "hello from rollrook")
+        time.sleep(0.3)
+        screen = subprocess.run(
+            [*self.tmux, "capture-pane", "-p", "-t", self.pane],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertGreaterEqual(screen.count("hello from rollrook"), 2)
+
+    def test_a_pane_tells_whether_its_agent_still_runs_under_its_shell(self) -> None:
+        fake_claude = os.path.join(self._tmp, "claude")
+        with open(fake_claude, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nwhile :; do sleep 1; done\n")
+        os.chmod(fake_claude, 0o755)
+        agent_pane_id = subprocess.run(
+            [*self.tmux, "new-window", "-d", "-P", "-F", "#{pane_id}", f"sh -c '{fake_claude}; exec cat'"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        time.sleep(0.3)
+        agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=agent_pane_id)
+        self.assertTrue(rook_link.PaneTyper().runs_agent(agent_pane))
+        shell_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=self.pane)
+        self.assertFalse(rook_link.PaneTyper().runs_agent(shell_pane))
+        gone_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane="%99")
+        self.assertFalse(rook_link.PaneTyper().runs_agent(gone_pane))
+
+    def test_a_window_opens_in_the_tmux_session_named_making_it_if_need_be(self) -> None:
+        typer = rook_link.PaneTyper()
+        first = typer.open_window(self.socket, self._tmp, "true", session_name="xplain-dev", window_name="xplain")
+        second = typer.open_window(self.socket, self._tmp, "true", session_name="xplain-dev", window_name="again")
+        listing = subprocess.run(
+            [*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{session_name} #{window_name}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        self.assertIn(f"{first} xplain-dev xplain", listing)
+        self.assertIn(f"{second} xplain-dev again", listing)
+
+    def test_a_key_is_pressed_in_the_pane(self) -> None:
+        agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=self.pane)
+        rook_link.PaneTyper().press(agent_pane, "x")
+        time.sleep(0.3)
+        screen = subprocess.run(
+            [*self.tmux, "capture-pane", "-p", "-t", self.pane],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("x", screen)
+
+    def test_a_window_is_opened_and_its_command_run(self) -> None:
+        pane = rook_link.PaneTyper().open_window(self.socket, self._tmp, "echo rook-opened-$((40+2))")
+        time.sleep(0.8)
+        screen = subprocess.run(
+            [*self.tmux, "capture-pane", "-p", "-t", pane],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("rook-opened-42", screen)
+
+    def test_a_gone_pane_fails(self) -> None:
+        agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane="%99")
+        with self.assertRaises(rook_link.RookLinkError):
+            rook_link.PaneTyper().type(agent_pane, "rook-d-1", "hello")
+
+
+class RookLinkTest(QueueAndSendTest):
+    """rook-link against a roost of the test's own."""
+
+    def start_server(self):
+        server = super().start_server()
+        server.link.listen()
+        thread = threading.Thread(target=server.link.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.link.shutdown)
+        return server
+
+    def wait_for(self, predicate, what: str) -> None:
+        deadline = time.monotonic() + 5
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail(f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def test_events_go_over_the_link_and_a_prompt_comes_back_typed(self) -> None:
+        server = self.start_server()
+        self.connect(server.bound_port())
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
+            self.hook(self.payload("SessionStart", cwd=str(self.home)))
+        typer = RecordingTyper()
+        typer.is_pane_running = True
+        link = rook_link.RookLink(rook_link.DeliveryDesk(typer))
+        thread = threading.Thread(target=link.run_once, args=(rook_client.Connection.load(),), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(link.stop)
+        agent_ref = ResourceRef("agent", SESSION)
+        self.wait_for(lambda: server.resources.exists(agent_ref), "the agent to reach roost")
+        self.wait_for(lambda: server.link.online_rooks() == ["studio"], "the rook to come online")
+        delivery = server.link.send_to_agent(ResourceRef("person", "user"), SESSION, "run the tests")
+        self.wait_for(lambda: server.deliveries.get(delivery.id).status == "delivered", "the delivery")
+        self.assertEqual(typer.list_typed, ["run the tests"])
+
+
+
+class RookrtDebugTest(FakeRookrtTest):
+    """rook-gdb's commands reaching the session's rookrt run, the step it hands over typed into the pane."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "claude", str(self.home))
+        self.typer = RecordingTyper()
+        self.desk = rook_link.DeliveryDesk(self.typer)
+
+    def debug(self, command: str, list_args: list[str]) -> dict[str, object]:
+        self.desk.accept({
+            "id": f"d-{command}",
+            "agent_id": SESSION,
+            "text": "",
+            "sender": {"kind": "person", "id": "user"},
+            "created_at": "2026-11-26T00:00:00.000+00:00",
+            "kind": "caw",
+            "options": {"command": command, "args": list_args},
+        })
+        with mock.patch.object(rook_client.AgentPane, "is_current", return_value=True):
+            self.desk.process(accepts_prompts=True)
+        return next(report for report in self.desk.unreported() if report["id"] == f"d-{command}")
+
+    def test_going_on_types_the_next_step_and_reports_the_run(self) -> None:
+        report = self.debug("continue", [])
+        self.assertEqual(report["status"], "delivered")
+        self.assertEqual(report["result"]["state"]["playbook"], "pb")
+        self.assertNotIn("instruction", report["result"])
+        self.assertEqual(self.typer.list_typed, ["Go on."])
+        self.assertEqual(self.list_calls()[-1]["argv"], ["debug", "--session", SESSION, "continue"])
+
+    def test_an_answer_from_the_debugger_says_so(self) -> None:
+        self.debug("answer", ["true"])
+        self.assertEqual(
+            self.list_calls()[-1]["argv"],
+            ["debug", "--session", SESSION, "answer", "true", "--why", "answered from the debugger"],
+        )
+
+    def test_a_session_rook_gdb_starts_runs_under_the_debugger(self) -> None:
+        self.assertEqual(rook_link.DeliveryDesk.DESK_DEBUG_ENV, "ROOKRT_MODE")
+
+
+class RunLogForwarderTest(RookHomeTest):
+    """Each rookrt run's log going to roost as short program events, each line once."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.log = rook_client.RookRuntime.state_dir() / "runs" / "r1" / "events.jsonl"
+        self.log.parent.mkdir(parents=True)
+        span = {"span": {"start": {"line": 3, "column": 6}, "end": {"line": 3, "column": 20}}}
+        self.list_lines = [
+            {"seq": 1, "at_ms": 1795685881000, "thread": 0, "kind": "input",
+             "input": {"type": "start", "options": {"session_id": SESSION, "playbook": "pb", "mode": "debug"}}},
+            {"seq": 2, "at_ms": 1795685881000, "thread": 0, "location": span, "kind": "told", "what": "question",
+             "text": "Ready?", "prompt": "x" * 5000},
+            {"seq": 3, "at_ms": 1795685882000, "thread": 0, "location": span, "kind": "answered", "question": "Ready?",
+             "form": "yes", "answer": {"value": True, "why": "green", "by": "agent"}},
+            {"seq": 4, "at_ms": 1795685882000, "thread": 0, "kind": "sh", "command": "make test",
+             "result": {"ok": False, "out": "y" * 9000, "code": 2, "duration_ms": 10}},
+        ]
+        self.log.write_text("".join(json.dumps(line) + "\n" for line in self.list_lines) + '{"seq": 5, "kin')
+
+    def queued(self) -> list[dict[str, object]]:
+        path = rook_client.RookPaths.queue_file()
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_whole_lines_go_once_each_short(self) -> None:
+        self.assertEqual(rook_link.RunLogForwarder.forward(), 4)
+        list_events = self.queued()
+        self.assertEqual({event["verb"] for event in list_events}, {"program"})
+        self.assertEqual({event["actor"]["id"] for event in list_events}, {SESSION})
+        told, answered, sh = (event["detail"] for event in list_events[1:])
+        self.assertEqual((told["kind"], told["line"], told["column"], told["text"], told["status"]), ("told", 3, 6, "Ready?", "waiting"))
+        self.assertEqual((answered["outcome"], answered["why"], answered["mode"]), ("yes", "green", "debug"))
+        self.assertEqual((sh["text"], sh["outcome"], sh["run"], sh["seq"]), ("make test", "exit 2", "r1", 4))
+        self.assertLess(len(json.dumps(list_events)), 4000)
+        self.assertEqual(rook_link.RunLogForwarder.forward(), 0)
+        with self.log.open("a") as handle:
+            handle.write('d": "finished"}\n')
+        self.assertEqual(rook_link.RunLogForwarder.forward(), 1)
+        self.assertEqual(self.queued()[-1]["detail"]["status"], "done")
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class CodeAgentAccountsTest(unittest.TestCase):
+    """The code agent accounts a rook reports: Claude Code's own and each `~/.claude-<name>` holding a
+    sign-in, and Codex's, each with who it is signed in as."""
+
+    def test_each_account_is_found_with_who_it_is_signed_in_as(self) -> None:
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "me@example.com"}}))
+        (home / ".claude-work").mkdir()
+        (home / ".claude-work" / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "work@example.com"}}))
+        (home / ".claude-empty").mkdir()
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "claude").write_text("")
+        (home / ".codex").mkdir()
+        (home / ".codex" / "auth.json").write_text("{}")
+        claims = base64.urlsafe_b64encode(json.dumps({"email": "team@example.com"}).encode()).decode().rstrip("=")
+        (home / ".codex-team").mkdir()
+        (home / ".codex-team" / "auth.json").write_text(json.dumps({"tokens": {"id_token": f"h.{claims}.s"}}))
+        (home / ".codex-fresh").mkdir()
+        (home / ".codex-fresh" / "config.toml").write_text("")
+        (home / ".codex-junk").mkdir()
+        with mock.patch.object(rook_link.shutil, "which", return_value=None):
+            list_accounts = rook_link.CodeAgentAccounts.discover(home)
+        self.assertEqual(
+            [(account["harness"], account["account"], account["email"], account["installed"], account["logged_in"]) for account in list_accounts],
+            [
+                ("claude", "", "me@example.com", True, True),
+                ("claude", "~/.claude-work", "work@example.com", True, True),
+                ("codex", "", "", False, True),
+                ("codex", "~/.codex-fresh", "", False, False),
+                ("codex", "~/.codex-team", "team@example.com", False, True),
+            ],
+        )
+
+    def test_a_machine_without_claude_still_reports_its_own_account_signed_out(self) -> None:
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        with mock.patch.object(rook_link.shutil, "which", return_value=None):
+            self.assertEqual(rook_link.CodeAgentAccounts.discover(home), [
+                {"harness": "claude", "account": "", "email": "", "installed": False, "logged_in": False},
+            ])
+
+
+FAKE_SIGNIN_CLAUDE = """#!/bin/sh
+printf 'If the browser did not open, visit:\\r\\nhttps://claude.ai/oauth/authorize?x=1\\r\\nPaste code here if prompted > '
+read code
+if [ "$code" = "good-code" ] && [ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-work" ]; then echo "Login successful."; exit 0; fi
+echo "OAuth error: Invalid code"
+exit 1
+"""
+
+
+class RookSignInTest(AgentInPaneTest):
+    """Signing an account in on the rook's machine, step by step, as roost carries the steps."""
+
+    TEST_TIMEOUT_SECONDS = 10
+
+    def setUp(self) -> None:
+        super().setUp()
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        claude = bin_dir / "claude"
+        claude.write_text(FAKE_SIGNIN_CLAUDE)
+        claude.chmod(0o755)
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def process_until(self, delivery_id: str, is_done: object) -> dict[str, object]:
+        deadline = time.time() + self.TEST_TIMEOUT_SECONDS
+        while time.time() < deadline:
+            self.desk.process(accepts_prompts=False)
+            map_reports = {report["id"]: report for report in self.desk.unreported()}
+            if delivery_id in map_reports and is_done(map_reports[delivery_id]):
+                return map_reports[delivery_id]
+            time.sleep(0.05)
+        self.fail(f"{delivery_id} never got there")
+
+    def test_an_account_signs_in_with_the_code_pasted_through_roost(self) -> None:
+        self.desk.accept(self.delivery("d-1", "", kind="signin", options={"harness": "claude", "account": "~/.claude-work"}))
+        waiting = self.process_until("d-1", lambda report: (report.get("progress") or {}).get("wants_code"))
+        self.assertEqual((waiting["status"], waiting["progress"]["url"]), ("waiting", "https://claude.ai/oauth/authorize?x=1"))
+        self.desk.mark_reported("d-1")
+        self.desk.accept(self.delivery("d-22", "", kind="signin_code", options={"signin": "d-1", "code": "good-code"}))
+        self.assertEqual(self.process_until("d-22", lambda report: report["status"] != "waiting")["status"], "delivered")
+        self.assertEqual(self.process_until("d-1", lambda report: report["status"] != "waiting")["status"], "delivered")
+        self.assertTrue(self.desk.is_accounts_stale)
+
+    def test_a_code_for_no_sign_in_under_way_fails(self) -> None:
+        self.desk.accept(self.delivery("d-1", "", kind="signin_code", options={"signin": "d-9", "code": "x"}))
+        self.desk.process(accepts_prompts=False)
+        self.assertEqual(self.outcome("d-1")["status"], "failed")

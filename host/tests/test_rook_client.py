@@ -1,0 +1,869 @@
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HOST_ROOT = Path(__file__).resolve().parents[1]
+"""roost lives in rollrook-ai/rollrook; the tests that run against a roost of their own need its `server/`."""
+ROOST_DIR_ENV = "ROOST_DIR"
+if os.environ.get(ROOST_DIR_ENV):
+    sys.path.insert(0, os.environ[ROOST_DIR_ENV])
+try:
+    from roost.config import ServerConfig
+    from roost.http import RoostServer
+    from roost.resources import ResourceRef
+    from roost.store import SessionMeta, SessionStore
+    HAS_ROOST = True
+except ImportError:
+    HAS_ROOST = False
+NEEDS_ROOST = unittest.skipUnless(HAS_ROOST, f"set {ROOST_DIR_ENV} to the server/ of a rollrook-ai/rollrook checkout")
+
+LOADER = importlib.machinery.SourceFileLoader("rook_client", str(HOST_ROOT / "bin" / "rook-client"))
+SPEC = importlib.util.spec_from_loader("rook_client", LOADER)
+rook_client = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(rook_client)
+
+SESSION = "a07f54b5-e80e-467c-a551-073b8b330911"
+
+
+class RookHomeTest(unittest.TestCase):
+    """A fake home for rook's configuration and state, outside tmux."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        patcher = mock.patch.dict(os.environ, {
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.home / "config"),
+            "XDG_STATE_HOME": str(self.home / "state"),
+            "CLAUDE_CONFIG_DIR": str(self.home / "claude"),
+            "CODEX_HOME": str(self.home / "codex"),
+            "ROOK_SESSION": "1",
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("TMUX_PANE", None)
+        (self.home / "config" / "rook").mkdir(parents=True)
+        (self.home / "config" / "rook" / "config.json").write_text(json.dumps({"name": "studio"}))
+
+    def payload(self, hook: str, **map_fields: object) -> dict[str, object]:
+        return {"session_id": SESSION, "hook_event_name": hook, **map_fields}
+
+    def events(self, hook: str, harness: str = "claude", **map_fields: object) -> list[dict[str, object]]:
+        return rook_client.HookEventMapper(harness, self.payload(hook, **map_fields)).events()
+
+
+class AgentPaneTest(RookHomeTest):
+    def test_outside_tmux_the_agent_is_the_one_the_caller_names(self) -> None:
+        with mock.patch.dict(os.environ, {"ROOK_AGENT_ID": "raven"}):
+            os.environ.pop("TMUX", None)
+            self.assertEqual(rook_client.AgentPane.session_here(), "raven")
+        os.environ.pop("ROOK_AGENT_ID", None)
+        self.assertIsNone(rook_client.AgentPane.session_here())
+
+
+class HookEventMapperTest(RookHomeTest):
+    def test_a_session_start_names_the_agent_after_the_rook(self) -> None:
+        [event] = self.events("SessionStart", cwd=str(self.home))
+        self.assertEqual(event["verb"], "started")
+        self.assertEqual(event["actor"], {"kind": "agent", "id": SESSION})
+        self.assertEqual(event["detail"]["name"], "studio")
+        self.assertEqual(event["detail"]["harness"], "claude")
+
+    def test_a_state_carries_the_sessions_title(self) -> None:
+        transcript = self.home / "session.jsonl"
+        transcript.write_text("\n".join(json.dumps(line) for line in [
+            {"type": "ai-title", "aiTitle": "Repo overview"},
+            {"type": "user", "message": {"content": "hi"}},
+            {"type": "custom-title", "customTitle": "G-Watch development"},
+            {"type": "ai-title", "aiTitle": "Later guess"},
+        ]) + "\n")
+        [event] = self.events("Stop", transcript_path=str(transcript))
+        self.assertEqual(event["detail"]["title"], "G-Watch development")
+
+    def test_using_a_skill_is_working_and_uses_it(self) -> None:
+        list_events = self.events("PreToolUse", tool_name="Skill", tool_input={"skill": "review"})
+        self.assertEqual([event["verb"] for event in list_events], ["state", "uses"])
+        self.assertEqual(list_events[1]["object"], {"kind": "skill", "name": "review"})
+
+    def test_writing_memory_reports_its_text_and_name(self) -> None:
+        path = self.home / ".claude" / "projects" / "-srv-api" / "memory" / "pagination.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("---\nname: pagination quirks\n---\nuse cursors\n")
+        list_events = self.events("PostToolUse", tool_name="Write", tool_input={"file_path": str(path)})
+        memory = list_events[1]
+        self.assertEqual(memory["verb"], "wrote")
+        self.assertEqual(memory["object"]["name"], "pagination quirks")
+        self.assertIn("use cursors", memory["detail"]["text"])
+        self.assertEqual(memory["detail"]["project"], "-srv-api")
+
+    def test_editing_a_skill_updates_it(self) -> None:
+        list_events = self.events(
+            "PostToolUse",
+            tool_name="Edit",
+            tool_input={"file_path": "/srv/api/.claude/skills/release-notes/SKILL.md"},
+        )
+        self.assertEqual(list_events[1]["verb"], "updated")
+        self.assertEqual(list_events[1]["object"], {"kind": "skill", "name": "release-notes"})
+
+    def test_states_from_notifications_and_failures(self) -> None:
+        cases = [
+            ("Notification", {"notification_type": "permission_prompt"}, "needs_approval"),
+            ("Notification", {"notification_type": "elicitation_dialog"}, "needs_input"),
+            ("StopFailure", {"error": "Claude usage limit reached"}, "rate_limited"),
+            ("StopFailure", {"error": "overloaded"}, "error"),
+            ("PreCompact", {}, "compacting"),
+            ("Stop", {}, "done"),
+        ]
+        for hook, map_fields, state in cases:
+            with self.subTest(hook=hook, state=state):
+                [event] = self.events(hook, **map_fields)
+                self.assertEqual(event["detail"]["state"], state)
+
+    def test_codex_asks_for_approval_with_its_own_event(self) -> None:
+        [event] = self.events("PermissionRequest", harness="codex")
+        self.assertEqual(event["detail"]["state"], "needs_approval")
+
+    def test_a_subagent_that_stops_is_started_under_its_parent_and_ended(self) -> None:
+        list_events = self.events("SubagentStop", agent_id="explore-1", agent_type="Explore")
+        self.assertEqual([event["verb"] for event in list_events], ["started", "ended"])
+        self.assertEqual(list_events[0]["actor"]["id"], f"{SESSION}~explore-1")
+        self.assertEqual(list_events[0]["detail"]["parent"], SESSION)
+
+    def test_a_harness_helper_without_an_agent_type_is_not_a_subagent(self) -> None:
+        self.assertEqual(self.events("SubagentStop", agent_id="a3c52ad0"), [])
+
+    def test_a_payload_without_a_session_says_nothing(self) -> None:
+        self.assertEqual(rook_client.HookEventMapper("claude", {"hook_event_name": "Stop"}).events(), [])
+
+
+class EntrypointTest(RookHomeTest):
+    """Which Claude Code sessions rook reports, by how they were started."""
+
+    def test_a_session_another_program_started_is_left_out(self) -> None:
+        payload = json.dumps({"session_id": SESSION, "hook_event_name": "SessionStart"})
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "raft"}), \
+                mock.patch.object(sys, "stdin", io.StringIO(payload)):
+            self.assertEqual(rook_client.RookClient.hook("claude"), 0)
+        path = rook_client.RookPaths.queue_file()
+        self.assertFalse(path.exists() and path.read_text().strip())
+
+    def test_a_terminal_session_and_an_unknown_one_are_reported(self) -> None:
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "cli"}):
+            self.assertTrue(rook_client.RookClient.reports_session("claude"))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
+            self.assertTrue(rook_client.RookClient.reports_session("claude"))
+
+    def note_pane(self) -> None:
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/t.sock,1,0", "TMUX_PANE": "%3"}):
+            rook_client.AgentPane.record(SESSION, "claude")
+
+    def test_a_transcript_says_how_its_session_was_started(self) -> None:
+        self.note_pane()
+        transcript = self.home / f"{SESSION}.jsonl"
+        transcript.write_text(json.dumps({"type": "user", "entrypoint": "raft"}) + "\n")
+        self.assertFalse(rook_client.RookClient.reports_session("claude", str(transcript)))
+        rook_client.RookConfig.update({"entrypoints": ["cli", "raft"]})
+        self.assertTrue(rook_client.RookClient.reports_session("claude", str(transcript)))
+
+    def test_a_transcript_of_a_session_rook_never_noted_is_left_out(self) -> None:
+        transcript = self.home / f"rollout-2026-11-17T10-00-00-{SESSION}.jsonl"
+        transcript.write_text(json.dumps({"type": "session_meta"}) + "\n")
+        self.assertFalse(rook_client.RookClient.reports_session("codex", str(transcript)))
+        self.note_pane()
+        self.assertTrue(rook_client.RookClient.reports_session("codex", str(transcript)))
+
+
+class RookSessionTest(RookHomeTest):
+    """Only agents that run where rook started them are reported."""
+
+    def test_an_agent_outside_tmux_without_the_mark_is_not_reported(self) -> None:
+        with mock.patch.dict(os.environ, {"ROOK_SESSION": ""}):
+            os.environ.pop("TMUX", None)
+            self.assertFalse(rook_client.RookConfig.is_rook_session())
+            self.assertFalse(rook_client.RookClient.reports_session("codex"))
+
+    def test_an_agent_in_a_tmux_pane_is_reported_only_when_rook_marked_it(self) -> None:
+        with mock.patch.dict(os.environ, {"ROOK_SESSION": "", "TMUX": "/tmp/t.sock,1,0", "TMUX_PANE": "%3"}):
+            with mock.patch.object(rook_client.subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess(args=[], returncode=0, stdout="\n")
+                self.assertFalse(rook_client.RookConfig.is_rook_session())
+                run.return_value = subprocess.CompletedProcess(args=[], returncode=0, stdout="1\n")
+                self.assertTrue(rook_client.RookConfig.is_rook_session())
+                self.assertEqual(run.call_args.args[0][-1], "#{@rook-session}")
+
+
+class TranscriptLinesTest(unittest.TestCase):
+    def test_a_transcript_reads_as_turns_and_tool_calls(self) -> None:
+        raw = "\n".join(json.dumps(line) for line in [
+            {"type": "user", "message": {"content": "fix the login test"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "thinking", "thinking": "hmm"},
+                {"type": "text", "text": "Looking."},
+                {"type": "tool_use", "name": "Bash", "input": {"command": "npm test"}},
+            ]}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": "{\"command\": [\"rg\", \"x\"]}"}},
+        ]).encode()
+        self.assertEqual(
+            rook_client.TranscriptLines.readable(raw),
+            ["[user] fix the login test", "[assistant] Looking.", "[tool Bash] npm test", "[tool shell] rg x"],
+        )
+
+
+class PlaybookEventsTest(unittest.TestCase):
+    def test_a_loaded_playbook_is_followed_and_its_skills_mounted(self) -> None:
+        map_resolved = {"id": "backend-review", "skills": [{"skill_id": "review"}, {"skill_id": "lint"}]}
+        list_events = rook_client.PlaybookEvents.of(SESSION, map_resolved)
+        self.assertEqual(
+            [(event["verb"], event["object"]["id"]) for event in list_events],
+            [("follows", "backend-review"), ("mounts", "review"), ("mounts", "lint")],
+        )
+
+
+@NEEDS_ROOST
+class QueueAndSendTest(RookHomeTest):
+    TEST_TOKEN = "test-token"
+
+    def start_server(self) -> "RoostServer":
+        root = self.home / "roost"
+        config = ServerConfig(
+            data_root=root,
+            host="127.0.0.1",
+            port=0,
+            token=self.TEST_TOKEN,
+            max_body_bytes=1024 * 1024,
+            tls_cert=None,
+            tls_key=None,
+        )
+        server = RoostServer(config=config, store=SessionStore(root))
+        self.addCleanup(server.resources.database.close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return server
+
+    def connect(self, port: int) -> None:
+        (self.home / "config" / "rook" / "connect.json").write_text(json.dumps({
+            "base_url": f"http://127.0.0.1:{port}",
+            "token": self.TEST_TOKEN,
+        }))
+
+    def hook(self, payload: dict[str, object]) -> None:
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(rook_client.RookClient, "start_sender") as start_sender:
+            self.assertEqual(rook_client.RookClient.hook("claude"), 0)
+        self.spawned = start_sender.called
+
+    def queued(self) -> list[str]:
+        path = rook_client.RookPaths.queue_file()
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_a_state_repeated_by_every_tool_call_is_queued_once(self) -> None:
+        self.hook(self.payload("SessionStart", cwd=str(self.home)))
+        self.hook(self.payload("PreToolUse", tool_name="Bash", tool_input={}))
+        self.hook(self.payload("PostToolUse", tool_name="Bash", tool_input={}))
+        self.hook(self.payload("PreToolUse", tool_name="Bash", tool_input={}))
+        self.assertEqual([json.loads(line)["verb"] for line in self.queued()], ["started", "state"])
+
+    def test_a_subagent_ending_leaves_its_parents_state_on_record(self) -> None:
+        self.hook(self.payload("SessionStart", cwd=str(self.home)))
+        self.hook(self.payload("PreToolUse", tool_name="Task", tool_input={}))
+        self.hook(self.payload("SubagentStop", agent_id="explore-1", agent_type="Explore"))
+        self.assertEqual(rook_client.AgentStateMemo.current(SESSION), "working")
+        self.hook(self.payload("SessionEnd"))
+        self.assertIsNone(rook_client.AgentStateMemo.current(SESSION))
+
+    def test_a_session_first_seen_partway_is_started_with_its_name(self) -> None:
+        self.hook(self.payload("UserPromptSubmit"))
+        list_events = [json.loads(line) for line in self.queued()]
+        self.assertEqual([event["verb"] for event in list_events], ["started", "state"])
+        self.assertEqual(list_events[0]["detail"]["name"], "studio")
+        self.hook(self.payload("Stop"))
+        self.assertEqual([json.loads(line)["verb"] for line in self.queued()][2:], ["state"])
+
+    def test_queued_events_reach_roost(self) -> None:
+        server = self.start_server()
+        self.connect(server.bound_port())
+        self.hook(self.payload("SessionStart", cwd=str(self.home)))
+        self.assertTrue(self.spawned)
+        self.assertEqual(rook_client.RookClient.flush(), 0)
+        agent = server.resources.get(ResourceRef("agent", SESSION))
+        self.assertEqual(agent.name, "studio")
+        self.assertEqual(self.queued(), [])
+
+    def test_events_wait_while_roost_is_away_and_go_once_it_is_back(self) -> None:
+        self.connect(1)
+        self.hook(self.payload("SessionStart", cwd=str(self.home)))
+        self.hook(self.payload("UserPromptSubmit"))
+        self.assertEqual(rook_client.RookClient.flush(), 1)
+        server = self.start_server()
+        self.connect(server.bound_port())
+        self.assertEqual(rook_client.RookClient.flush(), 0)
+        agent = server.resources.get(ResourceRef("agent", SESSION))
+        self.assertEqual(agent.map_attributes["state"], "thinking")
+
+
+
+class SessionUploadTest(QueueAndSendTest):
+    """`rook-session` sending a transcript to a roost whose body limit it outgrows."""
+
+    TEST_CHUNK_BYTES = 256 * 1024
+    TEST_TRANSCRIPT_LINES = 12000
+
+    def upload(self, path_transcript: Path) -> None:
+        path_payload = self.home / "payload.json"
+        path_payload.write_text(json.dumps({
+            "session_id": SESSION,
+            "hook_event_name": "Stop",
+            "cwd": str(self.home),
+            "transcript_path": str(path_transcript),
+        }))
+        map_env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "ROOK_CHUNK_BYTES": str(self.TEST_CHUNK_BYTES),
+        }
+        subprocess.run(
+            ["sh", str(HOST_ROOT / "bin" / "rook-session"), "run-upload", "claude", str(path_payload)],
+            env=map_env,
+            check=True,
+            timeout=60,
+        )
+
+    def test_a_transcript_past_the_body_limit_goes_up_in_chunks(self) -> None:
+        server = self.start_server()
+        self.connect(server.bound_port())
+        path_transcript = self.home / f"{SESSION}.jsonl"
+        list_lines = [json.dumps({"type": "user", "n": index, "text": "x" * 200}) for index in range(self.TEST_TRANSCRIPT_LINES)]
+        path_transcript.write_text("\n".join(list_lines) + "\n")
+        self.assertGreater(path_transcript.stat().st_size, 2 * 1024 * 1024)
+        self.upload(path_transcript)
+        chunk = server.store.read_transcript(session_id=SESSION, offset=0, limit=None)
+        self.assertEqual(chunk.data, path_transcript.read_bytes())
+        with path_transcript.open("a") as handle:
+            handle.write(json.dumps({"type": "assistant", "text": "more"}) + "\n")
+        self.upload(path_transcript)
+        chunk = server.store.read_transcript(session_id=SESSION, offset=0, limit=None)
+        self.assertEqual(chunk.data, path_transcript.read_bytes())
+
+
+class AgentCommandsTest(QueueAndSendTest):
+    """`rook agent` against a roost of the test's own."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.server = self.start_server()
+        self.connect(self.server.bound_port())
+
+    def report(self, list_events: list[dict[str, object]]) -> None:
+        self.server.events.record(list_events)
+
+    def run_client(self, list_argv: list[str]) -> str:
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout):
+            self.assertEqual(rook_client.main(list_argv), 0)
+        return stdout.getvalue()
+
+    def start_agent(self, agent_id: str, state: str, at: str, detail: dict[str, object] | None = None) -> None:
+        actor = {"kind": "agent", "id": agent_id}
+        self.report([
+            {"actor": actor, "verb": "started", "at": at, "detail": {"name": f"studio/{agent_id}", "rook_name": "studio", **(detail or {})}},
+            {"actor": actor, "verb": "state", "at": at, "detail": {"state": state}},
+        ])
+
+    def test_status_lists_those_needing_a_person_first_and_leaves_ended_ones_out(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
+        self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"cwd": "/src/payments", "git_branch": "main"})
+        self.start_agent("asking", "needs_approval", "2026-11-16T09:00:00.000+00:00")
+        self.start_agent("gone", "ended", "2026-11-16T11:00:00.000+00:00")
+        self.start_agent("busy~helper", "working", "2026-11-16T10:30:00.000+00:00", {"parent": "busy"})
+        list_rows = json.loads(self.run_client(["agent", "status", "--json"]))
+        self.assertEqual([row["id"] for row in list_rows], ["asking", "busy"])
+        self.assertTrue(list_rows[0]["needs_person"])
+        self.assertEqual(list_rows[1]["project"], "payments")
+        self.assertEqual(list_rows[1]["subagents"], 1)
+        self.assertTrue(list_rows[1]["rook_online"])
+        list_all = json.loads(self.run_client(["agent", "status", "--all", "--json"]))
+        self.assertIn("gone", [row["id"] for row in list_all])
+        self.server.roster.dismiss("busy", True)
+        self.assertEqual([row["id"] for row in json.loads(self.run_client(["agent", "status", "--json"]))], ["asking"])
+        map_all = {row["id"]: row for row in json.loads(self.run_client(["agent", "status", "--all", "--json"]))}
+        self.assertEqual(map_all["busy"]["state"], "dismissed")
+
+    def test_rook_gdb_carries_a_command_to_the_rook_and_shows_what_it_answers(self) -> None:
+        self.start_agent("debugged", "idle", "2026-11-23T01:00:00.000+00:00")
+        self.report([{"actor": {"kind": "agent", "id": "debugged"}, "verb": "caw", "detail": {"playbook": "pb", "mode": "debug", "kind": "paused", "line": 3}}])
+
+        def answer_as_the_rook() -> None:
+            for _ in range(100):
+                list_open = self.server.deliveries.open_for_rook("studio")
+                if list_open:
+                    self.server.deliveries.report("studio", list_open[0].id, "delivered", "ran inspect", None, {"state": {
+                        "playbook": "pb",
+                        "mode": "debug",
+                        "status": "paused",
+                        "frames": [{"kind": "call", "label": "task t", "line": 3, "scope": {"n": "1"}}],
+                        "pending": None,
+                        "breakpoints": [3],
+                        "trace": [{"seq": 4, "line": 2, "kind": "answered", "question": "Ready?", "answer": True, "why": "tests pass"}],
+                    }})
+                    return
+                time.sleep(0.05)
+
+        thread = threading.Thread(target=answer_as_the_rook)
+        thread.start()
+        with mock.patch.object(rook_client.GdbCommands, "GDB_POLL_SECONDS", 0.05):
+            output = self.run_client(["gdb", "inspect", "debugged", "--as-agent", "raven"])
+        thread.join(5)
+        self.assertIn("paused", output)
+        self.assertIn("n = \"1\"", output)
+        self.assertIn("breakpoints: 3", output)
+        self.assertIn("answered: Ready? -> true because tests pass", output)
+
+    def test_tail_reads_only_the_end_of_a_long_transcript(self) -> None:
+        self.server.store.begin(SessionMeta.from_request(session_id="agent-helper", map_body={"agent": "claude"}))
+        list_lines = [
+            json.dumps({"type": "user", "message": {"role": "user", "content": f"step {index}"}})
+            for index in range(5000)
+        ]
+        self.server.store.append("agent-helper", 0, ("\n".join(list_lines) + "\n").encode(), do_reset=False)
+        with mock.patch.object(rook_client.AgentCommands, "AGENT_TAIL_BYTES", 2000):
+            output = self.run_client(["agent", "tail", "busy~helper", "--steps", "3"])
+        self.assertEqual(output.splitlines(), ["[user] step 4997", "[user] step 4998", "[user] step 4999"])
+
+
+    def test_a_proposal_names_the_agent_and_sends_nothing(self) -> None:
+        self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
+        output = self.run_client(["propose", "message", "busy", "run", "the", "tests"])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual(proposal["agent_title"], "Payments")
+        self.assertEqual(proposal["text"], "run the tests")
+        self.assertTrue(proposal["id"].startswith("p-"))
+        self.assertEqual(self.server.deliveries.list_recent(agent_id="busy", limit=10), [])
+
+    def test_an_approval_is_proposed_only_while_the_agent_waits_on_one(self) -> None:
+        self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00")
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "approve", "busy", "--choice", "once"]), 1)
+        self.assertIn("not waiting for an approval", stderr.getvalue())
+        self.start_agent("asking", "needs_approval", "2026-11-16T10:00:00.000+00:00")
+        proposal = json.loads(self.run_client(["propose", "approve", "asking", "--choice", "deny"]).splitlines()[0])["proposal"]
+        self.assertEqual((proposal["action"], proposal["choice"]), ("approve", "deny"))
+
+    def test_a_new_session_is_proposed_on_an_online_rook(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
+        output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src/api", "fix", "the", "flaky", "test"])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual(proposal["rook"], "studio")
+        self.assertEqual(proposal["cwd"], "/src/api")
+        self.assertEqual(proposal["text"], "fix the flaky test")
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "disconnected"}])
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src/api"]), 1)
+        self.assertIn("offline", stderr.getvalue())
+
+    def test_a_new_session_is_proposed_as_an_account_the_rook_reports(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected", "detail": {"accounts": [
+            {"harness": "claude", "account": "~/.claude-work", "email": "", "installed": True, "logged_in": True},
+        ]}}])
+        output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src", "--account", "~/.claude-work", "--model", "opus"])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual((proposal["account"], proposal["model"]), ("~/.claude-work", "opus"))
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--account", "~/.claude-home"]), 1)
+        self.assertIn("no claude account", stderr.getvalue())
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--debug"]), 1)
+        self.assertIn("--playbook", stderr.getvalue())
+
+    def test_a_playbook_is_proposed_for_a_running_agent_and_sent_directly_by_a_person(self) -> None:
+        self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "playbook", "busy", "review"]), 1)
+        self.assertIn("no such playbook", stderr.getvalue())
+        self.server.catalog.create("playbook", {"id": "review", "name": "Review", "skills": []})
+        output = self.run_client(["propose", "playbook", "busy", "review", "review", "the", "diff"])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual((proposal["action"], proposal["playbook"], proposal["text"]), ("playbook", "review", "review the diff"))
+        self.assertEqual(self.server.deliveries.list_recent(agent_id="busy", limit=10), [])
+        self.run_client(["playbook", "busy", "review", "--as-person"])
+        list_sent = self.server.deliveries.list_recent(agent_id="busy", limit=10)
+        self.assertEqual([(delivery.kind, delivery.map_options) for delivery in list_sent], [("playbook", {"playbook": "review"})])
+
+    def test_an_edit_to_a_playbook_is_proposed_only_when_the_program_still_parses(self) -> None:
+        source = 'rule "be brief"\ntask go\n  do "Go."\nstart go\n'
+        self.server.catalog.create("playbook", {"id": "review", "name": "Review", "source": source})
+        output = self.run_client([
+            "propose", "edit-playbook", "review", "--lines", "3",
+            "--text", '  do "Read the diff."\n  do "Go."', "--summary", "read first",
+        ])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual((proposal["action"], proposal["playbook"], proposal["agent_title"], proposal["text"]), ("edit_playbook", "review", "Review", "read first"))
+        self.assertEqual(proposal["payload"], {
+            "start_line": 3,
+            "end_line": 3,
+            "original": '  do "Go."\n',
+            "replacement": '  do "Read the diff."\n  do "Go."\n',
+        })
+        self.assertEqual(self.server.playbooks.get("review").source, source)
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "edit-playbook", "review", "--lines", "3", "--text", "  dance"]), 1)
+            self.assertEqual(rook_client.main(["propose", "edit-playbook", "review", "--lines", "4-9", "--text", "x"]), 1)
+        self.assertIn("would not parse", stderr.getvalue())
+        self.assertIn("lines 1 to 4", stderr.getvalue())
+
+    def test_a_proposal_is_kept_for_rollrook_however_its_output_is_passed_on(self) -> None:
+        self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
+        kept = self.home / "proposals.jsonl"
+        with mock.patch.dict(os.environ, {"ROOK_PROPOSALS_FILE": str(kept)}):
+            self.run_client(["propose", "message", "busy", "run", "the", "tests", "--as-agent", "raven-1"])
+        list_kept = [json.loads(line)["proposal"] for line in kept.read_text().splitlines()]
+        self.assertEqual([(proposal["action"], proposal["text"]) for proposal in list_kept], [("message", "run the tests")])
+
+    def test_a_new_session_on_a_machine_named_by_its_host_name_goes_to_its_rook(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "alibaba-b300-0"}, "verb": "connected", "detail": {"machine": {"hostname": "netpreme-0"}}}])
+        output = self.run_client(["propose", "spawn", "netpreme-0", "--cwd", "/src/api", "go"])
+        self.assertEqual(json.loads(output.splitlines()[0])["proposal"]["rook"], "alibaba-b300-0")
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "spawn", "nowhere", "--cwd", "/src/api"]), 1)
+        self.assertIn("no rook nowhere", stderr.getvalue())
+
+    def test_rook_is_proposed_for_a_host_without_one_online(self) -> None:
+        (self.home / "config" / "rook" / "hosts.json").write_text(json.dumps({
+            "hosts": [
+                {"alias": "hacc", "address": "xacchead", "rook": None, "online": False, "workdirs": []},
+                {"alias": "b300", "address": "47.0.0.1", "rook": "alibaba-b300-0", "online": True, "workdirs": []},
+            ],
+        }))
+        proposal = json.loads(self.run_client(["propose", "install-rook", "hacc"]).splitlines()[0])["proposal"]
+        self.assertEqual((proposal["action"], proposal["host"], proposal["rook"]), ("install_rook", "hacc", "hacc"))
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "install-rook", "b300"]), 1)
+            self.assertEqual(rook_client.main(["propose", "install-rook", "hacc", "--name", "bad name"]), 1)
+        self.assertIn("already", stderr.getvalue())
+
+    def test_a_parent_workdir_is_proposed_for_a_host_rollrook_knows(self) -> None:
+        (self.home / "config" / "rook" / "hosts.json").write_text(json.dumps({
+            "hosts": [{"alias": "b300", "address": "47.0.0.1", "rook": "alibaba-b300-0", "online": True, "workdirs": []}],
+        }))
+        output = self.run_client(["propose", "workdir", "alibaba-b300-0", "/mnt/projects/", "--parent"])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual(
+            (proposal["action"], proposal["host"], proposal["cwd"], proposal["is_parent"]),
+            ("add_workdir", "b300", "/mnt/projects/", True),
+        )
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "workdir", "elsewhere", "/x"]), 1)
+        self.assertIn("no host elsewhere", stderr.getvalue())
+
+    def test_an_ended_agent_takes_no_proposal(self) -> None:
+        self.start_agent("gone", "ended", "2026-11-16T10:00:00.000+00:00")
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "message", "gone", "hello"]), 1)
+        self.assertIn("has ended", stderr.getvalue())
+
+
+
+FAKE_ROOKRT = r"""#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_ROOKRT_LOG"], "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\n")
+if sys.argv[1:3] == ["run", "start"]:
+    print(json.dumps({"run": "r1", "session": sys.argv[sys.argv.index("--session") + 1]}))
+elif sys.argv[1] == "hook" and sys.argv[3] == "Stop":
+    print(json.dumps({"decision": "block", "reason": "[playbook pb, line 2] Step one.", "systemMessage": "playbook warning: w"}))
+elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "Standing rules of playbook pb:\n- be brief"}}))
+elif sys.argv[1] == "debug":
+    print(json.dumps({"state": {"playbook": "pb", "threads": []}, "instruction": "Go on."}))
+"""
+
+
+class FakeRookrtTest(RookHomeTest):
+    """rook-client against a stand-in rookrt that logs how it was called and answers as rookrt does."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        binary = self.home / "rookrt"
+        binary.write_text(FAKE_ROOKRT)
+        binary.chmod(0o755)
+        self.calls = self.home / "rookrt-calls.jsonl"
+        patcher = mock.patch.dict(os.environ, {"ROOKRT_BIN": str(binary), "FAKE_ROOKRT_LOG": str(self.calls)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("ROOKRT_MODE", "ROOK_CAW_MODE"):
+            os.environ.pop(name, None)
+
+    def list_calls(self) -> list[dict[str, object]]:
+        if not self.calls.exists():
+            return []
+        return [json.loads(line) for line in self.calls.read_text().splitlines()]
+
+
+class PlaybookRunTest(FakeRookrtTest):
+    """The session's hooks going to the rookrt run its pane's playbook drives."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/t.sock,1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "claude", str(self.home))
+        rook_client.AgentStateMemo.is_new(SESSION, "idle")
+        self.write_playbook("pb")
+        self.pane_playbook = "pb"
+        patcher = mock.patch.object(
+            rook_client.PlaybookRun,
+            "playbook_of_pane",
+            side_effect=lambda socket, pane: self.pane_playbook,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_playbook(self, playbook_id: str) -> None:
+        resolved = rook_client.PlaybookRun.playbooks_dir() / f"{playbook_id}.json"
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_text(json.dumps({"id": playbook_id, "source": "...", "rookbin": {"format": "rookbin", "id": playbook_id}}))
+
+    def hook(self, map_payload: dict[str, object]) -> str:
+        stdout = io.StringIO()
+        payload = {"session_id": SESSION, "cwd": str(self.home), **map_payload}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(rook_client.RookClient, "start_sender"):
+            self.assertEqual(rook_client.RookClient.hook("claude"), 0)
+        return stdout.getvalue()
+
+    def test_a_run_starts_once_and_takes_every_hook(self) -> None:
+        output = json.loads(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))
+        self.assertIn("- be brief", output["hookSpecificOutput"]["additionalContext"])
+        output = json.loads(self.hook({"hook_event_name": "Stop"}))
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("Step one.", output["reason"])
+        self.assertEqual(output["systemMessage"], "playbook warning: w")
+        list_calls = self.list_calls()
+        self.assertEqual([call["argv"][:2] for call in list_calls], [["run", "start"], ["hook", "claude"], ["hook", "claude"]])
+        start = list_calls[0]["argv"]
+        self.assertEqual(start[start.index("--mode") + 1], "use")
+        self.assertEqual(start[start.index("--playbook") + 1], "pb")
+        program = Path(start[start.index("--program") + 1])
+        self.assertEqual(json.loads(program.read_text()), {"format": "rookbin", "id": "pb"})
+        self.assertEqual(json.loads(list_calls[2]["stdin"])["hook_event_name"], "Stop")
+
+    def test_the_held_messages_and_the_step_go_in_one_reason(self) -> None:
+        rook_client.Mailbox.put(SESSION, "d-1", "the api is up")
+        output = json.loads(self.hook({"hook_event_name": "Stop"}))
+        self.assertIn("the api is up", output["reason"])
+        self.assertIn("Step one.", output["reason"])
+
+    def test_a_new_playbook_in_the_pane_starts_a_new_run_in_the_same_mode(self) -> None:
+        with mock.patch.dict(os.environ, {"ROOKRT_MODE": "debug"}):
+            self.hook({"hook_event_name": "Stop"})
+        self.write_playbook("other")
+        self.pane_playbook = "other"
+        self.hook({"hook_event_name": "Stop"})
+        list_starts = [call["argv"] for call in self.list_calls() if call["argv"][:2] == ["run", "start"]]
+        self.assertEqual(len(list_starts), 2)
+        self.assertEqual([start[start.index("--mode") + 1] for start in list_starts], ["debug", "debug"])
+        self.assertEqual(list_starts[1][list_starts[1].index("--playbook") + 1], "other")
+
+    def test_a_pane_without_a_playbook_or_a_program_drives_no_run(self) -> None:
+        self.pane_playbook = ""
+        self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
+        self.pane_playbook = "missing"
+        self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
+        self.assertEqual(self.list_calls(), [])
+
+    def test_the_old_debug_variable_still_starts_a_run_under_the_debugger(self) -> None:
+        with mock.patch.dict(os.environ, {"ROOK_CAW_MODE": "debug"}):
+            self.assertEqual(rook_client.RookRuntime.mode_here(), "debug")
+        self.assertEqual(rook_client.RookRuntime.mode_here(), "use")
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TeamCommandsTest(QueueAndSendTest):
+    """Teams as an agent sees them through rook: told at its start, told of changes, and messaging them."""
+
+    report = AgentCommandsTest.report
+    run_client = AgentCommandsTest.run_client
+    start_agent = AgentCommandsTest.start_agent
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.server = self.start_server()
+        self.connect(self.server.bound_port())
+        for agent_id in ("a", "b", "c"):
+            self.start_agent(agent_id, "idle", "2026-11-17T10:00:00.000+00:00", {"title": f"agent {agent_id}"})
+        self.server.catalog.create("team", {"id": "api", "name": "API", "attributes": {"goal": "ship v2"}})
+        self.server.roster.join("api", "a", "server", None)
+        self.server.roster.join("api", "b", "tests", None)
+        patcher = mock.patch.object(rook_client.AgentPane, "session_here", return_value="a")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def hook_output(self, payload: dict[str, object]) -> dict[str, object] | None:
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout):
+            self.hook(payload)
+        return json.loads(stdout.getvalue()) if stdout.getvalue() else None
+
+    def test_a_starting_session_is_told_its_teams_and_teammates(self) -> None:
+        output = self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"})
+        context = output["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Team API (id api), goal: ship v2", context)
+        self.assertIn("- you, agent a", context)
+        self.assertIn("duty here: tests", context)
+        self.assertIn("rook team send", context)
+
+    def test_a_teammate_is_placed_by_its_rook_with_its_machine_beside(self) -> None:
+        self.start_agent("b", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "agent b", "machine": {"hostname": "netpreme-0"}})
+        output = self.run_client(["team", "roster", "api"])
+        self.assertIn("on rook studio (host netpreme-0)", output)
+
+    def test_a_session_in_no_team_is_told_nothing(self) -> None:
+        self.assertIsNone(self.hook_output({"session_id": "c", "hook_event_name": "SessionStart"}))
+
+    def test_a_launched_session_joins_its_teams_before_it_is_told_them(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
+        self.server.link.spawn_on_rook(
+            ResourceRef("person", "user"),
+            "studio",
+            "",
+            {"cwd": "/src", "launch": "l-new", "teams": [{"team": "api", "duty": "docs"}]},
+        )
+        with mock.patch.dict(os.environ, {"ROOK_LAUNCH": "l-new"}):
+            output = self.hook_output({"session_id": "d", "hook_event_name": "SessionStart"})
+        self.assertIn("- you, agent d", output["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.server.roster.members_of(self.server.roster.teams()[0])["d"]["duty"], "docs")
+
+    def test_a_prompt_is_told_what_changed_in_its_teams(self) -> None:
+        self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"})
+        self.server.roster.join("api", "c", "docs", None)
+        self.server.roster.leave("api", "b", None)
+        with mock.patch.object(rook_client.TeamBriefing, "BRIEFING_CHECK_SECONDS", 0):
+            output = self.hook_output({"session_id": "a", "hook_event_name": "UserPromptSubmit"})
+            context = output["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("agent c joined as: docs", context)
+            self.assertIn("agent b left", context)
+            self.assertIsNone(self.hook_output({"session_id": "a", "hook_event_name": "UserPromptSubmit"}))
+
+    def test_a_prompt_is_told_of_a_team_it_joined_after_it_started(self) -> None:
+        self.assertIsNone(self.hook_output({"session_id": "c", "hook_event_name": "SessionStart"}))
+        self.server.roster.join("api", "c", "docs", None)
+        with mock.patch.object(rook_client.TeamBriefing, "BRIEFING_CHECK_SECONDS", 0):
+            output = self.hook_output({"session_id": "c", "hook_event_name": "UserPromptSubmit"})
+        self.assertIn("You joined team API (api) as: docs.", output["hookSpecificOutput"]["additionalContext"])
+
+    def test_an_answer_and_a_team_message_carry_their_thread(self) -> None:
+        first = self.run_client(["message", "b", "does", "the", "schema", "hold?"]).split()
+        thread = first[first.index("thread") + 1]
+        self.run_client(["message", "b", "--thread", thread, "--no-reply", "never", "mind"])
+        list_sent = self.server.deliveries.list_recent(agent_id="b", limit=10)
+        self.assertEqual({delivery.map_options["thread"] for delivery in list_sent}, {thread})
+        self.assertTrue(list_sent[0].map_options["no_reply"])
+        self.run_client(["team", "send", "api", "v2", "is", "tagged"])
+        self.assertEqual(self.server.deliveries.list_recent(agent_id="b", limit=10)[0].map_options["team"], "api")
+        inbox = self.run_client(["inbox"])
+        self.assertIn("to b", inbox)
+        self.assertIn("v2 is tagged", inbox)
+
+    def test_raven_in_a_team_is_named_for_what_it_is(self) -> None:
+        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
+        self.server.roster.join("api", "raven", "directs the release", None)
+        output = self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"})
+        context = output["hookSpecificOutput"]["additionalContext"]
+        self.assertIn('agent raven "Release check" is Raven, the user\'s assistant in RollRook', context)
+        self.assertIn("duty here: directs the release", context)
+
+    def test_raven_messages_its_teammates_as_itself(self) -> None:
+        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
+        self.server.roster.join("api", "raven", "directs the release", None)
+        with mock.patch.object(rook_client.AgentPane, "session_here", return_value="raven"):
+            self.run_client(["message", "a", "is", "v2", "tagged?"])
+        [delivery] = self.server.deliveries.list_recent(agent_id="a", limit=1)
+        self.assertEqual(delivery.sender, ResourceRef("agent", "raven"))
+        self.assertEqual(delivery.map_options["sender_rook"], "rollrook")
+
+    def test_raven_interrupts_a_teammate_with_a_message_and_an_agent_cannot(self) -> None:
+        self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
+        self.server.roster.join("api", "raven", "directs the release", None)
+        with mock.patch.object(rook_client.AgentPane, "session_here", return_value="raven"):
+            self.run_client(["message", "a", "--interrupt", "stop,", "the", "schema", "changed"])
+            self.run_client(["team", "send", "api", "--interrupt", "hold", "the", "release"])
+        self.assertTrue(all(
+            delivery.map_options["interrupt"]
+            for delivery in self.server.deliveries.list_recent(agent_id="a", limit=2)
+        ))
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(rook_client.main(["message", "b", "--as-agent", "a", "--interrupt", "stop"]), 1)
+
+    def test_role_and_focus_go_on_the_agents_card(self) -> None:
+        self.run_client(["me", "role", "API", "owner"])
+        self.run_client(["me", "focus", "auth", "tokens"])
+        map_attributes = self.server.resources.get(ResourceRef("agent", "a")).map_attributes
+        self.assertEqual((map_attributes["role"], map_attributes["focus"]), ("API owner", "auth tokens"))
+        self.assertEqual((map_attributes["role_source"], map_attributes["focus_source"]), ("agent", "agent"))
+        self.assertIn("role: API owner", self.run_client(["me"]))
+        self.assertIn("now: auth tokens", self.run_client(["team", "roster", "api"]))
+
+    def test_a_new_session_is_proposed_with_its_teams_and_role(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
+        output = self.run_client([
+            "propose", "spawn", "studio", "--cwd", "/src/api", "--role", "load tester", "--team", "api:benchmarks",
+        ])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual(proposal["teams"], [{"team": "api", "duty": "benchmarks"}])
+        self.assertEqual(proposal["role"], "load tester")
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--team", "nope"]), 1)
+        self.assertIn("no such team", stderr.getvalue())
+
+    def test_team_changes_are_proposed_and_checked(self) -> None:
+        join = json.loads(self.run_client(["propose", "join", "api", "c", "--duty", "docs"]).splitlines()[0])["proposal"]
+        self.assertEqual((join["action"], join["team_title"], join["duty"]), ("join", "API", "docs"))
+        made = json.loads(self.run_client(["propose", "create-team", "web", "--name", "Web"]).splitlines()[0])["proposal"]
+        self.assertEqual((made["action"], made["team"]), ("create_team", "web"))
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "leave", "api", "c"]), 1)
+            self.assertEqual(rook_client.main(["propose", "create-team", "api", "--name", "API"]), 1)
+        self.assertEqual(self.server.roster.members_of(self.server.roster.teams()[0]).keys(), {"a", "b"})
+
+    def test_hosts_are_read_as_rollrook_wrote_them(self) -> None:
+        (self.home / "config" / "rook" / "hosts.json").write_text(json.dumps({
+            "hosts": [{
+                "alias": "b300",
+                "address": "zobin@b300",
+                "rook": "alibaba-b300-0",
+                "online": True,
+                "workdirs": [{"name": "G-Watch", "path": "/home/zobin/G-Watch", "harness": "claude", "teams": [{"team": "api", "duty": "kernels"}]}],
+            }],
+            "rooks_without_host": [{"rook": "laptop", "online": False}],
+        }))
+        output = self.run_client(["host", "list"])
+        self.assertIn("b300 (zobin@b300): rook alibaba-b300-0, online", output)
+        self.assertIn("workdir G-Watch: /home/zobin/G-Watch, claude, team api:kernels", output)
+        self.assertIn("rook laptop (no ssh host here): offline", output)

@@ -1,0 +1,826 @@
+{
+ "\non edit \"src/**\" if sh \"test -f marker\"\n  let check = sh \"echo checked; exit 3\"\n  if not check.ok\n    do \"The check said {check.out} with {check.code}.\"\ntask t\n  while sh \"test ! -f done\" max 2\n    do \"Work.\"\n    break\n  run other\n  do \"Back from the run.\"\ntask other\n  stop\nstart t\n": {
+  "constants": {},
+  "handlers": [
+   {
+    "body": [
+     {
+      "kind": "let",
+      "line": 3,
+      "name": "check",
+      "value": {
+       "command": "echo checked; exit 3",
+       "kind": "sh"
+      }
+     },
+     {
+      "branches": [
+       {
+        "body": [
+         {
+          "kind": "do",
+          "line": 5,
+          "text": "The check said {check.out} with {check.code}."
+         }
+        ],
+        "condition": {
+         "kind": "not",
+         "operand": {
+          "kind": "value",
+          "value": {
+           "field": "ok",
+           "kind": "ref",
+           "name": "check"
+          }
+         }
+        },
+        "line": 4
+       }
+      ],
+      "else": null,
+      "kind": "if",
+      "line": 4
+     }
+    ],
+    "condition": {
+     "kind": "value",
+     "value": {
+      "command": "test -f marker",
+      "kind": "sh"
+     }
+    },
+    "event": "edit",
+    "line": 2,
+    "pattern": "src/**"
+   }
+  ],
+  "rules": [],
+  "start": {
+   "line": 14,
+   "task": "t"
+  },
+  "tasks": {
+   "other": {
+    "body": [
+     {
+      "kind": "stop",
+      "line": 13
+     }
+    ],
+    "line": 12,
+    "name": "other",
+    "rules": [],
+    "tasks": {}
+   },
+   "t": {
+    "body": [
+     {
+      "body": [
+       {
+        "kind": "do",
+        "line": 8,
+        "text": "Work."
+       },
+       {
+        "kind": "break",
+        "line": 9
+       }
+      ],
+      "condition": {
+       "kind": "value",
+       "value": {
+        "command": "test ! -f done",
+        "kind": "sh"
+       }
+      },
+      "kind": "while",
+      "line": 7,
+      "max": 2
+     },
+     {
+      "kind": "run",
+      "line": 10,
+      "path": [
+       "other"
+      ],
+      "task": "other"
+     },
+     {
+      "kind": "do",
+      "line": 11,
+      "text": "Back from the run."
+     }
+    ],
+    "line": 6,
+    "name": "t",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ },
+ "\nrule \"be brief, and leave \\\\cite\\{\\} empty\"\ntask fix\n  let issues = ask list \"Which issues are open?\"\n  for issue in issues\n    do \"Reproduce {issue}.\"\n    if ask \"Did {issue} reproduce?\"\n      do \"Fix {issue}.\"\n    else\n      do \"Note the versions for {issue}.\"\nstart fix\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [
+   {
+    "line": 2,
+    "text": "be brief, and leave \\cite{{}} empty"
+   }
+  ],
+  "start": {
+   "line": 11,
+   "task": "fix"
+  },
+  "tasks": {
+   "fix": {
+    "body": [
+     {
+      "kind": "let",
+      "line": 4,
+      "name": "issues",
+      "value": {
+       "form": "list",
+       "kind": "ask",
+       "question": "Which issues are open?"
+      }
+     },
+     {
+      "body": [
+       {
+        "kind": "do",
+        "line": 6,
+        "text": "Reproduce {issue}."
+       },
+       {
+        "branches": [
+         {
+          "body": [
+           {
+            "kind": "do",
+            "line": 8,
+            "text": "Fix {issue}."
+           }
+          ],
+          "condition": {
+           "kind": "value",
+           "value": {
+            "form": "yes",
+            "kind": "ask",
+            "question": "Did {issue} reproduce?"
+           }
+          },
+          "line": 7
+         }
+        ],
+        "else": [
+         {
+          "kind": "do",
+          "line": 10,
+          "text": "Note the versions for {issue}."
+         }
+        ],
+        "kind": "if",
+        "line": 7
+       }
+      ],
+      "iterable": {
+       "field": null,
+       "kind": "ref",
+       "name": "issues"
+      },
+      "kind": "for",
+      "line": 5,
+      "name": "issue"
+     }
+    ],
+    "line": 3,
+    "name": "fix",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ },
+ "let stage = \"rc1\"\ntask release\n  defer do \"Delete tmp.\"\n  defer\n    if error\n      do \"Report: {error}\"\n  if not ask \"Do the tests pass?\"\n    fail \"the tests failed on {stage}\"\n  do \"Tag it.\"\ntask main\n  run release\n  if error\n    do \"The release failed: {error}\"\n  do \"Done.\"\nstart main\n": {
+  "constants": {
+   "stage": {
+    "kind": "text",
+    "text": "rc1"
+   }
+  },
+  "handlers": [],
+  "rules": [],
+  "start": {
+   "line": 15,
+   "task": "main"
+  },
+  "tasks": {
+   "main": {
+    "body": [
+     {
+      "kind": "run",
+      "line": 11,
+      "path": [
+       "release"
+      ],
+      "task": "release"
+     },
+     {
+      "branches": [
+       {
+        "body": [
+         {
+          "kind": "do",
+          "line": 13,
+          "text": "The release failed: {error}"
+         }
+        ],
+        "condition": {
+         "kind": "value",
+         "value": {
+          "field": null,
+          "kind": "ref",
+          "name": "error"
+         }
+        },
+        "line": 12
+       }
+      ],
+      "else": null,
+      "kind": "if",
+      "line": 12
+     },
+     {
+      "kind": "do",
+      "line": 14,
+      "text": "Done."
+     }
+    ],
+    "line": 10,
+    "name": "main",
+    "rules": [],
+    "tasks": {}
+   },
+   "release": {
+    "body": [
+     {
+      "body": [
+       {
+        "kind": "do",
+        "line": 3,
+        "text": "Delete tmp."
+       }
+      ],
+      "kind": "defer",
+      "line": 3
+     },
+     {
+      "body": [
+       {
+        "branches": [
+         {
+          "body": [
+           {
+            "kind": "do",
+            "line": 6,
+            "text": "Report: {error}"
+           }
+          ],
+          "condition": {
+           "kind": "value",
+           "value": {
+            "field": null,
+            "kind": "ref",
+            "name": "error"
+           }
+          },
+          "line": 5
+         }
+        ],
+        "else": null,
+        "kind": "if",
+        "line": 5
+       }
+      ],
+      "kind": "defer",
+      "line": 4
+     },
+     {
+      "branches": [
+       {
+        "body": [
+         {
+          "kind": "fail",
+          "line": 8,
+          "text": "the tests failed on {stage}"
+         }
+        ],
+        "condition": {
+         "kind": "not",
+         "operand": {
+          "kind": "value",
+          "value": {
+           "form": "yes",
+           "kind": "ask",
+           "question": "Do the tests pass?"
+          }
+         }
+        },
+        "line": 7
+       }
+      ],
+      "else": null,
+      "kind": "if",
+      "line": 7
+     },
+     {
+      "kind": "do",
+      "line": 9,
+      "text": "Tag it."
+     }
+    ],
+    "line": 2,
+    "name": "release",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ },
+ "rule \"be brief\"\ntask ship\n  task check\n    rule \"run the slow tests too\"\n    if ask \"Is the build clean?\"\n      do \"Run the tests.\"\n    return \"all pass\"\n  let job = async run check\n  do \"Write the changelog.\"\n  wait job\n  do \"Check said: {job.result} [{job.error}]\"\nstart ship\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [
+   {
+    "line": 1,
+    "text": "be brief"
+   }
+  ],
+  "start": {
+   "line": 12,
+   "task": "ship"
+  },
+  "tasks": {
+   "ship": {
+    "body": [
+     {
+      "kind": "let",
+      "line": 8,
+      "name": "job",
+      "value": {
+       "kind": "async",
+       "path": [
+        "ship",
+        "check"
+       ],
+       "task": "check"
+      }
+     },
+     {
+      "kind": "do",
+      "line": 9,
+      "text": "Write the changelog."
+     },
+     {
+      "kind": "wait",
+      "line": 10,
+      "names": [
+       "job"
+      ]
+     },
+     {
+      "kind": "do",
+      "line": 11,
+      "text": "Check said: {job.result} [{job.error}]"
+     }
+    ],
+    "line": 2,
+    "name": "ship",
+    "rules": [],
+    "tasks": {
+     "check": {
+      "body": [
+       {
+        "branches": [
+         {
+          "body": [
+           {
+            "kind": "do",
+            "line": 6,
+            "text": "Run the tests."
+           }
+          ],
+          "condition": {
+           "kind": "value",
+           "value": {
+            "form": "yes",
+            "kind": "ask",
+            "question": "Is the build clean?"
+           }
+          },
+          "line": 5
+         }
+        ],
+        "else": null,
+        "kind": "if",
+        "line": 5
+       },
+       {
+        "kind": "return",
+        "line": 7,
+        "value": {
+         "kind": "text",
+         "text": "all pass"
+        }
+       }
+      ],
+      "line": 3,
+      "name": "check",
+      "rules": [
+       {
+        "line": 4,
+        "text": "run the slow tests too"
+       }
+      ],
+      "tasks": {}
+     }
+    }
+   }
+  }
+ },
+ "rule \"top\"\ntask release\n  rule \"no dirty tags\"\n  task check\n    rule \"slow tests too\"\n    do \"Run the tests.\"\n  run check\n  do \"Tag it.\"\nstart release\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [
+   {
+    "line": 1,
+    "text": "top"
+   }
+  ],
+  "start": {
+   "line": 9,
+   "task": "release"
+  },
+  "tasks": {
+   "release": {
+    "body": [
+     {
+      "kind": "run",
+      "line": 7,
+      "path": [
+       "release",
+       "check"
+      ],
+      "task": "check"
+     },
+     {
+      "kind": "do",
+      "line": 8,
+      "text": "Tag it."
+     }
+    ],
+    "line": 2,
+    "name": "release",
+    "rules": [
+     {
+      "line": 3,
+      "text": "no dirty tags"
+     }
+    ],
+    "tasks": {
+     "check": {
+      "body": [
+       {
+        "kind": "do",
+        "line": 6,
+        "text": "Run the tests."
+       }
+      ],
+      "line": 4,
+      "name": "check",
+      "rules": [
+       {
+        "line": 5,
+        "text": "slow tests too"
+       }
+      ],
+      "tasks": {}
+     }
+    }
+   }
+  }
+ },
+ "task broken\n  defer do \"Clean up after {error}.\"\n  for item in \"not a list\"\n    do \"{item}\"\n  do \"Never.\"\ntask stopping\n  defer do \"Clean up the stop.\"\n  if true\n    stop\n  do \"Never either.\"\ntask main\n  run broken\n  run stopping\n  do \"Error now: [{error}]\"\nstart main\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [],
+  "start": {
+   "line": 15,
+   "task": "main"
+  },
+  "tasks": {
+   "broken": {
+    "body": [
+     {
+      "body": [
+       {
+        "kind": "do",
+        "line": 2,
+        "text": "Clean up after {error}."
+       }
+      ],
+      "kind": "defer",
+      "line": 2
+     },
+     {
+      "body": [
+       {
+        "kind": "do",
+        "line": 4,
+        "text": "{item}"
+       }
+      ],
+      "iterable": {
+       "kind": "text",
+       "text": "not a list"
+      },
+      "kind": "for",
+      "line": 3,
+      "name": "item"
+     },
+     {
+      "kind": "do",
+      "line": 5,
+      "text": "Never."
+     }
+    ],
+    "line": 1,
+    "name": "broken",
+    "rules": [],
+    "tasks": {}
+   },
+   "main": {
+    "body": [
+     {
+      "kind": "run",
+      "line": 12,
+      "path": [
+       "broken"
+      ],
+      "task": "broken"
+     },
+     {
+      "kind": "run",
+      "line": 13,
+      "path": [
+       "stopping"
+      ],
+      "task": "stopping"
+     },
+     {
+      "kind": "do",
+      "line": 14,
+      "text": "Error now: [{error}]"
+     }
+    ],
+    "line": 11,
+    "name": "main",
+    "rules": [],
+    "tasks": {}
+   },
+   "stopping": {
+    "body": [
+     {
+      "body": [
+       {
+        "kind": "do",
+        "line": 7,
+        "text": "Clean up the stop."
+       }
+      ],
+      "kind": "defer",
+      "line": 7
+     },
+     {
+      "branches": [
+       {
+        "body": [
+         {
+          "kind": "stop",
+          "line": 9
+         }
+        ],
+        "condition": {
+         "kind": "literal",
+         "truth": true
+        },
+        "line": 8
+       }
+      ],
+      "else": null,
+      "kind": "if",
+      "line": 8
+     },
+     {
+      "kind": "do",
+      "line": 10,
+      "text": "Never either."
+     }
+    ],
+    "line": 6,
+    "name": "stopping",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ },
+ "task ship\n  defer do \"Clean up.\"\n  async run lint\n  do \"Write the changelog.\"\ntask lint\n  do \"Lint.\"\nstart ship\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [],
+  "start": {
+   "line": 7,
+   "task": "ship"
+  },
+  "tasks": {
+   "lint": {
+    "body": [
+     {
+      "kind": "do",
+      "line": 6,
+      "text": "Lint."
+     }
+    ],
+    "line": 5,
+    "name": "lint",
+    "rules": [],
+    "tasks": {}
+   },
+   "ship": {
+    "body": [
+     {
+      "body": [
+       {
+        "kind": "do",
+        "line": 2,
+        "text": "Clean up."
+       }
+      ],
+      "kind": "defer",
+      "line": 2
+     },
+     {
+      "kind": "async",
+      "line": 3,
+      "path": [
+       "lint"
+      ],
+      "task": "lint"
+     },
+     {
+      "kind": "do",
+      "line": 4,
+      "text": "Write the changelog."
+     }
+    ],
+    "line": 1,
+    "name": "ship",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ },
+ "task t\n  do \"One.\"\n  do \"Two.\"\nstart t\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [],
+  "start": {
+   "line": 4,
+   "task": "t"
+  },
+  "tasks": {
+   "t": {
+    "body": [
+     {
+      "kind": "do",
+      "line": 2,
+      "text": "One."
+     },
+     {
+      "kind": "do",
+      "line": 3,
+      "text": "Two."
+     }
+    ],
+    "line": 1,
+    "name": "t",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ },
+ "task t\n  do \"One.\"\nstart t\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [],
+  "start": {
+   "line": 3,
+   "task": "t"
+  },
+  "tasks": {
+   "t": {
+    "body": [
+     {
+      "kind": "do",
+      "line": 2,
+      "text": "One."
+     }
+    ],
+    "line": 1,
+    "name": "t",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ },
+ "task t\n  if ask \"Ready?\"\n    do \"Go.\"\nstart t\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [],
+  "start": {
+   "line": 4,
+   "task": "t"
+  },
+  "tasks": {
+   "t": {
+    "body": [
+     {
+      "branches": [
+       {
+        "body": [
+         {
+          "kind": "do",
+          "line": 3,
+          "text": "Go."
+         }
+        ],
+        "condition": {
+         "kind": "value",
+         "value": {
+          "form": "yes",
+          "kind": "ask",
+          "question": "Ready?"
+         }
+        },
+        "line": 2
+       }
+      ],
+      "else": null,
+      "kind": "if",
+      "line": 2
+     }
+    ],
+    "line": 1,
+    "name": "t",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ },
+ "task t\n  let n = \"1\"\n  do \"One {n}.\"\n  do \"Two.\"\nstart t\n": {
+  "constants": {},
+  "handlers": [],
+  "rules": [],
+  "start": {
+   "line": 5,
+   "task": "t"
+  },
+  "tasks": {
+   "t": {
+    "body": [
+     {
+      "kind": "let",
+      "line": 2,
+      "name": "n",
+      "value": {
+       "kind": "text",
+       "text": "1"
+      }
+     },
+     {
+      "kind": "do",
+      "line": 3,
+      "text": "One {n}."
+     },
+     {
+      "kind": "do",
+      "line": 4,
+      "text": "Two."
+     }
+    ],
+    "line": 1,
+    "name": "t",
+    "rules": [],
+    "tasks": {}
+   }
+  }
+ }
+}

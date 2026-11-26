@@ -1,0 +1,59 @@
+# The live link
+
+Once `rook connect` names a server, `rook-link` holds a WebSocket open to it. Setup installs it as a user service (a launchd agent on macOS, a systemd user unit on Linux) that idles until the machine is connected, and follows `rook connect` and `rook disconnect` on its own. Over the link it sends the agents' events, and it takes the prompts and messages meant for this machine's agents.
+
+```bash
+rook link                    # is the link up, and to where
+rook link prompts off        # stop prompts reaching agents here; `on` again to allow them
+rook message <agent> <text>  # send another agent a message, as the agent in this pane
+```
+
+## Accounts
+
+`rook-link` tells roost the code agent accounts on its machine as it connects, and again whenever they change, looking every two minutes (`CodeAgentAccounts`): Claude Code's own, with its state in `~/.claude.json`, and each folder `~/.claude-<name>` holding a `.claude.json` of its own, the configuration folder a session takes with `CLAUDE_CONFIG_DIR`; and Codex's own and each folder `~/.codex-<name>` holding an `auth.json` or a `config.toml`, the folder a session takes with `CODEX_HOME`, each signed in once its `auth.json` exists, as the email its id token names. Each is told with who it is signed in as, from its own files, and whether its harness is installed. RollRook shows them on the host's page. RollRook signs an account in through the rook: a `signin` delivery starts `claude auth login` or `codex login --device-auth`, with the account's folder, made first when it is new, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, in a terminal of its own (`RookSignIn`), and the rook reports the delivery `waiting` with how it stands as it goes, the page to open, the one-time code to enter there, or that it waits for the code the page gives, read from what the agent prints; a `signin_code` delivery pastes that code in, `signin_cancel` stops it, and once it ends the rook reports it delivered or failed with the agent's last line and tells its accounts again. A sign-in lost to rook-link restarting fails rather than starting over.
+
+## How text reaches an agent
+
+An agent is a session, and rook notes the tmux pane each session starts in. A delivery for an agent:
+
+| The agent is | What rook-link does |
+|---|---|
+| idle, done, stopped on an error or a usage limit | pastes the text into its pane and presses Enter |
+| thinking, working, compacting, or waiting on an approval or a question | holds it in the agent's mailbox; the agent's Stop hook hands it over and keeps the agent going, or, if the agent stops without taking it, rook-link types it then |
+| ended, or its pane now runs another session | gives up, and says why; roost keeps it and hands it over again once the agent is heard from |
+
+Whether a session still runs is read from its pane's process tree: the harness running anywhere under the pane's shell (`PaneTyper.agent_presence`), not tmux's `pane_current_command`, which for a session rook started names the shell, as the harness runs in the shell's process group. A session whose state went unrecorded counts as idle while its harness runs. Every 30 seconds rook-link looks at each session still on record as live (`SessionWatch`) and, when its harness has left the pane, the pane died or was closed, or the pane runs another session, tells roost it `ended` with that reason; a session that ends through its own SessionEnd hook is not watched after. A subagent's end leaves its parent's recorded state alone. A delivery roost hands over again after it failed carries a higher `detail.attempt`, and rook-link takes it afresh rather than repeat the failure.
+
+Claude Code's own panels never hold an unattended session up (`ClaudePrompts`). One is the environment setup auto mode offers once it has blocked five actions in an account started five times: while it is open, the session takes nothing, its subagents' reports included, and no hook fires, so the session reads as working. rook-link marks every Claude Code account on its machine as having answered it "Don't show again" (`autoModeEnvSetup.dismissed` in the account's `.claude.json`) before each session it starts and every two minutes, as Claude Code may write the file back from what it holds. A panel that shows anyway is closed with Escape: every 30 seconds rook-link reads the screen of each live Claude Code session for one, logging each it closes, and it looks again before typing text into a pane, closing the panel first rather than typing into it.
+
+Two deliveries never land in one prompt: after typing one, rook-link waits for the agent to change state before typing the next. A message from another agent arrives with the sender's id and title, its team and thread, and the `rook message` line that answers it in that thread, or a note that no answer is wanted; a person's prompt arrives as written. Agents message only teammates; see [teams](teams.md).
+
+## Interrupts, approvals and new sessions
+
+A delivery carries a kind; the table above is a `prompt`'s. `rook link prompts off` turns all of these away too.
+
+| Kind | What rook-link does |
+|---|---|
+| `interrupt` | presses Escape in the agent's pane while it thinks, works or compacts; an agent already stopped is left alone |
+| `prompt` with `interrupt` | from the user or Raven only: presses Escape in a busy agent's pane and types the prompt at once rather than holding it for the Stop hook; an agent already stopped just has it typed |
+| `approve` | answers Claude Code's approval prompt, only while the agent waits on one: `once` presses 1, the prompt's first choice, allowing that one call; `deny` presses Escape. No other key is pressed, as the prompt's other choices vary; other harnesses are turned away |
+| `playbook` | runs `rook-playbook install <playbook> --pane <pane> --project <its directory>` for the agent's pane in the background, as `Ctrl+t` `p` does, so the agent is told on its next turn; once loaded, a delivery with text goes on as a `prompt`, and one without is delivered. A failed load fails the delivery with rook-playbook's error |
+| `spawn` | opens a window named `rook` in the tmux server the latest session started under (starting one if none runs), in the directory asked for, which it creates first, with any missing parents, when it does not exist yet (as a parent workdir's `<MMDD-name>` for a new agent); a directory it cannot create fails the delivery, running the harness with the first prompt in the user's login shell, which stays once the harness exits. The directory is marked trusted for the harness first, as the user would at its first screen (`hasTrustDialogAccepted` on the project in Claude Code's `.claude.json`, `trust_level = "trusted"` under the project in Codex's `config.toml`), so the session starts working without waiting on someone to answer whether they trust the folder. The new session reports itself through its hooks like any other. A launch's session gets `ROOK_LAUNCH` set to the launch id, which it reports as it starts, and has its playbook and skills installed into the directory and bound to its pane by `rook-playbook install --launch` before the harness starts. A spawn naming an `account` starts the harness with that folder as `CLAUDE_CONFIG_DIR` (`~/.claude-<name>`) or `CODEX_HOME` (`~/.codex-<name>`), after merging rook's hooks into the folder and trusting the directory in its `.claude.json` or `config.toml`, so the session reports itself like the others; one naming a `model` passes it as `--model` (Claude Code) or `-m` (Codex) |
+| `resume` | starts a session that ended again, as the same session, in a new window of the tmux session it ran in (made if the server has none by that name), named as its window was, in its directory and as the account it started with (`claude --resume <id>`, `codex resume <id>`), telling it the delivery's `prompt` if any; the new pane is kept as the session's at once. It fails while the session still runs in its pane, or when its directory is gone. |
+
+What became of each delivery goes back to roost, which logs it (`delivered` or `undelivered`) and shows it in RollRook.
+
+## After the machine restarts
+
+A session's hook notes, as it starts, what it takes to start it again: its directory, the account folder its harness started with (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), and the tmux session and window it runs in (`AgentPane`). When rook-link starts after the machine did, it starts again, once per boot other than the first it sees, which it only notes, (`SessionResume.restore_after_boot`, the boot time from `/proc/stat` or `kern.boottime`, noted in `restored-boot`), every session still on record as live that started before the boot, was heard from in the week before it, and no longer runs, each as a `resume` would; one that was busy is told that the machine restarted, that what it had running stopped, and to check and carry on. The tmux server it starts is told to speak UTF-8 (`tmux -u`), as a service's environment may name no locale. rook-link itself starts with the machine: a user service with lingering on Linux, a launchd agent at login on macOS. Where lingering cannot be turned on, as on a cluster's login node, or there is no service manager, setup turns the user service off, since it would stop at logout, and keeps rook-link up from the user's crontab instead, at boot and every two minutes, starting it when none runs (`rook-link run` leaves at once when one does); the crontab's other lines are kept.
+
+## Files
+
+| | |
+|---|---|
+| `~/.local/share/rook/venv` | rook-link's Python, with the websockets package |
+| `~/.local/state/rook/link.log` | what the service printed |
+| `~/.local/state/rook/events.log` | what was sent, and when the link went up or down |
+| `~/.local/state/rook/agent-panes/` | the pane each session started in |
+| `~/.local/state/rook/mailbox/` | messages held for busy agents |
+| `~/.local/state/rook/deliveries/` | the deliveries rook-link holds, until roost has heard what became of them |

@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+
+class RookCawShim:
+    """`rook-caw`, kept for the prompts that still name it: a run rook-caw started before rook moved to rookrt
+    finishes under rook-caw; anything else goes to rookrt, `answer`, `status` and `debug` as rook-caw took them."""
+
+    SHIM_COMMANDS = frozenset({"answer", "status", "debug"})
+
+    @staticmethod
+    def rook_client() -> object:
+        """rook-client, beside this script, as a module."""
+        path = Path(__file__).resolve().with_name("rook-client")
+        loader = importlib.machinery.SourceFileLoader("rook_client", str(path))
+        spec = importlib.util.spec_from_loader("rook_client", loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["rook_client"] = module
+        loader.exec_module(module)
+        return module
+
+    @classmethod
+    def main(cls, list_argv: list[str]) -> int:
+        """Hand the command to rook-caw's engine or to rookrt."""
+        if not list_argv or list_argv[0] not in cls.SHIM_COMMANDS:
+            sys.stderr.write("usage: rook-caw answer|status|debug ...; rook-caw is now rookrt (rookrt --help)\n")
+            return 2
+        rook_client = cls.rook_client()
+        command, list_rest = list_argv[0], list_argv[1:]
+        if command == "debug":
+            session_id = list_rest[0] if list_rest else ""
+        elif "--session" in list_rest[:-1]:
+            session_id = list_rest[list_rest.index("--session") + 1]
+        else:
+            session_id = rook_client.AgentPane.session_here() or ""
+        if session_id and rook_client.LegacyCawRun.is_active(session_id):
+            return rook_client.LegacyCawRun.module().main(list_argv)
+        binary = rook_client.RookRuntime.binary()
+        if binary is None:
+            sys.stderr.write("rook-caw: rookrt is not installed; run rook's setup.sh again\n")
+            return 1
+        if command == "debug":
+            list_args = ["debug", "--session", session_id, *list_rest[1:]]
+            if list_rest[1:2] == ["answer"] and "--why" not in list_rest:
+                list_args += ["--why", "answered from the debugger"]
+        else:
+            list_args = [command, *list_rest]
+        os.execv(str(binary), [str(binary), *list_args])
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(RookCawShim.main(sys.argv[1:]))

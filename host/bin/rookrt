@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# [rook] rookrt — rook's command line: sessions, the roost link and its resources, and the RookLang
+# runtime's own commands, which go to the rookrt binary. Installed as `rook` too, for a while.
+set -euo pipefail
+
+# The runtime, installed out of PATH by setup.sh.
+ROOKRT_RUNTIME="${ROOKRT_BIN:-$HOME/.local/lib/rookrt/rookrt}"
+
+usage() {
+  echo "Usage:"
+  echo "  rookrt new <session-name>     Create and attach to a new rook session"
+  echo "  rookrt attach <name>          Attach to an existing session"
+  echo "  rookrt ls                     List all rook sessions"
+  echo "  rookrt kill <name>            Kill a session by name"
+  echo "  rookrt exit                   Kill current session"
+  echo ""
+  echo "  rookrt connect <host> <port> --token <token>"
+  echo "                                Upload agent session history to a roost server"
+  echo "  rookrt disconnect             Stop uploading session history"
+  echo "  rookrt sessions               Show the upload connection and its backlog"
+  echo "  rookrt resource <command>     Read and change roost's agents, skills, playbooks and memories"
+  echo "  rookrt message <agent> <text> Send text to an agent, as the agent in this pane"
+  echo "  rookrt playbook <agent> <playbook> [text]"
+  echo "                                Load a playbook into an agent's project in place of its own"
+  echo "  rookrt agent status|tail      See every agent's state, or what one did lately"
+  echo "  rookrt team list|roster|send  This agent's teams, who is in one, a message to a whole team"
+  echo "  rookrt me [role|focus <text>] Who this agent is to its teammates, and what it works on now"
+  echo "  rookrt inbox                  The messages this agent received and sent lately"
+  echo "  rookrt link [status]          Show the live link to roost"
+  echo "  rookrt link prompts on|off    Let prompts from RollRook and other agents reach agents here"
+  echo ""
+  echo "  rookrt answer yes|no --why <reason>"
+  echo "                                Answer the question the playbook asked this agent"
+  echo "  rookrt status                 Where this agent's playbook program stands"
+  echo "  rookrt run|hook|context|fork|diff|events|replay|debug ..."
+  echo "                                The RookLang runtime's own commands (rookrt <command> --help)"
+  exit 1
+}
+
+if [ $# -lt 1 ]; then
+  usage
+fi
+
+CMD="$1"
+shift
+
+case "$CMD" in
+  exit)
+    if [ -n "${TMUX:-}" ]; then
+      tmux kill-session
+    else
+      echo "Not inside a tmux session."
+    fi
+    ;;
+  attach)
+    if [ $# -lt 1 ]; then
+      echo "Usage: rookrt attach <session-name>"
+      exit 1
+    fi
+    SESSION_NAME="$(whoami)-$1"
+    if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+      tmux attach-session -t "$SESSION_NAME"
+    else
+      echo "Session '$SESSION_NAME' not found."
+      echo "Available sessions:"
+      tmux list-sessions 2>/dev/null || echo "  (none)"
+      exit 1
+    fi
+    ;;
+  ls)
+    PREFIX="$(whoami)-"
+    FOUND=0
+    NOW=$(date +%s)
+    while IFS="|" read -r SNAME CREATED; do
+      if [[ "$SNAME" == "$PREFIX"* ]]; then
+        SHORT="${SNAME#$PREFIX}"
+        ELAPSED=$(( NOW - CREATED ))
+        DAYS=$(( ELAPSED / 86400 ))
+        HOURS=$(( (ELAPSED % 86400) / 3600 ))
+        MINS=$(( (ELAPSED % 3600) / 60 ))
+        if [ "$DAYS" -gt 0 ]; then
+          DUR="${DAYS}d ${HOURS}h"
+        elif [ "$HOURS" -gt 0 ]; then
+          DUR="${HOURS}h ${MINS}m"
+        else
+          DUR="${MINS}m"
+        fi
+        CREATED_FMT=$(date -d "@$CREATED" "+%Y-%m-%d %H:%M" 2>/dev/null || date -r "$CREATED" "+%Y-%m-%d %H:%M" 2>/dev/null || echo "unknown")
+        printf "  %-20s created: %s  uptime: %s\n" "$SHORT" "$CREATED_FMT" "$DUR"
+        FOUND=1
+      fi
+    done < <(tmux list-sessions -F "#{session_name}|#{session_created}" 2>/dev/null || true)
+    if [ "$FOUND" -eq 0 ]; then
+      echo "No rook sessions."
+    fi
+    ;;
+  kill)
+    if [ $# -lt 1 ]; then
+      echo "Usage: rookrt kill <session-name>"
+      exit 1
+    fi
+    SESSION_NAME="$(whoami)-$1"
+    if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+      tmux kill-session -t "$SESSION_NAME"
+      echo "Killed session: $1"
+    else
+      echo "Session '$1' not found."
+    fi
+    ;;
+  new)
+    NAME=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; NAME="${1:-}"; break ;;
+        -*) echo "rookrt new: unknown flag $1" >&2; exit 1 ;;
+        *)  NAME="$1"; shift ;;
+      esac
+    done
+    if [ -z "$NAME" ]; then
+      echo "Usage: rookrt new <session-name>"
+      exit 1
+    fi
+    SESSION_NAME="$(whoami)-$NAME"
+    if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+      echo "Session '$SESSION_NAME' already exists. Use 'rookrt attach $NAME' instead."
+      exit 1
+    fi
+    tmux new-session -d -s "$SESSION_NAME" -c "$HOME"
+    # Only agents in a session or window rook opened are rook's to report.
+    tmux set-option -t "$SESSION_NAME" @rook-session 1
+    tmux attach-session -t "$SESSION_NAME"
+    ;;
+  connect|disconnect)
+    exec "$HOME/.local/bin/rook-session" "$CMD" "$@"
+    ;;
+  sessions)
+    exec "$HOME/.local/bin/rook-session" status
+    ;;
+  resource|message|playbook|agent|team|me|inbox)
+    exec "$HOME/.local/bin/rook-client" "$CMD" "$@"
+    ;;
+  link)
+    [ $# -gt 0 ] || set -- status
+    exec "$HOME/.local/share/rook/venv/bin/python" "$HOME/.local/bin/rook-link" "$@"
+    ;;
+  run|hook|answer|status|context|fork|diff|events|replay|debug|--version|-V)
+    if [ ! -x "$ROOKRT_RUNTIME" ]; then
+      echo "rookrt: the RookLang runtime is not installed at $ROOKRT_RUNTIME; run rook's setup.sh again" >&2
+      exit 1
+    fi
+    exec "$ROOKRT_RUNTIME" "$CMD" "$@"
+    ;;
+  -h|--help) usage ;;
+  *)         usage ;;
+esac
