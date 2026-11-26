@@ -1,0 +1,776 @@
+use crate::debug::PauseReason;
+use crate::error::RunError;
+use crate::event::{Event, EventBody, Input, Location, SubagentTurn, ToldKind, WrittenBy};
+use crate::glob::Glob;
+use crate::shell::Shell;
+use crate::state::{
+    AnsweredBy, Caller, Frame, FrameEntry, GivenAnswer, JobStatus, Pending, Place, QueuedHandler,
+    RunOptions, RunState, RunStatus, Thread,
+};
+use crate::value::{JobView, Value};
+use rookbin::{Event as HandlerEvent, Op, Rookbin, Slot};
+
+/// A run of a program: its state, and the events it has written since they were last taken. Every
+/// change to the state comes from an [`Input`] given to [`Machine::apply`], which writes the input
+/// and then each of its effects as events; replaying the inputs against the same program gives the
+/// same events and the same state.
+#[derive(Debug, Clone)]
+pub struct Machine {
+    pub(crate) program: Rookbin,
+    pub(crate) state: RunState,
+    pub(crate) list_events: Vec<Event>,
+    pub(crate) now_ms: u64,
+    pub(crate) pause_at: Option<u64>,
+    pub(crate) is_halted: bool,
+}
+
+/// What the run reaches outside itself through as an input is applied: the shell its commands run
+/// in, and the time the input arrived, which every event it writes carries.
+pub struct Env<'a> {
+    /// Where `sh` commands run.
+    pub shell: &'a mut dyn Shell,
+    /// When the input arrived, in milliseconds since the Unix epoch.
+    pub now_ms: u64,
+}
+
+/// What applying an input gives back to the hook, the agent or the debugger.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reply {
+    /// What to hand the agent to keep it going, when the program has something for it.
+    pub text: Option<String>,
+    /// What to tell the agent as a turn begins: the rules, or what changed in them.
+    pub context: Option<String>,
+    /// Warnings `warn` noted, for the user.
+    pub list_warnings: Vec<String>,
+    /// The thread `text` is for: 0 for the session's own agent.
+    pub thread: usize,
+    /// The job `text` is for, when it is a subagent's.
+    pub job: Option<String>,
+}
+
+impl Machine {
+    /// The most instructions run between two yields; past it the run gives up, as rook-caw did.
+    pub const MACHINE_STEPS_PER_ADVANCE: usize = 1000;
+    /// How many times an unanswered question is asked again before its frame ends on an error.
+    pub const MACHINE_REMINDERS_MAX: usize = 3;
+    /// The harness whose agents start subagents the runtime can drive.
+    pub const MACHINE_SUBAGENT_HARNESS: &'static str = "claude";
+    /// The tools that edit a file, by the names the harnesses give them.
+    pub const MACHINE_EDIT_TOOLS: [&'static str; 5] =
+        ["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"];
+    /// The tools that run a command.
+    pub const MACHINE_COMMAND_TOOLS: [&'static str; 3] = ["Bash", "shell", "exec_command"];
+    /// The keys a tool's input names an edited file under.
+    pub const MACHINE_PATH_KEYS: [&'static str; 3] = ["file_path", "notebook_path", "path"];
+    /// The keys a tool's input names a command under.
+    pub const MACHINE_COMMAND_KEYS: [&'static str; 2] = ["command", "cmd"];
+    /// The lines of an `apply_patch` patch that name a file it touches.
+    pub const MACHINE_PATCH_FILE_MARKS: [&'static str; 3] =
+        ["*** Add File: ", "*** Update File: ", "*** Delete File: "];
+
+    /// Start a run: write its start, and queue its start task and `on start` handlers. Nothing runs
+    /// until the agent's next turn ends.
+    ///
+    /// # Errors
+    ///
+    /// None in practice; the start is checked as every input is.
+    pub fn start(
+        program: Rookbin,
+        options: RunOptions,
+        env: &mut Env,
+    ) -> Result<Machine, RunError> {
+        let mut machine = Machine::unstarted(program, &options);
+        machine.apply(Input::Start { options }, env)?;
+        Ok(machine)
+    }
+
+    /// A run that has not started, to give its start to: what a replay begins from.
+    pub fn unstarted(program: Rookbin, options: &RunOptions) -> Machine {
+        let state = RunState::new(options, &program.source.hash);
+        Machine {
+            program,
+            state,
+            list_events: Vec::new(),
+            now_ms: 0,
+            pause_at: None,
+            is_halted: false,
+        }
+    }
+
+    /// A run from a saved state, to go on with.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::ProgramMismatch`] when the state was saved against another program.
+    pub fn from_state(program: Rookbin, state: RunState) -> Result<Machine, RunError> {
+        if state.program_hash != program.source.hash {
+            return Err(RunError::ProgramMismatch {
+                expected: state.program_hash,
+                found: program.source.hash,
+            });
+        }
+        Ok(Machine {
+            program,
+            state,
+            list_events: Vec::new(),
+            now_ms: 0,
+            pause_at: None,
+            is_halted: false,
+        })
+    }
+
+    /// The run's state.
+    pub fn state(&self) -> &RunState {
+        &self.state
+    }
+
+    /// The program the run runs.
+    pub fn program(&self) -> &Rookbin {
+        &self.program
+    }
+
+    /// The events written since they were last taken, for the log.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.list_events)
+    }
+
+    /// The events written since they were last taken.
+    pub fn events(&self) -> &[Event] {
+        &self.list_events
+    }
+
+    /// Stop the run once it has written the event of a sequence number, as a replay to a point does.
+    pub fn halt_at(&mut self, seq: u64) {
+        self.pause_at = Some(seq);
+        self.is_halted = self.state.seq >= seq;
+    }
+
+    /// Whether the run has reached the event it was told to halt at.
+    pub fn is_halted(&self) -> bool {
+        self.is_halted
+    }
+
+    /// Apply one input: write it, then move the run on as it says.
+    ///
+    /// # Errors
+    ///
+    /// A [`RunError`] when the input does not fit the run now (an answer with no question waiting,
+    /// a debugger command in use mode, …); the run is then left as it was and nothing is written.
+    pub fn apply(&mut self, input: Input, env: &mut Env) -> Result<Reply, RunError> {
+        self.check(&input)?;
+        self.now_ms = env.now_ms;
+        let shell = &mut *env.shell;
+        self.emit(
+            0,
+            EventBody::Input {
+                input: input.clone(),
+            },
+        );
+        let mut reply = Reply::default();
+        match input {
+            Input::Start { options } => self.begin(options.fork.as_ref()),
+            Input::Harness { harness, model } => {
+                self.state.harness = harness;
+                self.state.model = model;
+            }
+            Input::Context {
+                is_session_start,
+                prompt,
+            } => reply.context = self.tell_context(is_session_start, prompt.as_deref()),
+            Input::Tool {
+                tool_name,
+                tool_input,
+                agent_id,
+            } => self.note_tool(&tool_name, &tool_input, agent_id.as_deref()),
+            Input::TurnEnded { .. } => reply.text = self.end_turn(0, shell),
+            Input::SubagentTurnEnded(turn) => reply = self.end_subagent_turn(&turn, shell),
+            Input::Answer { job, answer } => self.take_answer(job.as_deref(), answer),
+            Input::Debug { command } => reply = self.debug(command, shell),
+            Input::Resume => reply = self.resume_paused(shell, "resume"),
+        }
+        if self.is_halted {
+            let thread = self.list_events.last().map_or(0, |event| event.thread);
+            self.halt(thread);
+        }
+        for thread in &mut self.state.list_threads {
+            reply.list_warnings.append(&mut thread.list_warnings);
+        }
+        self.refresh_status();
+        Ok(reply)
+    }
+
+    fn check(&self, input: &Input) -> Result<(), RunError> {
+        match input {
+            Input::Start { .. } if self.state.seq > 0 => Err(RunError::AlreadyStarted),
+            Input::Start { .. } => Ok(()),
+            _ if self.state.seq == 0 => Err(RunError::NotStarted),
+            Input::Answer { job, answer } => self.check_answer(job.as_deref(), &answer.value),
+            Input::Debug { command } => self.check_debug(command),
+            Input::Resume if self.state.status != RunStatus::Paused => Err(RunError::NotPaused),
+            _ => Ok(()),
+        }
+    }
+
+    fn begin(&mut self, fork: Option<&crate::event::ForkOrigin>) {
+        if let Some(pause_at) = fork.and_then(|origin| origin.pause_at) {
+            self.pause_at = Some(pause_at);
+        }
+        if let Some(start) = self.program.start {
+            self.push_frame(
+                0,
+                FrameEntry {
+                    function: start.function,
+                    list_args: Vec::new(),
+                    caller: Caller::Start,
+                    subject: String::new(),
+                },
+            );
+        }
+        let list_start: Vec<usize> = self
+            .program
+            .list_handlers
+            .iter()
+            .enumerate()
+            .filter(|(_, handler)| handler.event == HandlerEvent::Start)
+            .map(|(index, _)| index)
+            .collect();
+        for handler in list_start {
+            self.queue(
+                0,
+                QueuedHandler {
+                    handler,
+                    subject: String::new(),
+                },
+            );
+        }
+    }
+
+    fn tell_context(&mut self, is_session_start: bool, prompt: Option<&str>) -> Option<String> {
+        if let Some(prompt) = prompt.filter(|_| !is_session_start) {
+            self.state.is_idle_fired = false;
+            let list_matching: Vec<usize> = self
+                .program
+                .list_handlers
+                .iter()
+                .enumerate()
+                .filter(|(_, handler)| {
+                    handler.event == HandlerEvent::Prompt
+                        && handler
+                            .pattern
+                            .as_deref()
+                            .is_none_or(|pattern| prompt.contains(pattern))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            for handler in list_matching {
+                self.queue(
+                    0,
+                    QueuedHandler {
+                        handler,
+                        subject: prompt.to_string(),
+                    },
+                );
+            }
+        }
+        let is_told = self.state.is_ruled;
+        self.state.is_ruled = true;
+        let text = if is_told && !is_session_start {
+            self.take_notices(0)
+        } else {
+            let rules = self.rules_in_force(0);
+            self.take_notices(0);
+            if rules.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "Standing rules of playbook {}:\n{rules}",
+                    self.state.playbook
+                )
+            }
+        };
+        if text.is_empty() {
+            return None;
+        }
+        self.emit(
+            0,
+            EventBody::Told {
+                what: ToldKind::Rules,
+                text: text.clone(),
+                prompt: text.clone(),
+            },
+        );
+        Some(text)
+    }
+
+    fn note_tool(
+        &mut self,
+        tool_name: &str,
+        tool_input: &serde_json::Value,
+        agent_id: Option<&str>,
+    ) {
+        let thread = agent_id
+            .and_then(|agent_id| {
+                self.state
+                    .map_jobs
+                    .values()
+                    .find(|job| job.agent_id.as_deref() == Some(agent_id))
+                    .and_then(|job| job.thread)
+            })
+            .unwrap_or(0);
+        let mut list_due = Vec::new();
+        if Machine::MACHINE_EDIT_TOOLS.contains(&tool_name) {
+            for path in self.edited_paths(tool_input) {
+                list_due.extend(self.matching(HandlerEvent::Edit, &path));
+            }
+        } else if Machine::MACHINE_COMMAND_TOOLS.contains(&tool_name) {
+            let command = Machine::MACHINE_COMMAND_KEYS
+                .iter()
+                .find_map(|key| tool_input.get(key))
+                .map(|command| match command {
+                    serde_json::Value::String(text) => text.clone(),
+                    serde_json::Value::Array(list_parts) => list_parts
+                        .iter()
+                        .map(|part| {
+                            part.as_str()
+                                .map_or_else(|| part.to_string(), str::to_string)
+                        })
+                        .collect::<Vec<String>>()
+                        .join(" "),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            list_due.extend(self.matching(HandlerEvent::Command, &command));
+        }
+        for entry in list_due {
+            self.queue(thread, entry);
+        }
+    }
+
+    fn edited_paths(&self, tool_input: &serde_json::Value) -> Vec<String> {
+        let project = self.state.project.trim_end_matches('/');
+        let relative = |path: &str| -> String {
+            path.strip_prefix(project)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(path)
+                .to_string()
+        };
+        let named = Machine::MACHINE_PATH_KEYS
+            .iter()
+            .find_map(|key| tool_input.get(key).and_then(serde_json::Value::as_str))
+            .filter(|path| !path.is_empty());
+        if let Some(path) = named {
+            return vec![relative(path)];
+        }
+        let mut list_paths = Vec::new();
+        let list_texts: Vec<&str> = match tool_input {
+            serde_json::Value::String(text) => vec![text.as_str()],
+            serde_json::Value::Object(map_fields) => map_fields
+                .values()
+                .filter_map(serde_json::Value::as_str)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for text in list_texts {
+            for line in text.lines() {
+                let path = Machine::MACHINE_PATCH_FILE_MARKS
+                    .iter()
+                    .find_map(|mark| line.strip_prefix(mark));
+                if let Some(path) = path {
+                    list_paths.push(relative(path.trim()));
+                }
+            }
+        }
+        list_paths
+    }
+
+    fn matching(&self, event: HandlerEvent, subject: &str) -> Vec<QueuedHandler> {
+        if subject.is_empty() {
+            return Vec::new();
+        }
+        self.program
+            .list_handlers
+            .iter()
+            .enumerate()
+            .filter(|(_, handler)| {
+                handler.event == event
+                    && handler.pattern.as_deref().is_some_and(|pattern| {
+                        Glob::matches(pattern, subject, event == HandlerEvent::Edit)
+                    })
+            })
+            .map(|(handler, _)| QueuedHandler {
+                handler,
+                subject: subject.to_string(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn queue(&mut self, thread: usize, entry: QueuedHandler) {
+        let Some(queue_thread) = self.state.list_threads.get_mut(thread) else {
+            return;
+        };
+        if queue_thread
+            .list_queue
+            .iter()
+            .any(|queued| queued.handler == entry.handler)
+        {
+            return;
+        }
+        queue_thread.list_queue.push(entry.clone());
+        let event = self
+            .program
+            .list_handlers
+            .get(entry.handler)
+            .map_or(HandlerEvent::Idle, |handler| handler.event);
+        self.emit(
+            thread,
+            EventBody::HandlerQueued {
+                handler: entry.handler,
+                event,
+                subject: entry.subject,
+            },
+        );
+    }
+
+    pub(crate) fn take_answer(&mut self, job: Option<&str>, answer: GivenAnswer) {
+        let Ok(thread) = self.thread_of_job(job) else {
+            return;
+        };
+        let Some(Pending::Ask {
+            form,
+            question,
+            answer: given,
+            ..
+        }) = self
+            .state
+            .list_threads
+            .get_mut(thread)
+            .and_then(|entry| entry.pending.as_mut())
+        else {
+            return;
+        };
+        *given = Some(answer.clone());
+        let form = *form;
+        let question = question.clone();
+        self.emit(
+            thread,
+            EventBody::Answered {
+                question,
+                form,
+                answer,
+            },
+        );
+    }
+
+    pub(crate) fn check_answer(
+        &self,
+        job: Option<&str>,
+        value: &crate::state::AnswerValue,
+    ) -> Result<(), RunError> {
+        let thread = self.thread_of_job(job)?;
+        match self
+            .state
+            .list_threads
+            .get(thread)
+            .and_then(|entry| entry.pending.as_ref())
+        {
+            Some(Pending::Ask { form, .. }) if value.fits(*form) => Ok(()),
+            Some(Pending::Ask { form, .. }) => Err(RunError::WrongForm {
+                wanted: Machine::form_name(*form).to_string(),
+                hint: self.answer_hint(*form, job),
+            }),
+            _ => Err(RunError::NotWaitingOnAnswer),
+        }
+    }
+
+    /// The thread running a job in a subagent, or the session's own agent's for none.
+    pub(crate) fn thread_of_job(&self, job: Option<&str>) -> Result<usize, RunError> {
+        let Some(job) = job else {
+            return Ok(0);
+        };
+        self.state
+            .map_jobs
+            .get(job)
+            .and_then(|entry| entry.thread)
+            .ok_or_else(|| RunError::NoSuchJob {
+                job: job.to_string(),
+            })
+    }
+
+    fn end_subagent_turn(&mut self, turn: &SubagentTurn, shell: &mut dyn Shell) -> Reply {
+        let agent_id = turn.agent_id.as_str();
+        let named_job = turn.job.as_deref();
+        let last_message = turn.last_message.as_str();
+        let attached = self
+            .state
+            .map_jobs
+            .values()
+            .find(|job| job.agent_id.as_deref() == Some(agent_id))
+            .map(|job| job.id.clone());
+        let job_id = match attached {
+            Some(job_id) => job_id,
+            None => {
+                let starting = named_job.and_then(|job_id| {
+                    self.state
+                        .map_jobs
+                        .get(job_id)
+                        .filter(|job| job.status == JobStatus::Starting && job.agent_id.is_none())
+                });
+                let Some(job_id) = starting.map(|job| job.id.clone()) else {
+                    return Reply::default();
+                };
+                if let Some(job) = self.state.map_jobs.get_mut(&job_id) {
+                    job.agent_id = Some(agent_id.to_string());
+                    job.status = JobStatus::Running;
+                }
+                let thread = self.thread_of_job(Some(&job_id)).unwrap_or(0);
+                self.emit(
+                    thread,
+                    EventBody::JobAttached {
+                        job: job_id.clone(),
+                        agent_id: agent_id.to_string(),
+                    },
+                );
+                job_id
+            }
+        };
+        let Ok(thread) = self.thread_of_job(Some(&job_id)) else {
+            return Reply::default();
+        };
+        let text = self.end_turn(thread, shell);
+        let is_done = self
+            .state
+            .map_jobs
+            .get(&job_id)
+            .is_some_and(|job| job.status.is_done());
+        let has_frames = self
+            .state
+            .list_threads
+            .get(thread)
+            .is_some_and(|entry| !entry.list_stack.is_empty());
+        if text.is_none() && !is_done && has_frames && self.state.status != RunStatus::Paused {
+            self.abandon_job(thread, &job_id);
+        }
+        let job_result = self.state.map_jobs.get(&job_id).map(|job| {
+            (
+                job.status.is_done(),
+                job.result
+                    .as_ref()
+                    .is_none_or(|result| result.shown(&|_| JobView::default()).is_empty()),
+            )
+        });
+        if job_result == Some((true, true)) && !last_message.is_empty() {
+            let result = Value::text(last_message);
+            if let Some(job) = self.state.map_jobs.get_mut(&job_id) {
+                job.result = Some(result.clone());
+            }
+            self.emit(
+                thread,
+                EventBody::JobResult {
+                    job: job_id.clone(),
+                    result,
+                },
+            );
+        }
+        Reply {
+            text,
+            thread,
+            job: Some(job_id),
+            ..Reply::default()
+        }
+    }
+
+    fn abandon_job(&mut self, thread: usize, job_id: &str) {
+        let error = "the subagent stopped before its task ended".to_string();
+        let list_frames: Vec<u64> = self
+            .state
+            .list_threads
+            .get_mut(thread)
+            .map(|entry| {
+                entry.pending = None;
+                entry
+                    .list_stack
+                    .drain(..)
+                    .rev()
+                    .map(|frame| frame.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for frame in list_frames {
+            self.emit(
+                thread,
+                EventBody::FramePopped {
+                    frame,
+                    error: error.clone(),
+                    result: None,
+                },
+            );
+        }
+        if let Some(job) = self.state.map_jobs.get_mut(job_id) {
+            job.status = JobStatus::Done;
+            job.error = error.clone();
+        }
+        self.emit(
+            thread,
+            EventBody::JobDone {
+                job: job_id.to_string(),
+                result: None,
+                error,
+            },
+        );
+    }
+
+    fn refresh_status(&mut self) {
+        let Some(main) = self.state.list_threads.first() else {
+            return;
+        };
+        let has_pending = main.pending.is_some();
+        let has_work = !main.list_stack.is_empty() || !main.list_queue.is_empty();
+        self.state.status = match &self.state.status {
+            RunStatus::Paused | RunStatus::Failed { .. } => return,
+            _ if has_pending => RunStatus::Waiting,
+            RunStatus::Done if !has_work => RunStatus::Done,
+            _ => RunStatus::Running,
+        };
+    }
+
+    /// Write an event of the run, where the thread's innermost frame is.
+    pub(crate) fn emit(&mut self, thread: usize, body: EventBody) {
+        self.state.seq += 1;
+        let location = self.location_of(thread);
+        let watched = match &body {
+            EventBody::SlotWritten {
+                name: Some(name),
+                by,
+                ..
+            } if *by != WrittenBy::Debugger => Some(name.clone()),
+            _ => None,
+        };
+        self.list_events.push(Event {
+            seq: self.state.seq,
+            at_ms: self.now_ms,
+            thread,
+            location,
+            body,
+        });
+        if self.pause_at.is_some_and(|seq| self.state.seq >= seq) {
+            self.is_halted = true;
+        }
+        if let Some(name) = watched {
+            self.note_watch(&name);
+        }
+    }
+
+    fn location_of(&self, thread: usize) -> Option<Location> {
+        let frame = self.state.list_threads.get(thread)?.list_stack.last()?;
+        Some(Location {
+            frame: frame.id,
+            function: frame.function,
+            pc: frame.pc,
+            span: self
+                .program
+                .source_map
+                .function(frame.function)
+                .and_then(|map| map.span_of(frame.pc)),
+        })
+    }
+
+    /// The line an instruction was compiled from; 0 when the source map does not say.
+    pub(crate) fn line_of(&self, place: Place) -> usize {
+        self.program
+            .source_map
+            .function(place.function)
+            .and_then(|map| map.span_of(place.pc))
+            .map_or(0, |span| span.start.line)
+    }
+
+    /// The name a slot is read by just after the instruction at a place writes it, when it has one.
+    pub(crate) fn name_of_slot(&self, place: Place, slot: Slot) -> Option<String> {
+        let map = self.program.source_map.function(place.function)?;
+        map.list_locals
+            .iter()
+            .filter(|local| {
+                local.slot == slot && local.from.0 <= place.pc.0 + 1 && place.pc.0 < local.to.0
+            })
+            .max_by_key(|local| local.from)
+            .map(|local| local.name.clone())
+    }
+
+    /// The instruction at a place, as a copy the run can hold while it changes itself.
+    pub(crate) fn op_at(&self, place: Place) -> Option<Op> {
+        self.program
+            .function(place.function)
+            .and_then(|entry| entry.instruction(place.pc))
+            .map(|instruction| instruction.op.clone())
+    }
+
+    pub(crate) fn thread(&self, thread: usize) -> Option<&Thread> {
+        self.state.list_threads.get(thread)
+    }
+
+    pub(crate) fn thread_mut(&mut self, thread: usize) -> Option<&mut Thread> {
+        self.state.list_threads.get_mut(thread)
+    }
+
+    pub(crate) fn top(&self, thread: usize) -> Option<&Frame> {
+        self.thread(thread)?.list_stack.last()
+    }
+
+    pub(crate) fn top_mut(&mut self, thread: usize) -> Option<&mut Frame> {
+        self.thread_mut(thread)?.list_stack.last_mut()
+    }
+
+    /// How a job looks to a program reading it.
+    pub(crate) fn job_view(&self, job_id: &str) -> JobView {
+        self.state
+            .map_jobs
+            .get(job_id)
+            .map(|job| JobView {
+                result: job.result.clone(),
+                error: job.error.clone(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// The jobs of a list that are not done.
+    pub(crate) fn unfinished(&self, list_jobs: &[String]) -> Vec<String> {
+        list_jobs
+            .iter()
+            .filter(|job_id| {
+                self.state
+                    .map_jobs
+                    .get(job_id.as_str())
+                    .is_none_or(|job| !job.status.is_done())
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn pause(&mut self, thread: usize, reason: PauseReason) {
+        self.state.status = RunStatus::Paused;
+        let at = self.location_of(thread);
+        self.state.debug.paused = Some(crate::debug::PausedAt {
+            thread,
+            frame: at.map(|location| location.frame),
+            function: at.map(|location| location.function),
+            pc: at.map(|location| location.pc),
+            line: at
+                .map(|location| {
+                    self.line_of(Place {
+                        function: location.function,
+                        pc: location.pc,
+                    })
+                })
+                .unwrap_or(0),
+            reason: reason.clone(),
+        });
+        self.emit(thread, EventBody::Paused { reason });
+    }
+
+    pub(crate) fn answered_by_debugger(value: crate::state::AnswerValue, why: &str) -> GivenAnswer {
+        GivenAnswer {
+            value,
+            why: why.to_string(),
+            by: AnsweredBy::Debugger,
+        }
+    }
+}

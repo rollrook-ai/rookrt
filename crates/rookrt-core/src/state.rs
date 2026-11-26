@@ -1,0 +1,483 @@
+use crate::debug::DebugState;
+use crate::event::ForkOrigin;
+use crate::value::Value;
+use rookbin::{AskForm, FunctionId, InstructionId, RegionId, Slot};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A run's whole state at a point where nothing is running: what `state.json` holds, and what
+/// replaying the run's event log against its rookbin gives back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunState {
+    /// Always `rookrt-state`.
+    pub format: String,
+    /// The snapshot format's version, [`RunState::STATE_VERSION`].
+    pub version: u32,
+    /// The run's id.
+    pub run_id: String,
+    /// The session the run is in; `None` for a run no session drives, as a fork before it is given
+    /// one.
+    pub session_id: Option<String>,
+    /// The playbook the program is.
+    pub playbook: String,
+    /// The directory the program's commands run in, and edits are relative to.
+    pub project: String,
+    /// The `source.hash` of the rookbin the run runs; a state is not resumed against another.
+    pub program_hash: String,
+    /// Whether the run runs under the debugger.
+    pub mode: Mode,
+    /// The harness the agent runs in, `claude` or `codex`, once a hook has said.
+    pub harness: Option<String>,
+    /// The model the agent runs on, once a hook has said.
+    pub model: Option<String>,
+    /// Where the run stands.
+    pub status: RunStatus,
+    /// The sequence number of the last event the run wrote.
+    pub seq: u64,
+    /// The agents running the program: the session's own agent first, then a subagent per job.
+    #[serde(rename = "threads")]
+    pub list_threads: Vec<Thread>,
+    /// The jobs started by `spawn`, by id.
+    #[serde(rename = "jobs")]
+    pub map_jobs: BTreeMap<String, Job>,
+    /// How many jobs the run has started, for the next job's id.
+    pub job_count: usize,
+    /// How many frames the run has pushed, for the next frame's id.
+    pub frame_count: u64,
+    /// Whether the agent has been told the program's rules this session.
+    pub is_ruled: bool,
+    /// Whether `on idle` has fired since the user's last prompt.
+    pub is_idle_fired: bool,
+    /// Breakpoints, stepping and what a pause stopped at.
+    pub debug: DebugState,
+}
+
+/// Whether a run runs under the debugger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Carried through by the runtime; the debugger only looks.
+    Use,
+    /// Under the debugger: breakpoints stop it, and the debugger may change it.
+    Debug,
+}
+
+/// Where a run stands, as its session's own agent sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RunStatus {
+    /// Started, and moving on at the agent's next turn.
+    Running,
+    /// Waiting on the agent: a step to do, a question to answer, or jobs to wait for.
+    Waiting,
+    /// Stopped by the debugger, or by a fork at its point.
+    Paused,
+    /// Nothing left to run until a handler is set off again.
+    Done,
+    /// Given up: the run went past its step budget or its state stopped holding together.
+    Failed {
+        /// Why.
+        error: String,
+    },
+}
+
+/// One agent running the program: the session's own agent, or a subagent running a job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    /// Its index in the run's threads; 0 is the session's own agent.
+    pub id: usize,
+    /// The job it runs, for a subagent's thread.
+    pub job: Option<String>,
+    /// The frames running, the innermost last.
+    #[serde(rename = "stack")]
+    pub list_stack: Vec<Frame>,
+    /// What the thread waits on from its agent.
+    pub pending: Option<Pending>,
+    /// How many turns the agent has ended without answering the pending question.
+    pub reminders: usize,
+    /// What changed in the rules in force since the agent last heard, to say with its next step.
+    #[serde(rename = "notices")]
+    pub list_notices: Vec<String>,
+    /// The handlers due to run in this thread, in order.
+    #[serde(rename = "queue")]
+    pub list_queue: Vec<QueuedHandler>,
+    /// Warnings not yet shown to the user.
+    #[serde(rename = "warnings")]
+    pub list_warnings: Vec<String>,
+}
+
+/// A handler due to run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedHandler {
+    /// The handler's index in the program's handlers.
+    pub handler: usize,
+    /// What set it off: the path edited, the command run, the prompt; empty for `start` and `idle`.
+    pub subject: String,
+}
+
+/// A task or handler running: where it is, its slots, its error, what it has kept to run as it ends
+/// and the jobs it has started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Frame {
+    /// The frame's id, unique in the run, as events name it.
+    pub id: u64,
+    /// The function it runs.
+    pub function: FunctionId,
+    /// The next instruction, or, while the thread yields, the one it yields at.
+    pub pc: InstructionId,
+    /// Its slots; `null` for one not yet written.
+    #[serde(rename = "slots")]
+    pub list_slots: Vec<Option<Value>>,
+    /// Empty until a task it runs fails; while it ends, why it ended.
+    pub error: String,
+    /// What it returned, once it has.
+    pub result: Option<Value>,
+    /// The defers kept, the one kept last at the end.
+    #[serde(rename = "defers")]
+    pub list_defers: Vec<KeptDefer>,
+    /// The jobs it started.
+    #[serde(rename = "jobs")]
+    pub list_jobs: Vec<String>,
+    /// How it is ending, once it is.
+    pub ending: Option<Ending>,
+    /// What set a handler off; empty for a task.
+    pub subject: String,
+    /// What pushed it, and so what its end hands back to.
+    pub caller: Caller,
+}
+
+/// What pushed a frame, and what its end hands back to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum Caller {
+    /// The program's `start`.
+    Start,
+    /// An event that set a handler off.
+    Handler {
+        /// The handler's index in the program's handlers.
+        handler: usize,
+    },
+    /// A `call`: the frame below reads its error, and keeps its value in `dest`.
+    Call {
+        /// Where the caller keeps the returned value.
+        dest: Option<Slot>,
+    },
+    /// A `spawn`: the frame runs a job, which is done as the frame ends.
+    Job {
+        /// The job.
+        job: String,
+    },
+}
+
+/// A defer kept, with the values of the slots it reads as they were when it was kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptDefer {
+    /// The region kept.
+    pub region: RegionId,
+    /// The captured slots and their values.
+    #[serde(rename = "values")]
+    pub list_values: Vec<SlotValue>,
+}
+
+/// A slot and a value in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotValue {
+    /// The slot.
+    pub slot: Slot,
+    /// Its value; `null` for one not written.
+    pub value: Option<Value>,
+}
+
+/// How a frame is ending, and how far it has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ending {
+    /// Why it ends.
+    pub how: EndHow,
+    /// How far it has got.
+    pub stage: EndStage,
+}
+
+/// Why a frame ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndHow {
+    /// Its body ran out.
+    RanOut,
+    /// It reached `return`.
+    Returned,
+    /// It reached `fail`.
+    Failed,
+    /// Something went wrong as it ran.
+    Errored,
+}
+
+/// How far a frame's ending has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum EndStage {
+    /// Waiting for the jobs it started.
+    Jobs,
+    /// About to run its next kept defer, or to be popped when none is left.
+    Defers,
+    /// Running a defer region.
+    InDefer {
+        /// The region.
+        region: RegionId,
+    },
+}
+
+/// What a thread waits on from its agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Pending {
+    /// A step handed to the agent, done when it ends its turn.
+    Step {
+        /// The step, as the program wrote it.
+        text: String,
+        /// The line it is on.
+        line: usize,
+        /// The job whose subagent the step starts, for a `spawn`'s step.
+        job: Option<String>,
+    },
+    /// A question the agent is to answer.
+    Ask {
+        /// What answer it takes.
+        form: AskForm,
+        /// The question.
+        question: String,
+        /// The line it is on.
+        line: usize,
+        /// The answer given so far, taken as the agent ends its turn.
+        answer: Option<GivenAnswer>,
+    },
+    /// Jobs to be done before the thread goes on.
+    Wait {
+        /// The jobs not yet done.
+        #[serde(rename = "jobs")]
+        list_jobs: Vec<String>,
+        /// The line it is on.
+        line: usize,
+    },
+}
+
+/// An answer to a question, with its reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenAnswer {
+    /// The answer.
+    pub value: AnswerValue,
+    /// Why.
+    pub why: String,
+    /// Who answered.
+    pub by: AnsweredBy,
+}
+
+/// An answer, of the form its question takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AnswerValue {
+    /// Yes or no.
+    Yes(bool),
+    /// A list of text.
+    List(Vec<String>),
+    /// Text.
+    Text(String),
+}
+
+/// Who answered a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnsweredBy {
+    /// The agent, through `rookrt answer`.
+    Agent,
+    /// The debugger, in the agent's place.
+    Debugger,
+    /// A fork, overriding the answer its parent was given.
+    Fork,
+}
+
+/// A task run beside, by `spawn`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Job {
+    /// Its id: `j` and a number.
+    pub id: String,
+    /// The task it runs.
+    pub function: FunctionId,
+    /// The task's name.
+    pub name: String,
+    /// Where it stands.
+    pub status: JobStatus,
+    /// The subagent running it, once one has taken it.
+    pub agent_id: Option<String>,
+    /// The thread running it, for a job run in a subagent.
+    pub thread: Option<usize>,
+    /// What its task returned, or the subagent's last reply when it returned nothing.
+    pub result: Option<Value>,
+    /// Why it failed; empty when it did not.
+    pub error: String,
+}
+
+/// Where a job stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    /// Waiting for a subagent to take it.
+    Starting,
+    /// Run by a subagent.
+    Running,
+    /// Run in turn, in the thread that started it, where no subagent can be.
+    InTurn,
+    /// Ended.
+    Done,
+}
+
+/// What a run is started with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunOptions {
+    /// The run's id.
+    pub run_id: String,
+    /// The session the run is in.
+    pub session_id: Option<String>,
+    /// The playbook the program is.
+    pub playbook: String,
+    /// The directory its commands run in.
+    pub project: String,
+    /// Use or debug.
+    pub mode: Mode,
+    /// The harness, when known.
+    pub harness: Option<String>,
+    /// The model, when known.
+    pub model: Option<String>,
+    /// The run this one is forked from, for a fork.
+    pub fork: Option<ForkOrigin>,
+}
+
+/// A place in a program: a function and one of its instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Place {
+    /// The function.
+    pub function: FunctionId,
+    /// The instruction.
+    pub pc: InstructionId,
+}
+
+/// A frame about to be pushed: the function it runs, the arguments in its first slots, what pushes
+/// it and, for a handler, what set it off.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FrameEntry {
+    pub(crate) function: FunctionId,
+    pub(crate) list_args: Vec<Value>,
+    pub(crate) caller: Caller,
+    pub(crate) subject: String,
+}
+
+/// How a frame ends: why, its error and what it returned.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FrameEnd {
+    pub(crate) how: EndHow,
+    pub(crate) error: String,
+    pub(crate) result: Option<Value>,
+}
+
+impl RunState {
+    /// The value of `format`.
+    pub const STATE_FORMAT: &'static str = "rookrt-state";
+    /// The snapshot format's version.
+    pub const STATE_VERSION: u32 = 1;
+
+    /// A run before its start: no frames, no jobs.
+    pub fn new(options: &RunOptions, program_hash: &str) -> RunState {
+        RunState {
+            format: RunState::STATE_FORMAT.to_string(),
+            version: RunState::STATE_VERSION,
+            run_id: options.run_id.clone(),
+            session_id: options.session_id.clone(),
+            playbook: options.playbook.clone(),
+            project: options.project.clone(),
+            program_hash: program_hash.to_string(),
+            mode: options.mode,
+            harness: options.harness.clone(),
+            model: options.model.clone(),
+            status: RunStatus::Running,
+            seq: 0,
+            list_threads: vec![Thread::new(0, None)],
+            map_jobs: BTreeMap::new(),
+            job_count: 0,
+            frame_count: 0,
+            is_ruled: false,
+            is_idle_fired: false,
+            debug: DebugState::default(),
+        }
+    }
+}
+
+impl Thread {
+    /// A thread with nothing running.
+    pub fn new(id: usize, job: Option<String>) -> Thread {
+        Thread {
+            id,
+            job,
+            list_stack: Vec::new(),
+            pending: None,
+            reminders: 0,
+            list_notices: Vec::new(),
+            list_queue: Vec::new(),
+            list_warnings: Vec::new(),
+        }
+    }
+}
+
+impl AnswerValue {
+    /// Whether the answer is of the form a question takes.
+    pub fn fits(&self, form: AskForm) -> bool {
+        matches!(
+            (self, form),
+            (AnswerValue::Yes(_), AskForm::Yes)
+                | (AnswerValue::List(_), AskForm::List)
+                | (AnswerValue::Text(_), AskForm::Text)
+        )
+    }
+
+    /// The answer as the value its question's slot keeps.
+    pub fn to_value(&self) -> Value {
+        match self {
+            AnswerValue::Yes(yes) => Value::Answer { yes: *yes },
+            AnswerValue::List(list_items) => Value::List {
+                list_items: list_items.clone(),
+            },
+            AnswerValue::Text(text) => Value::text(text),
+        }
+    }
+
+    /// An answer from JSON as the debugger gives it, for a question of a form: `true`, `false`,
+    /// `"yes"` or `"no"` for yes or no; an array for a list; a string for text.
+    ///
+    /// # Returns
+    ///
+    /// The answer, or `None` when the JSON is not of the form.
+    pub fn from_json(json: &serde_json::Value, form: AskForm) -> Option<AnswerValue> {
+        match (form, json) {
+            (AskForm::Yes, serde_json::Value::Bool(yes)) => Some(AnswerValue::Yes(*yes)),
+            (AskForm::Yes, serde_json::Value::String(text)) => match text.as_str() {
+                "yes" | "true" => Some(AnswerValue::Yes(true)),
+                "no" | "false" => Some(AnswerValue::Yes(false)),
+                _ => None,
+            },
+            (AskForm::List, serde_json::Value::Array(list_json)) => list_json
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect::<Option<Vec<String>>>()
+                .map(AnswerValue::List),
+            (AskForm::Text, serde_json::Value::String(text)) => {
+                Some(AnswerValue::Text(text.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl JobStatus {
+    /// Whether the job has ended.
+    pub fn is_done(self) -> bool {
+        self == JobStatus::Done
+    }
+}
