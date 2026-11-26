@@ -9,7 +9,7 @@ Its command is `rookrt`, which also runs playbooks' [RookLang](docs/rooklang.md)
 ## Install
 
 ```bash
-git clone https://github.com/zobinHuang/rollrook.git ~/RollRook
+git clone https://github.com/rollrook-ai/rollrook.git ~/RollRook
 bash ~/RollRook/rook/setup.sh
 
 # or name this machine's agents up front (they go by <name>/<tab>)

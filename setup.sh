@@ -25,7 +25,7 @@ warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
 err()   { echo -e "${RED}[✗]${NC} $*"; }
 
 # ─── fetch a file from this repo's raw API (avoids CDN cache) ────────
-ROOK_REPO_API="https://api.github.com/repos/zobinHuang/rollrook/contents/rook"
+ROOK_REPO_API="https://api.github.com/repos/rollrook-ai/rollrook/contents/rook"
 rook_fetch() {
   # rook_fetch <repo-path> <local-dest>
   # On failure, captures curl's stderr + http status into the global
@@ -86,7 +86,7 @@ rook_install_file() {
 }
 
 # ──────────────────────────────────────────────────────────────────────
-COMMIT_HASH="$(curl -fsSL https://api.github.com/repos/zobinHuang/rollrook/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7)" || true
+COMMIT_HASH="$(curl -fsSL https://api.github.com/repos/rollrook-ai/rollrook/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7)" || true
 COMMIT_HASH="${COMMIT_HASH:-unknown}"
 
 echo ""

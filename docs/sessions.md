@@ -7,7 +7,7 @@ Only agents rook started count: those in a tmux session `rook new` opened, or in
 
 ```bash
 # on the server
-curl -fsSL -H 'Accept: application/vnd.github.v3.raw' https://api.github.com/repos/zobinHuang/rollrook/contents/server/setup.sh | bash
+curl -fsSL -H 'Accept: application/vnd.github.v3.raw' https://api.github.com/repos/rollrook-ai/rollrook/contents/server/setup.sh | bash
 
 # on each client, with the token the server printed
 rook connect <host> <port> --token <token>
