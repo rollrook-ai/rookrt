@@ -216,7 +216,11 @@ impl Machine {
             Input::Start { .. } if self.state.seq > 0 => Err(RunError::AlreadyStarted),
             Input::Start { .. } => Ok(()),
             _ if self.state.seq == 0 => Err(RunError::NotStarted),
-            Input::Answer { job, answer } => self.check_answer(job.as_deref(), &answer.value),
+            Input::Answer { job, answer } => self.check_answer(
+                job.as_deref(),
+                &answer.value,
+                answer.by != AnsweredBy::Agent,
+            ),
             Input::Debug { command } => self.check_debug(command),
             Input::Resume if self.state.status != RunStatus::Paused => Err(RunError::NotPaused),
             _ => Ok(()),
@@ -478,6 +482,18 @@ impl Machine {
         let Ok(thread) = self.thread_of_job(job) else {
             return;
         };
+        let has_pending = self
+            .thread(thread)
+            .is_some_and(|entry| entry.pending.is_some());
+        if !has_pending && answer.by != AnsweredBy::Agent {
+            let Some(unasked) = self.ask_at_stop(thread) else {
+                return;
+            };
+            if let Some(entry) = self.thread_mut(thread) {
+                entry.reminders = 0;
+                entry.pending = Some(unasked);
+            }
+        }
         let Some(Pending::Ask {
             form,
             question,
@@ -504,18 +520,16 @@ impl Machine {
         );
     }
 
+    /// Check an answer against the question a thread waits on, or, when `may_be_unasked`, the one
+    /// the run is stopped before.
     pub(crate) fn check_answer(
         &self,
         job: Option<&str>,
         value: &crate::state::AnswerValue,
+        may_be_unasked: bool,
     ) -> Result<(), RunError> {
         let thread = self.thread_of_job(job)?;
-        match self
-            .state
-            .list_threads
-            .get(thread)
-            .and_then(|entry| entry.pending.as_ref())
-        {
+        match self.question_of(thread, may_be_unasked).as_ref() {
             Some(Pending::Ask { form, .. }) if value.fits(*form) => Ok(()),
             Some(Pending::Ask { form, .. }) => Err(RunError::WrongForm {
                 wanted: Machine::form_name(*form).to_string(),
@@ -523,6 +537,47 @@ impl Machine {
             }),
             _ => Err(RunError::NotWaitingOnAnswer),
         }
+    }
+
+    /// The question a thread waits on, or, when `may_be_unasked`, the one it is stopped before and
+    /// that has not been put to its agent.
+    pub(crate) fn question_of(&self, thread: usize, may_be_unasked: bool) -> Option<Pending> {
+        match self.thread(thread)?.pending.as_ref() {
+            Some(pending @ Pending::Ask { .. }) => Some(pending.clone()),
+            Some(_) => None,
+            None if may_be_unasked => self.ask_at_stop(thread),
+            None => None,
+        }
+    }
+
+    /// The question the run is stopped before in a thread, filled in, unanswered and not yet put to
+    /// the agent: what the debugger may answer in its place.
+    pub(crate) fn ask_at_stop(&self, thread: usize) -> Option<Pending> {
+        let paused = self.state.debug.paused.as_ref()?;
+        let entry = self.thread(thread)?;
+        let frame = entry.list_stack.last()?;
+        if paused.thread != thread
+            || paused.frame != Some(frame.id)
+            || paused.pc != Some(frame.pc)
+            || entry.pending.is_some()
+            || frame.ending.is_some()
+        {
+            return None;
+        }
+        let place = Place {
+            function: frame.function,
+            pc: frame.pc,
+        };
+        let Some(Op::Ask { form, question, .. }) = self.op_at(place) else {
+            return None;
+        };
+        let question = self.fill(thread, &question).ok()?;
+        Some(Pending::Ask {
+            form,
+            question,
+            line: self.line_of(place),
+            answer: None,
+        })
     }
 
     /// The thread running a job in a subagent, or the session's own agent's for none.

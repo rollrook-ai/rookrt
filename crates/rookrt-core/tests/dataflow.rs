@@ -273,3 +273,92 @@ fn a_fork_with_an_answer_must_be_made_at_an_answer() {
         .unwrap();
     assert_eq!(error, FlowError::NotAnAnswer { seq: 2 });
 }
+
+const ASKED_AT_A_STOP: &str = "task t\n  let ok = ask \"Ready to ship?\"\n  if ok\n    do \"Ship.\"\n  do \"Done.\"\n\nstart t\n";
+
+fn debugger_answer(run: &mut Driver, yes: bool) {
+    run.command(rookrt_core::DebugCommand::Answer {
+        value: serde_json::json!(yes),
+        why: "from the debugger".to_string(),
+        job: None,
+    })
+    .unwrap();
+}
+
+fn debugger_answer_seq(run: &Driver) -> u64 {
+    seq_of(run, |body| {
+        matches!(
+            body,
+            EventBody::Input {
+                input: Input::Debug {
+                    command: rookrt_core::DebugCommand::Answer { .. }
+                }
+            }
+        )
+    })
+}
+
+fn fork_with_no(run: &Driver, at_seq: u64) -> rookrt_core::Forked {
+    fork(
+        run,
+        &ForkRequest {
+            run_id: "r2".to_string(),
+            session_id: None,
+            at_seq,
+            change: ForkChange::Answer {
+                value: serde_json::json!(false),
+                why: "what if not".to_string(),
+            },
+        },
+    )
+}
+
+#[test]
+fn a_fork_at_an_answer_the_debugger_gave_at_a_stop_goes_on_with_the_new_one() {
+    let mut run = Driver::debug(ASKED_AT_A_STOP);
+    run.command(rookrt_core::DebugCommand::Break {
+        target: rookrt_core::BreakTarget::Ask,
+    })
+    .unwrap();
+    assert_eq!(run.stop(), None);
+    debugger_answer(&mut run, true);
+    assert_step(
+        run.command(rookrt_core::DebugCommand::Continue)
+            .unwrap()
+            .text,
+        "Ship.",
+    );
+    let mut forked = fork_with_no(&run, debugger_answer_seq(&run));
+    assert_step(forked.reply.text.clone(), "Done.");
+    let list_fork_log = forked.machine.take_events();
+    let answer = list_fork_log
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Answered { answer, .. } => Some(answer.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(answer.by, AnsweredBy::Fork);
+    assert!(!list_fork_log.iter().any(|event| matches!(
+        &event.body,
+        EventBody::Told {
+            what: ToldKind::Question,
+            ..
+        }
+    )));
+    let rebuilt = Replay::new(forked.machine.program(), &list_fork_log)
+        .rebuild()
+        .unwrap();
+    assert_eq!(rebuilt.state(), forked.machine.state());
+}
+
+#[test]
+fn a_fork_at_an_answer_the_debugger_gave_to_a_question_put_to_the_agent_waits_for_its_turn() {
+    let mut run = Driver::debug(ASKED_AT_A_STOP);
+    assert!(run.stop().unwrap().contains("Ready to ship?"));
+    debugger_answer(&mut run, true);
+    assert_step(run.stop(), "Ship.");
+    let forked = fork_with_no(&run, debugger_answer_seq(&run));
+    assert_eq!(forked.reply.text, None);
+    assert_eq!(forked.machine.state().status, RunStatus::Waiting);
+}

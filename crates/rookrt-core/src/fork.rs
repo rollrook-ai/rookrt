@@ -34,9 +34,11 @@ impl DataFlow<'_> {
     /// Fork the run: a new run of the same program, fed the parent's inputs up to the point, so it
     /// is where the parent was, then changed there and moved on.
     ///
-    /// For [`ForkChange::Answer`] the point is an answer: every input before it is fed again, and the
-    /// new answer is given in its place; the new run then waits, as the parent did, for the agent to
-    /// end its turn. For [`ForkChange::Variable`] and [`ForkChange::Nothing`] the run is fed up to the
+    /// For [`ForkChange::Answer`] the point is an answer, the agent's or the debugger's: every input
+    /// before it is fed again, and the new answer is given in its place; the new run then waits, as
+    /// the parent did, for the agent to end its turn, or, for an answer the debugger gave at a stop
+    /// before the question was put to the agent, goes on from the stop with it, handing back its
+    /// next step. For [`ForkChange::Variable`] and [`ForkChange::Nothing`] the run is fed up to the
     /// point and stopped just after it, the variable is set in the innermost frame of its thread, and
     /// the run goes on from there as the debugger's `continue` would, handing back its next step.
     ///
@@ -56,7 +58,11 @@ impl DataFlow<'_> {
             Some(Event {
                 body:
                     EventBody::Input {
-                        input: Input::Answer { job, .. },
+                        input:
+                            Input::Answer { job, .. }
+                            | Input::Debug {
+                                command: DebugCommand::Answer { job, .. },
+                            },
                     },
                 ..
             }) => Some(job.clone()),
@@ -80,13 +86,13 @@ impl DataFlow<'_> {
             ForkChange::Answer { value, why } => {
                 let job = answered_job.flatten();
                 let thread = machine.thread_of_job(job.as_deref())?;
-                let form = match machine
+                let is_unasked = machine
                     .state()
                     .list_threads
                     .get(thread)
-                    .and_then(|entry| entry.pending.as_ref())
-                {
-                    Some(Pending::Ask { form, .. }) => *form,
+                    .is_some_and(|entry| entry.pending.is_none());
+                let form = match machine.question_of(thread, true) {
+                    Some(Pending::Ask { form, .. }) => form,
                     _ => return Err(FlowError::Refused(crate::RunError::NotWaitingOnAnswer)),
                 };
                 let answer = AnswerValue::from_json(value, form).ok_or_else(|| {
@@ -96,7 +102,7 @@ impl DataFlow<'_> {
                             .to_string(),
                     }
                 })?;
-                machine.apply(
+                let reply = machine.apply(
                     Input::Answer {
                         job,
                         answer: GivenAnswer {
@@ -106,7 +112,12 @@ impl DataFlow<'_> {
                         },
                     },
                     env,
-                )?
+                )?;
+                if is_unasked {
+                    machine.apply(Input::Resume, env)?
+                } else {
+                    reply
+                }
             }
             ForkChange::Variable { name, value, job } => {
                 machine.apply(

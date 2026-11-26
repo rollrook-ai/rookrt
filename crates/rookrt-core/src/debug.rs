@@ -246,8 +246,7 @@ impl Machine {
                 self.variable_slot(name, job.as_deref()).map(|_| ())
             }
             DebugCommand::Answer { value, job, .. } => {
-                let answer = self.debugger_answer(value, job.as_deref())?;
-                self.check_answer(job.as_deref(), &answer)
+                self.debugger_answer(value, job.as_deref()).map(|_| ())
             }
             _ => Ok(()),
         }
@@ -361,6 +360,9 @@ impl Machine {
             .thread(paused.thread)
             .and_then(|entry| entry.pending.clone());
         let text = match pending {
+            Some(Pending::Ask {
+                answer: Some(_), ..
+            }) => self.end_turn(paused.thread, shell),
             Some(pending) => {
                 let prompt = self.prompt_for(paused.thread);
                 let (what, text) = match pending {
@@ -561,10 +563,10 @@ impl Machine {
         job: Option<&str>,
     ) -> Result<AnswerValue, RunError> {
         let thread = self.thread_of_job(job)?;
-        match self.thread(thread).and_then(|entry| entry.pending.as_ref()) {
+        match self.question_of(thread, true) {
             Some(Pending::Ask { form, .. }) => {
-                AnswerValue::from_json(value, *form).ok_or_else(|| RunError::WrongForm {
-                    wanted: Machine::form_name(*form).to_string(),
+                AnswerValue::from_json(value, form).ok_or_else(|| RunError::WrongForm {
+                    wanted: Machine::form_name(form).to_string(),
                     hint: "give it as JSON: true or false, [\"a\", \"b\"], \"text\"".to_string(),
                 })
             }

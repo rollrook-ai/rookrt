@@ -436,3 +436,110 @@ fn a_run_in_use_mode_or_started_without_it_does_not_stop_on_entry() {
     assert_eq!(run.machine.state().debug.paused, None);
     assert_step(run.stop(), "Greet.");
 }
+
+const ASKING: &str = "let who = \"web\"\ntask t\n  let ok = ask \"Ready to ship {who}?\"\n  if ok\n    do \"Ship.\"\n  do \"Done.\"\n\nstart t\n";
+
+fn stopped_at_ask() -> Driver {
+    let mut run = Driver::debug(ASKING);
+    run.command(DebugCommand::Break {
+        target: BreakTarget::Ask,
+    })
+    .unwrap();
+    assert_eq!(run.stop(), None);
+    assert_eq!(pause_reason(&run), PauseReason::Breakpoint { id: 1 });
+    run
+}
+
+#[test]
+fn the_debugger_answers_a_question_the_run_is_stopped_before_and_the_agent_is_never_asked() {
+    let mut run = stopped_at_ask();
+    assert_eq!(
+        run.command(DebugCommand::Answer {
+            value: serde_json::json!("soon"),
+            why: String::new(),
+            job: None,
+        })
+        .unwrap_err(),
+        RunError::WrongForm {
+            wanted: "yes or no".to_string(),
+            hint: "give it as JSON: true or false, [\"a\", \"b\"], \"text\"".to_string(),
+        }
+    );
+    let reply = run
+        .command(DebugCommand::Answer {
+            value: serde_json::json!(true),
+            why: "checked by hand".to_string(),
+            job: None,
+        })
+        .unwrap();
+    assert_eq!(reply.text, None);
+    assert_eq!(pause_reason(&run), PauseReason::Breakpoint { id: 1 });
+    let answered = run.bodies().into_iter().find_map(|body| match body {
+        rookrt_core::EventBody::Answered {
+            question, answer, ..
+        } => Some((question.clone(), answer.clone())),
+        _ => None,
+    });
+    let (question, answer) = answered.unwrap();
+    assert_eq!(question, "Ready to ship web?");
+    assert_eq!(answer.by, rookrt_core::AnsweredBy::Debugger);
+    assert_eq!(answer.why, "checked by hand");
+    assert_step(run.command(DebugCommand::Continue).unwrap().text, "Ship.");
+    assert_eq!(run.count("told"), 1);
+    assert_step(run.stop(), "Done.");
+}
+
+#[test]
+fn step_after_an_answer_at_a_stop_stops_at_the_next_statement() {
+    let mut run = stopped_at_ask();
+    run.command(DebugCommand::Answer {
+        value: serde_json::json!(false),
+        why: String::new(),
+        job: None,
+    })
+    .unwrap();
+    assert_eq!(run.command(DebugCommand::Step).unwrap().text, None);
+    assert_eq!(pause_reason(&run), PauseReason::Step);
+    assert_eq!(paused_line(&run), 4);
+    assert_step(run.command(DebugCommand::Continue).unwrap().text, "Done.");
+    assert_eq!(run.count("told"), 1);
+}
+
+#[test]
+fn only_the_debugger_answers_at_a_stop_and_only_before_a_question() {
+    let mut run = stopped_at_ask();
+    assert_eq!(
+        run.answer(rookrt_core::AnswerValue::Yes(true)).unwrap_err(),
+        RunError::NotWaitingOnAnswer
+    );
+    let mut elsewhere = Driver::debug(ASKING);
+    break_line(&mut elsewhere, 6);
+    elsewhere.stop();
+    elsewhere.yes(false);
+    assert_eq!(elsewhere.stop(), None);
+    assert_eq!(paused_line(&elsewhere), 6);
+    assert_eq!(
+        elsewhere
+            .command(DebugCommand::Answer {
+                value: serde_json::json!(true),
+                why: String::new(),
+                job: None,
+            })
+            .unwrap_err(),
+        RunError::NotWaitingOnAnswer
+    );
+}
+
+#[test]
+fn a_turn_ending_while_stopped_after_an_answer_takes_it() {
+    let mut run = stopped_at_ask();
+    run.command(DebugCommand::Answer {
+        value: serde_json::json!(true),
+        why: String::new(),
+        job: None,
+    })
+    .unwrap();
+    assert_eq!(run.stop(), None);
+    assert_eq!(run.machine.state().list_threads[0].pending, None);
+    assert_step(run.command(DebugCommand::Continue).unwrap().text, "Ship.");
+}

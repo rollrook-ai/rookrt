@@ -803,6 +803,10 @@ pub struct BreakpointListBody {
 pub struct AnswerBody {
     /// What the thread waits on now, the answer in it.
     pub pending: Option<Pending>,
+    /// Whether the run is stopped, so it takes the answer as it goes on (`continue`, `step`, …)
+    /// rather than as the agent ends its turn.
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 /// What a `stopped` event says.

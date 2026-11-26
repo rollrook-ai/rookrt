@@ -15,7 +15,7 @@ use crate::reference::{Reference, ScopeKind, ScopeRef};
 use rookbin::{Event as HandlerEvent, FunctionId, GlobalValue, InstructionId, Rookbin};
 use rookrt_core::{
     BreakTarget, DataFlow, DebugCommand, Env, FlowError, ForkRequest, FrameView, Input, Machine,
-    OpenRun, PauseReason, Place, Point, Reply, RunDiff, RunError, RunStore, StoreError,
+    OpenRun, PauseReason, Place, Point, Reply, RunDiff, RunError, RunStatus, RunStore, StoreError,
     SystemShell, Value,
 };
 use serde::Serialize;
@@ -917,7 +917,8 @@ impl DebugSession {
                 .iter()
                 .find(|thread| thread.job == arguments.job)
                 .and_then(|thread| thread.pending.clone());
-            Ok(serde_json::to_value(AnswerBody { pending }).unwrap_or(Json::Null))
+            let stopped = run.machine.state().status == RunStatus::Paused;
+            Ok(serde_json::to_value(AnswerBody { pending, stopped }).unwrap_or(Json::Null))
         })
     }
 

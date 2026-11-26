@@ -290,3 +290,42 @@ fn a_debugged_run_stops_at_entry_and_attach_without_stop_on_entry_moves_it_on() 
     let again = request(&rt, "s5", "attach", json!({"stopOnEntry": false}));
     assert_eq!(again["response"]["body"], Json::Null);
 }
+
+#[test]
+fn answer_at_an_ask_breakpoint_says_the_run_takes_it_as_it_goes_on() {
+    let rt = Rt::new("dap-answer");
+    rt.start(RELEASE, "s6", &["--mode", "debug"]);
+    request(
+        &rt,
+        "s6",
+        "setExceptionBreakpoints",
+        json!({"filters": ["ask"]}),
+    );
+    request(&rt, "s6", "continue", json!({"threadId": 1}));
+    assert_eq!(rt.stop("claude", "s6"), None);
+    let answered = request(
+        &rt,
+        "s6",
+        "answer",
+        json!({"value": false, "why": "they fail on CI"}),
+    );
+    assert_eq!(answered["response"]["success"], true);
+    assert_eq!(answered["response"]["body"]["stopped"], true);
+    assert_eq!(answered["response"]["body"]["pending"]["kind"], "ask");
+    assert_eq!(
+        answered["response"]["body"]["pending"]["answer"]["by"],
+        "debugger"
+    );
+    let output = events_named(&answered, "output");
+    assert!(
+        output[0]["body"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Do the tests pass?")
+    );
+    let continued = request(&rt, "s6", "continue", json!({"threadId": 1}));
+    assert_eq!(continued["response"]["body"]["instruction"], Json::Null);
+    let context = request(&rt, "s6", "context", json!({}));
+    let list_told = context["response"]["body"]["told"].as_array().unwrap();
+    assert!(list_told.iter().all(|told| told["what"] != "question"));
+}
