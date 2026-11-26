@@ -700,22 +700,24 @@ impl DebugSession {
             Some(Reference::Scope(ScopeRef {
                 frame: Some(frame_id),
                 kind: ScopeKind::Locals | ScopeKind::Parameters,
-            })) => frame_id,
+            })) => Some(frame_id),
+            None if arguments.variables_reference == 0 => None,
             _ => return Err(not_settable()),
         };
         self.change(request, |_, run| {
-            let thread = DebugSession::thread_of_frame(&run.machine, frame_id)
-                .ok_or(SessionError::NoFrame { frame_id })?;
-            let entry = run
-                .machine
-                .state()
-                .list_threads
-                .get(thread)
-                .ok_or(SessionError::NoFrame { frame_id })?;
-            let is_innermost = entry
-                .list_stack
-                .last()
-                .is_some_and(|frame| frame.id == frame_id);
+            let state = run.machine.state();
+            let thread = match frame_id {
+                Some(frame_id) => DebugSession::thread_of_frame(&run.machine, frame_id)
+                    .ok_or(SessionError::NoFrame { frame_id })?,
+                None => DebugSession::thread_of_job(&run.machine, arguments.job.as_deref())?,
+            };
+            let entry = state.list_threads.get(thread).ok_or_else(not_settable)?;
+            let is_innermost = frame_id.is_none_or(|frame_id| {
+                entry
+                    .list_stack
+                    .last()
+                    .is_some_and(|frame| frame.id == frame_id)
+            });
             if !is_innermost {
                 return Err(not_settable());
             }
@@ -746,14 +748,7 @@ impl DebugSession {
         let frame = match (arguments.frame_id, &arguments.job) {
             (Some(frame_id), _) => Some(DebugSession::frame_view(machine, frame_id)?),
             (None, job) => {
-                let thread = machine
-                    .state()
-                    .list_threads
-                    .iter()
-                    .position(|thread| thread.job == *job)
-                    .ok_or_else(|| RunError::NoSuchJob {
-                        job: job.clone().unwrap_or_default(),
-                    })?;
+                let thread = DebugSession::thread_of_job(machine, job.as_deref())?;
                 machine
                     .thread_views()
                     .get(thread)
@@ -999,6 +994,20 @@ impl DebugSession {
             .checked_sub(1)
             .filter(|thread| *thread < machine.state().list_threads.len())
             .ok_or(SessionError::NoThread { thread_id })
+    }
+
+    /// The thread a subagent runs a job in, or the session's own agent's for none.
+    fn thread_of_job(machine: &Machine, job: Option<&str>) -> Result<usize, SessionError> {
+        machine
+            .state()
+            .list_threads
+            .iter()
+            .position(|thread| thread.job.as_deref() == job)
+            .ok_or_else(|| {
+                SessionError::Run(RunError::NoSuchJob {
+                    job: job.unwrap_or_default().to_string(),
+                })
+            })
     }
 
     fn thread_of_frame(machine: &Machine, frame_id: u64) -> Option<usize> {

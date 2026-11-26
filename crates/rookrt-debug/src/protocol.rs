@@ -341,12 +341,17 @@ pub struct SetDataBreakpointsArguments {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetVariableArguments {
-    /// The scope the variable is in: the innermost frame's locals or parameters.
+    /// The scope the variable is in: the innermost frame's locals or parameters; 0 for the
+    /// innermost frame of the agent's thread, or of `job`'s.
+    #[serde(default)]
     pub variables_reference: u64,
     /// The variable.
     pub name: String,
     /// Its new value: JSON (`"2.4.1"`, `["a"]`, `true`), or bare text.
     pub value: String,
+    /// With no reference, the job whose thread the variable is in.
+    #[serde(default)]
+    pub job: Option<String>,
 }
 
 /// The arguments of `evaluate`.
