@@ -1,3 +1,4 @@
+from __future__ import annotations
 import base64
 import importlib.machinery
 import importlib.util
@@ -20,6 +21,7 @@ if HAS_ROOST:
 LOADER = importlib.machinery.SourceFileLoader("rook_link", str(HOST_ROOT / "bin" / "rook-link"))
 SPEC = importlib.util.spec_from_loader("rook_link", LOADER)
 rook_link = importlib.util.module_from_spec(SPEC)
+sys.modules["rook_link"] = rook_link
 LOADER.exec_module(rook_link)
 
 TMUX_SOCKET = "/tmp/rook-test.sock"

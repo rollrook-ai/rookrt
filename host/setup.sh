@@ -109,6 +109,23 @@ else
   err "tmux not found. Please install tmux first (e.g. sudo apt install tmux)"
 fi
 
+# ─── python3 ─────────────────────────────────────────────────────────
+# rook-client, rook-link and rook-caw are Python 3.9 or newer: the hooks run
+# them with the python3 on the agent's PATH, which on macOS may be the 3.9 the
+# Command Line Tools ship.
+ROOK_PYTHON_MIN="3.9"
+if command -v python3 &>/dev/null; then
+  if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+    info "python3 $(python3 -c 'import platform; print(platform.python_version())')"
+  else
+    err "rook needs python3 $ROOK_PYTHON_MIN or newer, and python3 here is $(python3 --version 2>&1 | awk '{print $2}')."
+    err "Install a newer Python (e.g. brew install python, or apt install python3) and run setup again."
+    exit 1
+  fi
+else
+  warn "python3 not found: rook-client, rook-link and rook-caw need python3 $ROOK_PYTHON_MIN or newer"
+fi
+
 # ─── patch tmux config ────────────────────────────────────────────────
 TMUX_CONF="$HOME/.tmux.conf"
 

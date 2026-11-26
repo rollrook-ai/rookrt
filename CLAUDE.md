@@ -7,6 +7,7 @@ The RookLang runtime (the Rust crates under `crates/`) and rook's host side (`ho
     cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check
     python3 -m unittest discover -s host/tests -t .                      # without roost: those tests skip
     ROOST_DIR=~/src/rollrook/server python3 -m unittest discover -s host/tests -t .
+    /usr/bin/python3 -m unittest discover -s host/tests -t .            # macOS's stock 3.9, the oldest the host scripts support (roost needs 3.10, so its tests skip)
 
 ## Rules learned the hard way
 

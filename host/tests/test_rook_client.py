@@ -1,3 +1,4 @@
+from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import io
@@ -30,6 +31,7 @@ NEEDS_ROOST = unittest.skipUnless(HAS_ROOST, f"set {ROOST_DIR_ENV} to the server
 LOADER = importlib.machinery.SourceFileLoader("rook_client", str(HOST_ROOT / "bin" / "rook-client"))
 SPEC = importlib.util.spec_from_loader("rook_client", LOADER)
 rook_client = importlib.util.module_from_spec(SPEC)
+sys.modules["rook_client"] = rook_client
 LOADER.exec_module(rook_client)
 
 SESSION = "a07f54b5-e80e-467c-a551-073b8b330911"
