@@ -2121,7 +2121,9 @@ class MessageCommands:
 
 
 class GdbCommands:
-    """`rook-gdb`: debug the RookLang program a session's playbook runs, from anywhere roost reaches. It
+    """`rook-client gdb`, the fallback for a machine without rook-gdb (rollrook-ai/rook-gdb, which setup installs):
+    debug the RookLang program a session's playbook runs, from anywhere roost reaches, with rook-gdb's old
+    commands. It
     starts a session under the debugger on a rook, and carries each command to the session's rook through
     roost, waiting for what it shows: where the run is, its variables, what it waits on, its breakpoints
     and its latest trace. A person debugs any session; an agent, as Raven, only one started under rook-gdb."""

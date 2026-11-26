@@ -433,11 +433,6 @@ for ROOK_CAW_TOOL in rook-caw rook-caw-legacy; do
   fi
 done
 
-if _rook_install_or_fail bin/rook-gdb "$HOME/.local/bin/rook-gdb" "rook-gdb"; then
-  chmod +x "$HOME/.local/bin/rook-gdb"
-  info "Installed rook-gdb"
-fi
-
 if _rook_install_or_fail bin/rook-link "$HOME/.local/bin/rook-link" "rook-link"; then
   chmod +x "$HOME/.local/bin/rook-link"
   info "Installed rook-link"
@@ -472,14 +467,12 @@ fi
 echo ""
 echo "── RookLang runtime ──────────────────────────"
 
-# The runtime binary lives out of PATH: `rookrt` on PATH is the command above, which hands the runtime's
-# own subcommands to it. It comes, in order, from ROOKRT_BIN; from the checkout setup runs in, built with
-# cargo, so the runtime matches these scripts; from the latest release of rollrook-ai/rookrt (anonymously
-# once the repository is public, else through a signed-in gh); or from cargo install --git.
-ROOKRT_REPO="rollrook-ai/rookrt"
-ROOKRT_DEST="$HOME/.local/lib/rookrt/rookrt"
+# rook's two binaries, the runtime and the debugger, come from the same sources, in order: an executable
+# named by an environment variable; a checkout built with cargo, so it matches these scripts (this one for
+# the runtime, rook-gdb's beside it for the debugger); the latest release of its repository (anonymously
+# once the repository is public, else through a signed-in gh); or cargo install --git.
 
-rookrt_target() {
+rook_target() {
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)  echo aarch64-apple-darwin ;;
     Darwin-x86_64) echo x86_64-apple-darwin ;;
@@ -489,61 +482,87 @@ rookrt_target() {
   esac
 }
 
-rookrt_install() {
-  local work target asset
+rook_binary_install() {
+  # rook_binary_install <name> <repo> <dest> <given executable or empty> <checkout or empty>
+  # Sets ROOK_BINARY_FROM to where the binary came from.
+  local name="$1" repo="$2" dest="$3" given="$4" checkout="$5" work target asset
   work="$(mktemp -d)"
-  mkdir -p "$(dirname "$ROOKRT_DEST")"
-  if [ -n "${ROOKRT_BIN:-}" ]; then
-    if [ -x "$ROOKRT_BIN" ] && cp "$ROOKRT_BIN" "$work/rookrt"; then
-      ROOKRT_FROM="$ROOKRT_BIN"
+  ROOK_BINARY_FROM=""
+  mkdir -p "$(dirname "$dest")"
+  if [ -n "$given" ]; then
+    if [ -x "$given" ] && cp "$given" "$work/$name"; then
+      ROOK_BINARY_FROM="$given"
     else
-      ROOKRT_FROM=""
-      warn "ROOKRT_BIN names no executable: $ROOKRT_BIN"
+      warn "$given is no executable $name"
     fi
-  elif [ -n "$ROOK_SCRIPT_DIR" ] && [ -f "$ROOK_SCRIPT_DIR/../Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-    if (cd "$ROOK_SCRIPT_DIR/.." && cargo build --quiet --release --locked -p rookrt) \
-      && cp "$ROOK_SCRIPT_DIR/../target/release/rookrt" "$work/rookrt"; then
-      ROOKRT_FROM="this checkout, built with cargo"
+  elif [ -n "$checkout" ] && [ -f "$checkout/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+    if (cd "$checkout" && cargo build --quiet --release --locked -p "$name") \
+      && cp "$checkout/target/release/$name" "$work/$name"; then
+      ROOK_BINARY_FROM="$(cd "$checkout" && pwd), built with cargo"
     else
-      ROOKRT_FROM=""
-      warn "cargo could not build rookrt in $(cd "$ROOK_SCRIPT_DIR/.." && pwd)"
+      warn "cargo could not build $name in $(cd "$checkout" && pwd)"
     fi
-  elif target="$(rookrt_target)"; then
-    asset="rookrt-$target.tar.gz"
-    if curl -fsSL "https://github.com/$ROOKRT_REPO/releases/latest/download/$asset" -o "$work/$asset" 2>/dev/null \
-      && tar -xzf "$work/$asset" -C "$work" rookrt 2>/dev/null; then
-      ROOKRT_FROM="the latest release of $ROOKRT_REPO"
+  elif target="$(rook_target)"; then
+    asset="$name-$target.tar.gz"
+    if curl -fsSL "https://github.com/$repo/releases/latest/download/$asset" -o "$work/$asset" 2>/dev/null \
+      && tar -xzf "$work/$asset" -C "$work" "$name" 2>/dev/null; then
+      ROOK_BINARY_FROM="the latest release of $repo"
     elif command -v gh >/dev/null 2>&1 \
-      && gh release download --repo "$ROOKRT_REPO" --pattern "$asset" --dir "$work" >/dev/null 2>&1 \
-      && tar -xzf "$work/$asset" -C "$work" rookrt 2>/dev/null; then
-      ROOKRT_FROM="the latest release of $ROOKRT_REPO, through gh"
+      && gh release download --repo "$repo" --pattern "$asset" --dir "$work" >/dev/null 2>&1 \
+      && tar -xzf "$work/$asset" -C "$work" "$name" 2>/dev/null; then
+      ROOK_BINARY_FROM="the latest release of $repo, through gh"
     elif command -v cargo >/dev/null 2>&1 \
-      && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --quiet --locked --git "https://github.com/$ROOKRT_REPO" rookrt --root "$work/cargo" >/dev/null 2>&1 \
-      && cp "$work/cargo/bin/rookrt" "$work/rookrt"; then
-      ROOKRT_FROM="cargo install --git https://github.com/$ROOKRT_REPO"
-    else
-      ROOKRT_FROM=""
+      && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --quiet --locked --git "https://github.com/$repo" "$name" --root "$work/cargo" >/dev/null 2>&1 \
+      && cp "$work/cargo/bin/$name" "$work/$name"; then
+      ROOK_BINARY_FROM="cargo install --git https://github.com/$repo"
     fi
   else
-    ROOKRT_FROM=""
-    warn "No rookrt is built for $(uname -s) $(uname -m)"
+    warn "No $name is built for $(uname -s) $(uname -m)"
   fi
-  if [ -n "$ROOKRT_FROM" ] && chmod +x "$work/rookrt" && mv -f "$work/rookrt" "$ROOKRT_DEST"; then
+  if [ -n "$ROOK_BINARY_FROM" ] && chmod +x "$work/$name" && mv -f "$work/$name" "$dest"; then
     rm -rf "$work"
     return 0
   fi
+  ROOK_BINARY_FROM=""
   rm -rf "$work"
   return 1
 }
 
-if rookrt_install; then
-  info "Installed the RookLang runtime to $ROOKRT_DEST, from $ROOKRT_FROM ($("$ROOKRT_DEST" --version 2>/dev/null || echo "version unknown"))"
+# The runtime lives out of PATH: `rookrt` on PATH is the command above, which hands it its own subcommands.
+ROOKRT_REPO="rollrook-ai/rookrt"
+ROOKRT_DEST="$HOME/.local/lib/rookrt/rookrt"
+ROOKRT_CHECKOUT=""
+[ -n "$ROOK_SCRIPT_DIR" ] && ROOKRT_CHECKOUT="$ROOK_SCRIPT_DIR/.."
+
+if rook_binary_install rookrt "$ROOKRT_REPO" "$ROOKRT_DEST" "${ROOKRT_BIN:-}" "$ROOKRT_CHECKOUT"; then
+  info "Installed the RookLang runtime to $ROOKRT_DEST, from $ROOK_BINARY_FROM ($("$ROOKRT_DEST" --version 2>/dev/null || echo "version unknown"))"
 elif [ -x "$ROOKRT_DEST" ]; then
   warn "Could not fetch a newer RookLang runtime; keeping $ROOKRT_DEST ($("$ROOKRT_DEST" --version 2>/dev/null))"
 else
   warn "Could not install the RookLang runtime: playbook programs will not run on this machine until it is."
   warn "$ROOKRT_REPO is private: sign gh in with access to it (gh auth login; gh auth setup-git), or install"
   warn "Rust and run setup again, or build it yourself and run setup with ROOKRT_BIN=/path/to/rookrt."
+fi
+
+# ─── 6. install rook-gdb ──────────────────────────────────────────
+echo ""
+echo "── rook-gdb ──────────────────────────────────"
+
+# rook-gdb, the RookLang debugger, from rollrook-ai/rook-gdb; a checkout of it beside this one is built.
+ROOK_GDB_REPO="rollrook-ai/rook-gdb"
+ROOK_GDB_DEST="$HOME/.local/bin/rook-gdb"
+ROOK_GDB_CHECKOUT=""
+[ -n "$ROOK_SCRIPT_DIR" ] && [ -d "$ROOK_SCRIPT_DIR/../../rook-gdb" ] && ROOK_GDB_CHECKOUT="$ROOK_SCRIPT_DIR/../../rook-gdb"
+
+if rook_binary_install rook-gdb "$ROOK_GDB_REPO" "$ROOK_GDB_DEST" "${ROOK_GDB_BIN:-}" "$ROOK_GDB_CHECKOUT"; then
+  info "Installed rook-gdb to $ROOK_GDB_DEST, from $ROOK_BINARY_FROM ($("$ROOK_GDB_DEST" --version 2>/dev/null || echo "version unknown"))"
+elif [ -x "$ROOK_GDB_DEST" ] && "$ROOK_GDB_DEST" --version >/dev/null 2>&1; then
+  warn "Could not fetch a newer rook-gdb; keeping $ROOK_GDB_DEST"
+else
+  # The shell rook-gdb of older installs only called rook-client gdb, which stays the fallback.
+  rm -f "$ROOK_GDB_DEST"
+  warn "Could not install rook-gdb ($ROOK_GDB_REPO is private: as for the runtime, sign gh in, install Rust,"
+  warn "or run setup with ROOK_GDB_BIN=/path/to/rook-gdb); until then, rook-client gdb debugs through roost."
 fi
 
 # ensure ~/.local/bin is in PATH
@@ -608,7 +627,7 @@ with open(path, "w") as handle:
 PY
 info "Agents here go by $ROOK_NAME/<tab>"
 
-# ─── 6. code-agent hooks ─────────────────────────────────────────────
+# ─── 7. code-agent hooks ─────────────────────────────────────────────
 echo ""
 echo "── code-agent hooks ──────────────────────────────"
 
@@ -754,7 +773,7 @@ else
   }
 fi
 
-# ─── 7. hot reload ───────────────────────────────────────────────────
+# ─── 8. hot reload ───────────────────────────────────────────────────
 echo ""
 echo "── reload ────────────────────────────────────────"
 

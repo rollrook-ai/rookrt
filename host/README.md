@@ -16,7 +16,7 @@ bash ~/rookrt/host/setup.sh
 bash ~/rookrt/host/setup.sh --name studio
 ```
 
-Setup installs the `rookrt` command and its host scripts, and the RookLang runtime: built from the checkout
+Setup installs the `rookrt` command and its host scripts, rook-gdb (from a rook-gdb checkout beside this one, else as below), and the RookLang runtime: built from the checkout
 when cargo is there, else the latest release's binary, else `cargo install --git`; `ROOKRT_BIN=/path/to/rookrt`
 installs one you built. To upgrade, `git pull` and run it again. rollrook-ai/rookrt is private for now, so
 cloning, fetching a release and `curl | bash` (which fetches setup's files from GitHub's API) all need your

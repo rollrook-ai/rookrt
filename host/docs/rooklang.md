@@ -41,21 +41,11 @@ Runs rook-caw started before rook moved to rookrt finish under rook-caw (`rook-c
 
 ## rook-gdb
 
-`rook-gdb start <playbook> --name <agent> --rook <rook> --cwd <dir> [--harness codex] [prompt]` starts a session on a rook under the debugger, as an agent named `<agent>`: its rook starts the harness with `ROOKRT_MODE=debug` (`ROOK_CAW_MODE=debug` is still read), and the playbook's program runs in debug mode. Every other command names that agent and goes through roost to the session's rook, which carries it out on the run and answers with what it shows:
+rook-gdb, the RookLang debugger ([rollrook-ai/rook-gdb](https://github.com/rollrook-ai/rook-gdb), installed by `setup.sh` as `~/.local/bin/rook-gdb`), stops a run where you ask, shows where it is and what it knows, changes it, and forks it at a judgement; see its [commands](https://github.com/rollrook-ai/rook-gdb/blob/main/docs/commands.md). It debugs a run on this machine through `rookrt debug-request` or `rookrt debug-serve`, and one on another rook through roost: each request of its [protocol](https://github.com/rollrook-ai/rook-gdb/blob/main/docs/protocol.md) goes to the agent's rook as a `caw` delivery with `command: "request"`, which rook-link answers with `rookrt debug-request`, typing a step the response hands the session's own agent into its pane.
 
-| Command | Does |
-|---|---|
-| `rook-gdb inspect <agent>` | shows where the run is, each thread's frames and variables, what each waits on, the breakpoints and the latest events |
-| `rook-gdb break <agent> <line>`, `break <agent> ask`, `break <agent> on <event> [pattern]` | stops the run before the statement on a line, at every `ask`, or when a handler of the event is set off |
-| `rook-gdb watch <agent> <name>` | stops the run after the variable is written |
-| `rook-gdb delete <agent> <id>`, `clear <agent> <line>`, `info <agent>` | removes a breakpoint by its id or those on a line, and lists them |
-| `rook-gdb step <agent>`, `next <agent>`, `finish <agent>` | runs one statement, into calls or over them, or to the end of the frame, and stops again |
-| `rook-gdb continue <agent>`, `pause <agent>` | goes on to the next breakpoint, or stops before the next statement |
-| `rook-gdb backtrace <agent>`, `print <agent> <name>` | shows the frames, innermost first, or one variable |
-| `rook-gdb set <agent> <name> <value>` | sets a variable the innermost frame can read there; the value is JSON, or text |
-| `rook-gdb answer <agent> <value>` | answers the question the run waits on in the agent's place, as JSON: `true`, `["a", "b"]`, `"text"` |
+`rook-gdb start <playbook> --name <agent> --rook <rook> --cwd <dir> [--harness codex] [prompt]` starts a session on a rook under the debugger: its rook starts the harness with `ROOKRT_MODE=debug` (`ROOK_CAW_MODE=debug` is still read), the playbook's program runs in debug mode, and roost names the agent `<agent>`. A person debugs any session; an agent, as Raven, only one started under rook-gdb, which roost tells from where its program last was (the agent's `program` attribute).
 
-`--job <id>` points `set`, `answer`, `backtrace` and `print` at a subagent's job. A run stopped at a breakpoint leaves the agent idle; stepping or going on hands it the next step by typing it into its pane. A person debugs any session, and `inspect` shows any run, debug or not; an agent, as Raven, only debugs a session started under rook-gdb, which roost tells from where its program last was (the agent's `program` attribute). rook-gdb's own program ([rollrook-ai/rook-gdb](https://github.com/rollrook-ai/rook-gdb)) speaks its debug protocol instead: each request goes through roost as a `caw` delivery with `command: "request"`, and the rook answers it with `rookrt debug-request`, typing a step the response hands the session's own agent into its pane. `rookrt debug <command>` runs the same commands on the rook's own machine, without roost, from the agent's pane or with `--session`.
+`rook-client gdb <command> <agent> [args]` is the fallback for a machine without rook-gdb, and what Raven, which has only rook-client, uses: it sends rook-gdb's earlier commands (`inspect`, `break`, `watch`, `delete`, `clear`, `step`, `next`, `finish`, `continue`, `pause`, `backtrace`, `print`, `set`, `answer`, `info`, with `--job` for a subagent's thread) through roost the same way, and the rook runs them with `rookrt debug`. `rookrt debug <command>` runs those on the rook's own machine, from the agent's pane or with `--session`.
 
 ## Names kept
 
@@ -64,7 +54,7 @@ The command is `rookrt` now, but these keep their rook names, since renaming the
 | Kept | Why |
 |---|---|
 | `rook`, a link to `rookrt` | prompts, scripts and habits that call it; it prints nothing extra |
-| `rook-client`, `rook-link`, `rook-playbook`, `rook-hooks`, `rook-gdb` | the hooks already registered in each harness's settings, the rook-link service registered with launchd or systemd, and Raven's instructions call them by these paths |
+| `rook-client`, `rook-link`, `rook-playbook`, `rook-hooks` | the hooks already registered in each harness's settings, the rook-link service registered with launchd or systemd, and Raven's instructions call them by these paths |
 | `rook-caw` | prompts of runs that predate rookrt tell the agent to answer with it |
 | `~/.config/rook/`, `~/.local/state/rook/` | the connection, the rook's name, the event queue, the pane records and loaded playbooks live there |
 | the tmux options `@rook-playbook-pane`, `@rook-session` | panes and sessions already running carry them |
