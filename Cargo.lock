@@ -237,6 +237,7 @@ dependencies = [
  "rookbin",
  "rookcc",
  "rookrt-core",
+ "rookrt-debug",
  "serde_json",
  "thiserror",
 ]
