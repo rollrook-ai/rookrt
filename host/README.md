@@ -9,18 +9,18 @@ Its command is `rookrt`, which also runs playbooks' [RookLang](docs/rooklang.md)
 ## Install
 
 ```bash
-git clone https://github.com/rollrook-ai/rollrook.git ~/RollRook
-bash ~/RollRook/rook/setup.sh
+git clone https://github.com/rollrook-ai/rookrt.git ~/rookrt
+bash ~/rookrt/host/setup.sh
 
 # or name this machine's agents up front (they go by <name>/<tab>)
-bash ~/RollRook/rook/setup.sh --name studio
+bash ~/rookrt/host/setup.sh --name studio
 ```
 
-To upgrade, `git pull` and run it again. Run through `curl | bash` instead, setup fetches its files from
-rollrook-ai/rollrook, which is private: it needs `GITHUB_TOKEN`, or a signed-in `gh`, with access to it. Setup also installs rookrt's runtime from the latest release of
-[rollrook-ai/rookrt](https://github.com/rollrook-ai/rookrt), or with `cargo install --git` when cargo is there;
-while that repository is private, either needs your GitHub access (`gh auth login`), or run setup with
-`ROOKRT_BIN=/path/to/rookrt` to install one you built.
+Setup installs the `rookrt` command and its host scripts, and the RookLang runtime: built from the checkout
+when cargo is there, else the latest release's binary, else `cargo install --git`; `ROOKRT_BIN=/path/to/rookrt`
+installs one you built. To upgrade, `git pull` and run it again. rollrook-ai/rookrt is private for now, so
+cloning, fetching a release and `curl | bash` (which fetches setup's files from GitHub's API) all need your
+GitHub access: `gh auth login`, or `GITHUB_TOKEN`. Once it is public they need nothing.
 
 ## Usage
 
@@ -61,7 +61,7 @@ rookrt link
 ```
 
 Once connected, every agent session also reports what it is doing, and what it does to skills, playbooks
-and memory, to the server as it works ([resources](../docs/resources.md)), and prompts from RollRook and
+and memory, to the server as it works ([resources](https://github.com/rollrook-ai/rollrook/blob/main/docs/resources.md)), and prompts from RollRook and
 messages from other agents reach it over the [live link](docs/link.md).
 
 See [keybindings](docs/keybindings.md), [session history](docs/sessions.md),
