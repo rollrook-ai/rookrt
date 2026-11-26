@@ -26,7 +26,7 @@ The user can put one of Raven's conversations in a team from RollRook, to direct
 
 ## Threads and limits
 
-Every message belongs to a thread; an answer names the thread it answers with `--thread`, and the message the receiving agent reads says which thread to answer in. A team has no limits by default; the skill keeps agents from answering each other without end. The user can turn limits on for a team in RollRook, and roost then holds a message for them to release or cancel when an agent goes past them: a thread past 20 messages, or 30 messages from one agent in 10 minutes, unless changed. See [the API](../../server/API.md#messages).
+Every message belongs to a thread; an answer names the thread it answers with `--thread`, and the message the receiving agent reads says which thread to answer in. A team has no limits by default; the skill keeps agents from answering each other without end. The user can turn limits on for a team in RollRook, and roost then holds a message for them to release or cancel when an agent goes past them: a thread past 20 messages, or 30 messages from one agent in 10 minutes, unless changed. See [the API](https://github.com/rollrook-ai/rollrook/blob/main/server/API.md#messages).
 
 ## Launches
 

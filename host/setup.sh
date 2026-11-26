@@ -25,8 +25,8 @@ warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
 err()   { echo -e "${RED}[✗]${NC} $*"; }
 
 # ─── fetch a file from this repo's raw API (avoids CDN cache) ────────
-ROOK_REPO_API="https://api.github.com/repos/rollrook-ai/rollrook/contents/rook"
-# rollrook-ai/rollrook is private: a file is fetched with GITHUB_TOKEN, else the token of a signed-in gh.
+ROOK_REPO_API="https://api.github.com/repos/rollrook-ai/rookrt/contents/host"
+# rollrook-ai/rookrt is private: a file is fetched with GITHUB_TOKEN, else the token of a signed-in gh.
 ROOK_GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}"
 ROOK_AUTH_HEADER=()
 [ -n "$ROOK_GITHUB_TOKEN" ] && ROOK_AUTH_HEADER=(-H "Authorization: Bearer $ROOK_GITHUB_TOKEN")
@@ -90,7 +90,7 @@ rook_install_file() {
 }
 
 # ──────────────────────────────────────────────────────────────────────
-COMMIT_HASH="$(curl -fsSL https://api.github.com/repos/rollrook-ai/rollrook/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7)" || true
+COMMIT_HASH="$(curl -fsSL https://api.github.com/repos/rollrook-ai/rookrt/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7)" || true
 COMMIT_HASH="${COMMIT_HASH:-unknown}"
 
 echo ""
@@ -473,8 +473,9 @@ echo ""
 echo "── RookLang runtime ──────────────────────────"
 
 # The runtime binary lives out of PATH: `rookrt` on PATH is the command above, which hands the runtime's
-# own subcommands to it. It comes, in order, from ROOKRT_BIN, the latest release of rollrook-ai/rookrt
-# (anonymously once the repository is public, else through a signed-in gh), or cargo install --git.
+# own subcommands to it. It comes, in order, from ROOKRT_BIN; from the checkout setup runs in, built with
+# cargo, so the runtime matches these scripts; from the latest release of rollrook-ai/rookrt (anonymously
+# once the repository is public, else through a signed-in gh); or from cargo install --git.
 ROOKRT_REPO="rollrook-ai/rookrt"
 ROOKRT_DEST="$HOME/.local/lib/rookrt/rookrt"
 
@@ -498,6 +499,14 @@ rookrt_install() {
     else
       ROOKRT_FROM=""
       warn "ROOKRT_BIN names no executable: $ROOKRT_BIN"
+    fi
+  elif [ -n "$ROOK_SCRIPT_DIR" ] && [ -f "$ROOK_SCRIPT_DIR/../Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+    if (cd "$ROOK_SCRIPT_DIR/.." && cargo build --quiet --release --locked -p rookrt) \
+      && cp "$ROOK_SCRIPT_DIR/../target/release/rookrt" "$work/rookrt"; then
+      ROOKRT_FROM="this checkout, built with cargo"
+    else
+      ROOKRT_FROM=""
+      warn "cargo could not build rookrt in $(cd "$ROOK_SCRIPT_DIR/.." && pwd)"
     fi
   elif target="$(rookrt_target)"; then
     asset="rookrt-$target.tar.gz"
