@@ -226,6 +226,10 @@ impl<'a> EventMapper<'a> {
                 body.reason = "entry".to_string();
                 body.description = "fork".to_string();
             }
+            PauseReason::Entry => {
+                body.reason = "entry".to_string();
+                body.description = "entry".to_string();
+            }
         }
         body
     }

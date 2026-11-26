@@ -396,3 +396,43 @@ fn a_frame_that_ran_another_shows_at_its_run() {
     assert_eq!(list_lines, [7, 3]);
     assert_eq!(list_frames[1].map_variables["v"], Value::text("1"));
 }
+
+const ENTRY: &str =
+    "on start\n  do \"Greet.\"\n\ntask t\n  do \"One.\"\n  do \"Two.\"\n\nstart t\n";
+
+#[test]
+fn a_run_that_stops_on_entry_runs_nothing_until_the_debugger_goes_on() {
+    let mut run = Driver::debug_from_entry(ENTRY);
+    assert_eq!(pause_reason(&run), PauseReason::Entry);
+    assert_eq!(paused_line(&run), 0);
+    assert_eq!(run.stop(), None);
+    assert_eq!(run.stop(), None);
+    assert_eq!(run.count("told"), 0);
+    break_line(&mut run, 5);
+    assert_step(run.command(DebugCommand::Continue).unwrap().text, "Greet.");
+    assert_eq!(run.stop(), None);
+    assert_eq!(pause_reason(&run), PauseReason::Breakpoint { id: 1 });
+    assert_eq!(paused_line(&run), 5);
+    assert_step(run.command(DebugCommand::Continue).unwrap().text, "One.");
+    assert_step(run.stop(), "Two.");
+}
+
+#[test]
+fn step_from_entry_stops_at_the_first_statement_and_a_breakpoint_there_still_hits() {
+    let mut run = Driver::debug_from_entry(ENTRY);
+    assert_eq!(run.command(DebugCommand::Step).unwrap().text, None);
+    assert_eq!(pause_reason(&run), PauseReason::Step);
+    assert_eq!(paused_line(&run), 2);
+    let mut plain = Driver::debug_from_entry("task t\n  do \"One.\"\nstart t\n");
+    break_line(&mut plain, 2);
+    assert_eq!(plain.command(DebugCommand::Continue).unwrap().text, None);
+    assert_eq!(pause_reason(&plain), PauseReason::Breakpoint { id: 1 });
+    assert_step(plain.command(DebugCommand::Continue).unwrap().text, "One.");
+}
+
+#[test]
+fn a_run_in_use_mode_or_started_without_it_does_not_stop_on_entry() {
+    let mut run = Driver::debug(ENTRY);
+    assert_eq!(run.machine.state().debug.paused, None);
+    assert_step(run.stop(), "Greet.");
+}

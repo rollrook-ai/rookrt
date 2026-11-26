@@ -393,6 +393,18 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertIn("rook-playbook install review --launch l-1 --agent claude --project .", install)
         self.assertEqual(start, "ROOK_LAUNCH=l-1 claude")
 
+    def test_a_session_under_the_debugger_runs_straight_on_only_when_asked(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        map_options = {"cwd": directory, "harness": "claude", "debug": True}
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options=map_options))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={**map_options, "stop_on_entry": False}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(
+            [command for _, command in self.typer.list_opened],
+            ["ROOKRT_MODE=debug claude", "ROOKRT_STOP_ON_ENTRY=0 ROOKRT_MODE=debug claude"],
+        )
+
     def test_an_ended_session_cannot_be_reached(self) -> None:
         self.start_session()
         rook_client.AgentStateMemo.forget(SESSION)

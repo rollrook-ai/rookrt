@@ -199,6 +199,16 @@ pub struct ThreadArguments {
     pub thread_id: Option<usize>,
 }
 
+/// The arguments of `attach`: anything, of which rookrt reads one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachArguments {
+    /// `false` to go on with a run stopped at entry, as `continue` would; left out or `true`
+    /// leaves the run as it is.
+    #[serde(default)]
+    pub stop_on_entry: Option<bool>,
+}
+
 /// The arguments of `stackTrace`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

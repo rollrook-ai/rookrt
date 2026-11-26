@@ -143,6 +143,8 @@ pub enum PauseReason {
     Pause,
     /// A fork, stopped at the point it was made, to be changed and moved on.
     Fork,
+    /// A run in debug mode, stopped as it starts, before its first statement.
+    Entry,
 }
 
 /// A debugger command that changes the run, written to its log as an input.

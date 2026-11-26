@@ -93,6 +93,7 @@ impl Rt {
             .args(list_args)
             .env_remove("ROOKRT_MODE")
             .env_remove("ROOK_CAW_MODE")
+            .env_remove("ROOKRT_STOP_ON_ENTRY")
             .env_remove("ROOKRT_STATE_DIR")
             .env_remove("ROOKRT_SESSION")
             .env_remove("ROOK_AGENT_ID")

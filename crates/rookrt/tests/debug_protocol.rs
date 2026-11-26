@@ -34,7 +34,7 @@ fn events_named<'a>(exchange: &'a Json, name: &str) -> Vec<&'a Json> {
 #[test]
 fn a_request_at_a_time_stops_shows_changes_and_moves_a_run_on() {
     let rt = Rt::new("dap-request");
-    let run = rt.start(RELEASE, "s1", &["--mode", "debug"]);
+    let run = rt.start(RELEASE, "s1", &["--mode", "debug", "--no-stop-on-entry"]);
     let set = request(
         &rt,
         "s1",
@@ -150,7 +150,7 @@ fn a_request_refused_says_why_and_a_message_that_is_no_request_fails() {
 #[test]
 fn context_fork_and_diff_go_through_the_protocol() {
     let rt = Rt::new("dap-flow");
-    let run = rt.start(RELEASE, "s3", &["--mode", "debug"]);
+    let run = rt.start(RELEASE, "s3", &["--mode", "debug", "--no-stop-on-entry"]);
     rt.stop("claude", "s3");
     assert_has(&rt.stop("claude", "s3"), "Do the tests pass?");
     rt.ok(&["answer", "--session", "s3", "yes", "--why", "green"]);
@@ -186,7 +186,7 @@ fn context_fork_and_diff_go_through_the_protocol() {
 #[test]
 fn the_server_streams_every_event_to_an_attached_connection() {
     let rt = Rt::new("dap-serve");
-    rt.start(RELEASE, "s4", &["--mode", "debug"]);
+    rt.start(RELEASE, "s4", &["--mode", "debug", "--no-stop-on-entry"]);
     let socket = format!("/tmp/rrt-{}.sock", std::process::id());
     let mut child = Command::new(env!("CARGO_BIN_EXE_rookrt"))
         .arg("--state-dir")
@@ -259,4 +259,34 @@ fn the_server_streams_every_event_to_an_attached_connection() {
     while next(&mut list_seen)["request_seq"] != 4 {}
     assert!(child.wait().unwrap().success());
     assert!(!std::path::Path::new(&socket).exists());
+}
+
+#[test]
+fn a_debugged_run_stops_at_entry_and_attach_without_stop_on_entry_moves_it_on() {
+    let rt = Rt::new("dap-entry");
+    rt.start(RELEASE, "s5", &["--mode", "debug"]);
+    assert_eq!(rt.stop("claude", "s5"), None);
+    let events = request(&rt, "s5", "events", json!({"afterSeq": 0}));
+    let stopped = events["response"]["body"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["event"] == "stopped")
+        .unwrap()
+        .clone();
+    assert_eq!(stopped["body"]["reason"], "entry");
+    assert_eq!(stopped["body"]["description"], "entry");
+    let kept = request(&rt, "s5", "attach", json!({}));
+    assert_eq!(kept["response"]["body"], Json::Null);
+    let moved = request(&rt, "s5", "attach", json!({"stopOnEntry": false}));
+    assert_eq!(moved["response"]["success"], true);
+    assert!(
+        moved["response"]["body"]["instruction"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Cut tmp-release")
+    );
+    assert_eq!(events_named(&moved, "continued").len(), 1);
+    let again = request(&rt, "s5", "attach", json!({"stopOnEntry": false}));
+    assert_eq!(again["response"]["body"], Json::Null);
 }

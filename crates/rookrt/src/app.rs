@@ -63,6 +63,11 @@ impl App {
     pub const APP_STATE_ENV: &'static str = "ROOKRT_STATE_DIR";
     /// The environment variables that start a run under the debugger when set to `debug`.
     pub const APP_MODE_ENVS: [&'static str; 2] = ["ROOKRT_MODE", "ROOK_CAW_MODE"];
+    /// The environment variable that, set to `0`, `false` or `no`, starts a debugged run without
+    /// stopping it at entry.
+    pub const APP_STOP_ON_ENTRY_ENV: &'static str = "ROOKRT_STOP_ON_ENTRY";
+    /// The values of that variable that turn the stop at entry off.
+    pub const APP_OFF_VALUES: [&'static str; 3] = ["0", "false", "no"];
     /// The log a hook's failures are written to, in the state directory.
     pub const APP_LOG_FILE: &'static str = "rookrt.log";
     /// The environment variable naming the session a command acts on, before the pane's.
@@ -217,6 +222,9 @@ impl App {
             harness: args.harness.map(|harness| harness.name().to_string()),
             model: args.model,
             fork: None,
+            stops_on_entry: !args.no_stop_on_entry
+                && !std::env::var(App::APP_STOP_ON_ENTRY_ENV)
+                    .is_ok_and(|value| App::APP_OFF_VALUES.contains(&value.trim())),
         };
         let mut shell = SystemShell::new();
         let mut env = Env {

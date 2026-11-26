@@ -43,7 +43,22 @@ impl Driver {
         Driver::with(source, None, Mode::Debug, ScriptedShell::new())
     }
 
+    /// A run in debug mode that stops at entry, as rook-gdb starts one.
+    pub fn debug_from_entry(source: &str) -> Driver {
+        Driver::started(source, None, Mode::Debug, ScriptedShell::new(), true)
+    }
+
     pub fn with(source: &str, harness: Option<&str>, mode: Mode, shell: ScriptedShell) -> Driver {
+        Driver::started(source, harness, mode, shell, false)
+    }
+
+    fn started(
+        source: &str,
+        harness: Option<&str>,
+        mode: Mode,
+        shell: ScriptedShell,
+        stops_on_entry: bool,
+    ) -> Driver {
         let mut shell = shell;
         let options = RunOptions {
             run_id: "r1".to_string(),
@@ -54,6 +69,7 @@ impl Driver {
             harness: harness.map(str::to_string),
             model: Some("claude-test".to_string()),
             fork: None,
+            stops_on_entry,
         };
         let mut env = Env {
             shell: &mut shell,
@@ -240,6 +256,7 @@ pub fn started(source: &str, harness: Option<&str>) -> Machine {
         harness: harness.map(str::to_string),
         model: None,
         fork: None,
+        stops_on_entry: false,
     };
     let mut shell = ScriptedShell::new();
     let mut env = Env {

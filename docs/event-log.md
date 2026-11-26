@@ -26,7 +26,7 @@ A span is rookbin's: lines and columns from 1, columns in characters, byte offse
 
 | `type` | Fields | Comes from |
 |---|---|---|
-| `start` | `options`: `run_id`, `session_id`, `playbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork` | `rookrt run start`, or `rookrt fork` |
+| `start` | `options`: `run_id`, `session_id`, `playbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false) | `rookrt run start`, or `rookrt fork` |
 | `harness` | `harness`, `model` | a hook from a harness or model the run has not seen yet |
 | `context` | `is_session_start`, `prompt` | `SessionStart` (`prompt` null) and `UserPromptSubmit` |
 | `tool` | `tool_name`, `tool_input`, `agent_id` | `PostToolUse` |
@@ -65,7 +65,7 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 | `job_done` | `job`, `result`, `error` | a job's frame is popped, or its subagent gave up on it |
 | `job_result` | `job`, `result` | a job that returned nothing takes its subagent's last reply |
 | `waiting` / `joined` | `jobs` | a thread starts waiting for jobs / they are done |
-| `paused` | `reason` (`type`: `breakpoint` with `id`, `watch` with `id` and `name`, `step`, `next`, `finish`, `pause`, `fork`) | the run stops |
+| `paused` | `reason` (`type`: `breakpoint` with `id`, `watch` with `id` and `name`, `step`, `next`, `finish`, `pause`, `fork`, `entry`) | the run stops |
 | `resumed` | `by` | the run goes on from a stop |
 | `breakpoint_set` / `breakpoint_cleared` | `breakpoint` / `id` | `break`, `watch` / `delete`, `clear` |
 | `finished` | | nothing is left to run until a handler is set off again |

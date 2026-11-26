@@ -136,6 +136,10 @@ pub struct StartArgs {
     /// The run's id; one is made from the session and the time by default.
     #[arg(long)]
     pub run_id: Option<String>,
+    /// In debug mode, run straight on instead of stopping before the first statement; also when
+    /// `ROOKRT_STOP_ON_ENTRY` is `0`, `false` or `no`.
+    #[arg(long)]
+    pub no_stop_on_entry: bool,
 }
 
 /// The run a command acts on: else the session `ROOKRT_SESSION` names, else the one the hooks last

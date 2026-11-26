@@ -4,8 +4,8 @@ use crate::event::{Event, EventBody, Input, Location, SubagentTurn, ToldKind, Wr
 use crate::glob::Glob;
 use crate::shell::Shell;
 use crate::state::{
-    AnsweredBy, Caller, Frame, FrameEntry, GivenAnswer, JobStatus, Pending, Place, QueuedHandler,
-    RunOptions, RunState, RunStatus, Thread,
+    AnsweredBy, Caller, Frame, FrameEntry, GivenAnswer, JobStatus, Mode, Pending, Place,
+    QueuedHandler, RunOptions, RunState, RunStatus, Thread,
 };
 use crate::value::{JobView, Value};
 use rookbin::{Event as HandlerEvent, Op, Rookbin, Slot};
@@ -75,7 +75,8 @@ impl Machine {
     pub const MACHINE_PATCH_COMMANDS: [&'static str; 2] = ["apply_patch", "applypatch"];
 
     /// Start a run: write its start, and queue its start task and `on start` handlers. Nothing runs
-    /// until the agent's next turn ends.
+    /// until the agent's next turn ends; a run in debug mode that stops on entry stops first, and
+    /// nothing runs until the debugger goes on.
     ///
     /// # Errors
     ///
@@ -179,7 +180,7 @@ impl Machine {
         );
         let mut reply = Reply::default();
         match input {
-            Input::Start { options } => self.begin(options.fork.as_ref()),
+            Input::Start { options } => self.begin(&options),
             Input::Harness { harness, model } => {
                 self.state.harness = harness;
                 self.state.model = model;
@@ -222,8 +223,11 @@ impl Machine {
         }
     }
 
-    fn begin(&mut self, fork: Option<&crate::event::ForkOrigin>) {
-        if let Some(pause_at) = fork.and_then(|origin| origin.pause_at) {
+    fn begin(&mut self, options: &RunOptions) {
+        if self.state.mode == Mode::Debug && options.stops_on_entry {
+            self.pause(0, PauseReason::Entry);
+        }
+        if let Some(pause_at) = options.fork.as_ref().and_then(|origin| origin.pause_at) {
             self.pause_at = Some(pause_at);
             self.is_halted = self.state.seq >= pause_at;
         }

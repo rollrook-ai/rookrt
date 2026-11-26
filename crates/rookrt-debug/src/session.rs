@@ -1,12 +1,12 @@
 use crate::event_map::EventMapper;
 use crate::listing::Listing;
 use crate::protocol::{
-    AddBreakpointArguments, AnswerArguments, AnswerBody, Breakpoint, BreakpointListBody,
-    BreakpointsBody, Capabilities, Command, ContextArguments, DataBreakpointInfoArguments,
-    DataBreakpointInfoBody, DiffArguments, EvaluateArguments, EvaluateBody, EventMessage,
-    EventName, EventsArguments, EventsBody, Exchange, ForkArguments, ForkBody, InspectBody,
-    Instruction, RemoveBreakpointArguments, Request, Response, ResumeBody, Scope, ScopesArguments,
-    ScopesBody, SetBreakpointsArguments, SetDataBreakpointsArguments,
+    AddBreakpointArguments, AnswerArguments, AnswerBody, AttachArguments, Breakpoint,
+    BreakpointListBody, BreakpointsBody, Capabilities, Command, ContextArguments,
+    DataBreakpointInfoArguments, DataBreakpointInfoBody, DiffArguments, EvaluateArguments,
+    EvaluateBody, EventMessage, EventName, EventsArguments, EventsBody, Exchange, ForkArguments,
+    ForkBody, InspectBody, Instruction, RemoveBreakpointArguments, Request, Response, ResumeBody,
+    Scope, ScopesArguments, ScopesBody, SetBreakpointsArguments, SetDataBreakpointsArguments,
     SetExceptionBreakpointsArguments, SetVariableArguments, SetVariableBody, Source,
     SourceArguments, SourceBody, StackFrame, StackTraceArguments, StackTraceBody, Thread,
     ThreadArguments, ThreadsBody, Variable, VariablesArguments, VariablesBody,
@@ -15,7 +15,8 @@ use crate::reference::{Reference, ScopeKind, ScopeRef};
 use rookbin::{Event as HandlerEvent, FunctionId, GlobalValue, InstructionId, Rookbin};
 use rookrt_core::{
     BreakTarget, DataFlow, DebugCommand, Env, FlowError, ForkRequest, FrameView, Input, Machine,
-    OpenRun, Place, Point, Reply, RunDiff, RunError, RunStore, StoreError, SystemShell, Value,
+    OpenRun, PauseReason, Place, Point, Reply, RunDiff, RunError, RunStore, StoreError,
+    SystemShell, Value,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -264,7 +265,8 @@ impl DebugSession {
                     &Json::Null,
                 )],
             )),
-            Command::Attach | Command::ConfigurationDone | Command::Disconnect => {
+            Command::Attach => self.attach(request),
+            Command::ConfigurationDone | Command::Disconnect => {
                 self.run_id()?;
                 Ok(DebugSession::done(request, &Json::Null, Vec::new()))
             }
@@ -674,6 +676,32 @@ impl DebugSession {
         };
         self.change(request, |_, run| {
             let reply = DebugSession::apply(&mut run.machine, debug_command.clone())?;
+            let body = ResumeBody {
+                all_threads_continued: true,
+                instruction: DebugSession::instruction(reply),
+            };
+            Ok(serde_json::to_value(body).unwrap_or(Json::Null))
+        })
+    }
+
+    /// Attach; with `stopOnEntry: false`, go on with a run stopped at entry, as `continue` does.
+    fn attach(&self, request: &Request) -> Result<Exchange, SessionError> {
+        let arguments: AttachArguments = DebugSession::arguments(request).unwrap_or_default();
+        let run_id = self.run_id()?;
+        let is_at_entry = self
+            .store
+            .open(&run_id)?
+            .machine
+            .state()
+            .debug
+            .paused
+            .as_ref()
+            .is_some_and(|paused| paused.reason == PauseReason::Entry);
+        if arguments.stop_on_entry != Some(false) || !is_at_entry {
+            return Ok(DebugSession::done(request, &Json::Null, Vec::new()));
+        }
+        self.change(request, |_, run| {
+            let reply = DebugSession::apply(&mut run.machine, DebugCommand::Continue)?;
             let body = ResumeBody {
                 all_threads_continued: true,
                 instruction: DebugSession::instruction(reply),

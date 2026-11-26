@@ -349,6 +349,10 @@ pub struct RunOptions {
     pub model: Option<String>,
     /// The run this one is forked from, for a fork.
     pub fork: Option<ForkOrigin>,
+    /// Whether a run in debug mode stops at entry, before anything of it runs; runs started before
+    /// there was a stop at entry did not.
+    #[serde(default, rename = "stop_on_entry")]
+    pub stops_on_entry: bool,
 }
 
 /// A place in a program: a function and one of its instructions.

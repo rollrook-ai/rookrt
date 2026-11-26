@@ -329,7 +329,7 @@ fn context_fork_and_diff_work_from_the_command_line() {
 }
 
 #[test]
-fn the_debugger_stops_steps_and_changes_a_run_from_the_command_line() {
+fn the_debugger_stops_at_entry_steps_and_changes_a_run_from_the_command_line() {
     let mut rt = Rt::new("debug");
     rt.list_env
         .push(("ROOK_CAW_MODE".to_string(), "debug".to_string()));
@@ -343,8 +343,14 @@ fn the_debugger_stops_steps_and_changes_a_run_from_the_command_line() {
     assert_eq!(shown["state"]["mode"], "debug");
     assert_eq!(shown["state"]["breakpoints"][0]["target"]["line"], 3);
     assert_eq!(rt.stop("claude", "s8"), None);
+    let at_entry = rt.json(&["debug", "--session", "s8", "inspect"]);
+    assert_eq!(at_entry["state"]["status"]["status"], "paused");
+    assert_eq!(at_entry["state"]["paused"]["reason"]["type"], "entry");
+    let continued = rt.json(&["debug", "--session", "s8", "continue"]);
+    assert_eq!(continued["instruction"], "");
     let inspected = rt.json(&["debug", "--session", "s8", "inspect"]);
     assert_eq!(inspected["state"]["status"]["status"], "paused");
+    assert_eq!(inspected["state"]["paused"]["reason"]["type"], "breakpoint");
     assert_eq!(inspected["state"]["threads"][0]["frames"][0]["line"], 3);
     rt.json(&["debug", "--session", "s8", "set", "n", "\"9\""]);
     assert_eq!(
@@ -460,4 +466,21 @@ fn a_turn_counts_the_tokens_its_transcript_records_since_the_last() {
         .map(|event| event["input"]["tokens"].clone())
         .collect();
     assert_eq!(list_tokens, vec![json!(220), json!(null), json!(750)]);
+}
+
+#[test]
+fn a_debugged_run_runs_straight_on_when_told_not_to_stop_on_entry() {
+    let source = "task t\n  do \"One.\"\nstart t\n";
+    let mut rt = Rt::new("entry");
+    rt.start(source, "s9", &["--mode", "debug", "--no-stop-on-entry"]);
+    assert!(rt.stop("claude", "s9").unwrap().contains("One."));
+    rt.list_env
+        .push(("ROOKRT_STOP_ON_ENTRY".to_string(), "0".to_string()));
+    rt.start(source, "s10", &["--mode", "debug"]);
+    rt.list_env.clear();
+    assert!(rt.stop("claude", "s10").unwrap().contains("One."));
+    rt.start(source, "s11", &["--mode", "debug"]);
+    assert_eq!(rt.stop("claude", "s11"), None);
+    let inspected = rt.json(&["debug", "--session", "s11", "inspect"]);
+    assert_eq!(inspected["state"]["paused"]["reason"]["type"], "entry");
 }
