@@ -402,3 +402,20 @@ fn an_agent_answers_from_its_pane_without_naming_its_session() {
     rt.list_env = vec![("ROOKRT_SESSION".to_string(), "s10".to_string())];
     assert!(rt.ok(&["status"]).stdout.contains("playbook pb"));
 }
+
+const WARN: &str =
+    "task check\n  warn \"the slow tests were skipped\"\n  do \"Ship it.\"\nstart check\n";
+
+#[test]
+fn codex_is_shown_warnings_as_claude_code_is() {
+    let rt = Rt::new("warn");
+    rt.start(WARN, "s11", &[]);
+    let output = rt
+        .hook("codex", "s11", json!({"hook_event_name": "Stop"}))
+        .unwrap();
+    assert_eq!(
+        output["systemMessage"],
+        "playbook warning: the slow tests were skipped"
+    );
+    assert!(output["reason"].as_str().unwrap().contains("Ship it."));
+}

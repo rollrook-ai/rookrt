@@ -151,7 +151,7 @@ impl Hook {
             map_output.insert("decision".to_string(), json!("block"));
             map_output.insert("reason".to_string(), json!(text));
         }
-        if self.harness == Harness::Claude && !reply.list_warnings.is_empty() {
+        if !reply.list_warnings.is_empty() {
             let warnings = reply
                 .list_warnings
                 .iter()

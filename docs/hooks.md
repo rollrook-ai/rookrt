@@ -21,7 +21,7 @@ Before the event's own input, a hook whose harness, or whose payload's `model`, 
 |---|---|---|---|
 | `SessionStart`, `UserPromptSubmit` | `context` | as for Claude Code | as for Claude Code |
 | `PostToolUse` | `tool` | `on edit` for `apply_patch`, once for each file its patch adds, updates or deletes (`*** Update File: path`), or the path it names; `on command` for `shell` and `exec_command`, whose `command` or `cmd` may be an array, joined by spaces | nothing |
-| `Stop` | `turn_ended` | as for Claude Code | `{"decision": "block", "reason": "<the step>"}`; warnings are in the log and `rookrt status`, not printed |
+| `Stop` | `turn_ended` | as for Claude Code | as for Claude Code, `systemMessage` included: Codex's Stop output takes one (its schema, as of codex-cli 0.163, has `systemMessage` beside `decision` and `reason`, and shows it as a warning entry of the hook's run) |
 | `SubagentStop` | | Codex has no subagents rookrt drives: `async run` runs its task in turn, as `run` would, its name holding the job all the same | nothing |
 
 ## What the agent is told
