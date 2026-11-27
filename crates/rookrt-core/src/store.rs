@@ -1,3 +1,4 @@
+use crate::agent::AgentRecord;
 use crate::event::Event;
 use crate::machine::Machine;
 use crate::replay::{Replay, ReplayError};
@@ -81,6 +82,8 @@ impl RunStore {
     pub const STORE_STATE_FILE: &'static str = "state.json";
     /// The lock file in a run's directory.
     pub const STORE_LOCK_FILE: &'static str = "lock";
+    /// Where a run's agent keeps its transcript, in its directory, as its hooks said.
+    pub const STORE_AGENT_FILE: &'static str = "agent.json";
     /// The directory of runs.
     pub const STORE_RUNS_DIR: &'static str = "runs";
     /// The directory of sessions.
@@ -309,6 +312,39 @@ impl RunStore {
             .collect();
         list_runs.sort();
         Ok(list_runs)
+    }
+
+    /// Where a run's agent keeps its conversation and memory, as its hooks said; `None` when they
+    /// have said nothing, or the record does not read.
+    pub fn agent_record(&self, run_id: &str) -> Option<AgentRecord> {
+        let path = self.run_dir(run_id).join(RunStore::STORE_AGENT_FILE);
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Take what a hook said of where the agent keeps its conversation into the run's record,
+    /// written whole or not at all.
+    ///
+    /// # Returns
+    ///
+    /// Whether the record changed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] when the record cannot be written.
+    pub fn keep_agent_record(&self, run_id: &str, given: &AgentRecord) -> Result<bool, StoreError> {
+        let path = self.run_dir(run_id).join(RunStore::STORE_AGENT_FILE);
+        let mut record = self.agent_record(run_id).unwrap_or_default();
+        let is_new = !path.exists();
+        if !record.merge(given) && !is_new {
+            return Ok(false);
+        }
+        let text = serde_json::to_string_pretty(&record).map_err(|source| StoreError::Json {
+            path: path.clone(),
+            source,
+        })?;
+        RunStore::write_atomically(&path, text.as_bytes())?;
+        Ok(true)
     }
 
     /// Cut a last line written only in part off the log, so the next input appends after the last

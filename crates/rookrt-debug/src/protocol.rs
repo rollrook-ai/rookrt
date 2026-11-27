@@ -134,6 +134,8 @@ pub enum Command {
     Diff,
     /// The events the run wrote after one.
     Events,
+    /// The agent's own context window and memory at a point of the run.
+    AgentContext,
 }
 
 impl Command {
@@ -431,6 +433,24 @@ pub struct ContextArguments {
     pub at: Option<String>,
 }
 
+/// The arguments of `agentContext`: a point, or the end of the run; the agent whose context to
+/// read; and how many conversation entries at most.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentContextArguments {
+    /// Just after this event.
+    #[serde(default)]
+    pub seq: Option<u64>,
+    /// Just after the run was at an instruction: `FUNCTION:PC` or `FUNCTION:PC#HIT`.
+    #[serde(default)]
+    pub at: Option<String>,
+    /// The job whose subagent's context to read; the session's own agent's when left out.
+    #[serde(default)]
+    pub job: Option<String>,
+    /// At most this many entries, the latest: 200 when left out, 1000 at most.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 /// The arguments of `fork`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -619,7 +639,7 @@ pub struct StackTraceBody {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scope {
-    /// `Locals`, `Parameters`, `Run` or `Globals`.
+    /// `Locals`, `Parameters`, `Run`, `Agent` or `Globals`.
     pub name: String,
     /// `locals`, `arguments` or `globals`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,7 +648,7 @@ pub struct Scope {
     pub variables_reference: u64,
     /// How many variables it holds.
     pub named_variables: usize,
-    /// Whether reading it is slow: never.
+    /// Whether reading it is slow: only `Agent`'s, which reads the agent's transcript.
     pub expensive: bool,
 }
 

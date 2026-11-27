@@ -484,3 +484,73 @@ fn a_debugged_run_runs_straight_on_when_told_not_to_stop_on_entry() {
     let inspected = rt.json(&["debug", "--session", "s11", "inspect"]);
     assert_eq!(inspected["state"]["paused"]["reason"]["type"], "entry");
 }
+
+#[test]
+fn hooks_record_where_the_agent_keeps_its_transcript_and_agent_context_reads_it() {
+    let mut rt = Rt::new("agent-record");
+    let config = rt.path("claude-config");
+    std::fs::create_dir_all(&config).unwrap();
+    write(&config.join("CLAUDE.md"), "user memory");
+    write(&rt.path("CLAUDE.md"), "project memory");
+    rt.list_env.push((
+        "CLAUDE_CONFIG_DIR".to_string(),
+        config.to_string_lossy().into_owned(),
+    ));
+    let run = rt.start(READY, "s20", &[]);
+    let transcript = rt.path("session.jsonl");
+    let path_text = transcript.to_string_lossy().into_owned();
+    rt.hook(
+        "claude",
+        "s20",
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": "go", "transcript_path": path_text}),
+    );
+    let step = rt.stop("claude", "s20").unwrap();
+    let subagent = rt.path("agent-a1.jsonl");
+    rt.hook(
+        "claude",
+        "s20",
+        json!({"hook_event_name": "SubagentStop", "agent_id": "a1", "transcript_path": path_text,
+               "agent_transcript_path": subagent.to_string_lossy()}),
+    );
+    let kept: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(rt.state.path.join("runs").join(&run).join("agent.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        kept,
+        json!({"harness": "claude", "transcript": path_text,
+               "cwd": rt.project.path.to_string_lossy(), "config_dir": config.to_string_lossy(),
+               "subagents": {"a1": subagent.to_string_lossy()}})
+    );
+    let lines = [
+        json!({"type": "user", "timestamp": "2020-01-01T00:00:00Z",
+               "message": {"role": "user", "content": "go"}}),
+        json!({"type": "user", "timestamp": "2099-01-01T00:00:01Z", "isMeta": true,
+               "message": {"role": "user", "content": format!("Stop hook feedback:\n{step}")}}),
+        json!({"type": "assistant", "timestamp": "2099-01-01T00:00:02Z",
+               "message": {"model": "claude-opus-5-5", "content": [{"type": "text", "text": "Ready."}],
+                           "usage": {"input_tokens": 7, "output_tokens": 3}}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    write(&transcript, &text);
+    let body = rt.json(&["agent-context", "--run", &run, "--limit", "2"]);
+    assert_eq!(body["problem"], json!(null));
+    assert_eq!(body["model"], "claude-opus-5-5");
+    assert_eq!(body["contextTokens"], 10);
+    assert_eq!(body["omitted"], 1);
+    assert_eq!(body["entries"][0]["fromProgram"], true);
+    assert_eq!(body["entries"][1]["role"], "assistant");
+    let list_texts: Vec<&str> = body["memory"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(list_texts, ["user memory", "project memory"]);
+    let at_start = rt.json(&["agent-context", "--run", &run, "--seq", "1"]);
+    assert_eq!(at_start["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(at_start["entries"][0]["text"], "go");
+    let job = rt.run(&["agent-context", "--run", &run, "--job", "j7"], "");
+    assert!(!job.is_ok);
+    assert!(job.stderr.contains("no job j7"), "{}", job.stderr);
+}

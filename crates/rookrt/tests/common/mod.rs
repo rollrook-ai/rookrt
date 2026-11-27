@@ -99,6 +99,8 @@ impl Rt {
             .env_remove("ROOK_AGENT_ID")
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

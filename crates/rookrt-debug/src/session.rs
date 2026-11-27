@@ -1,8 +1,8 @@
 use crate::event_map::EventMapper;
 use crate::listing::Listing;
 use crate::protocol::{
-    AddBreakpointArguments, AnswerArguments, AnswerBody, AttachArguments, Breakpoint,
-    BreakpointListBody, BreakpointsBody, Capabilities, Command, ContextArguments,
+    AddBreakpointArguments, AgentContextArguments, AnswerArguments, AnswerBody, AttachArguments,
+    Breakpoint, BreakpointListBody, BreakpointsBody, Capabilities, Command, ContextArguments,
     DataBreakpointInfoArguments, DataBreakpointInfoBody, DiffArguments, EvaluateArguments,
     EvaluateBody, EventMessage, EventName, EventsArguments, EventsBody, Exchange, ForkArguments,
     ForkBody, InspectBody, Instruction, RemoveBreakpointArguments, Request, Response, ResumeBody,
@@ -14,9 +14,9 @@ use crate::protocol::{
 use crate::reference::{Reference, ScopeKind, ScopeRef};
 use rookbin::{Event as HandlerEvent, FunctionId, GlobalValue, InstructionId, Rookbin};
 use rookrt_core::{
-    BreakTarget, DataFlow, DebugCommand, Env, FlowError, ForkRequest, FrameView, Input, Machine,
-    OpenRun, PauseReason, Place, Point, Reply, RunDiff, RunError, RunStatus, RunStore, StoreError,
-    SystemShell, Value,
+    AgentContext, AgentQuery, BreakTarget, DataFlow, DebugCommand, Env, FlowError, ForkRequest,
+    FrameView, Input, Machine, OpenRun, PauseReason, Place, Point, Reply, RunDiff, RunError,
+    RunStatus, RunStore, StoreError, SystemShell, Value,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -128,6 +128,10 @@ impl DebugSession {
     pub const SESSION_WATCH_ACCESS: &'static str = "write";
     /// The name of the session's own agent's thread.
     pub const SESSION_AGENT_THREAD: &'static str = "agent";
+    /// The name of the scope of a frame's agent.
+    pub const SESSION_AGENT_SCOPE: &'static str = "Agent";
+    /// The names of the `Agent` scope, in the order its references count them.
+    pub const SESSION_AGENT_NAMES: [&'static str; 3] = ["model", "context", "memory"];
 
     /// A session serving a run kept in a store.
     pub fn new(store: RunStore, target: RunTarget) -> DebugSession {
@@ -339,6 +343,7 @@ impl DebugSession {
             }
             Command::Answer => self.answer(request),
             Command::Context => self.context(request),
+            Command::AgentContext => self.agent_context(request),
             Command::Fork => self.fork(request),
             Command::Diff => self.diff(request),
             Command::Events => {
@@ -471,6 +476,17 @@ impl DebugSession {
             });
         }
         list_scopes.push(Scope {
+            name: DebugSession::SESSION_AGENT_SCOPE.to_string(),
+            presentation_hint: None,
+            variables_reference: Reference::Scope(ScopeRef {
+                frame: frame_id,
+                kind: ScopeKind::Agent,
+            })
+            .number(),
+            named_variables: DebugSession::SESSION_AGENT_NAMES.len(),
+            expensive: true,
+        });
+        list_scopes.push(Scope {
             name: "Globals".to_string(),
             presentation_hint: Some("globals".to_string()),
             variables_reference: Reference::Scope(ScopeRef::GLOBALS).number(),
@@ -500,6 +516,27 @@ impl DebugSession {
             }
             None => None,
         };
+        if scope.kind == ScopeKind::Agent {
+            let job = scope
+                .frame
+                .and_then(|frame_id| DebugSession::thread_of_frame(machine, frame_id))
+                .and_then(|thread| machine.state().list_threads.get(thread))
+                .and_then(|thread| thread.job.clone());
+            let body = DataFlow::new(machine.program(), &run.list_log).agent_context(
+                &AgentQuery {
+                    point: Point::End,
+                    job,
+                    limit: None,
+                },
+                self.store.agent_record(&machine.state().run_id).as_ref(),
+            )?;
+            let list_variables = DebugSession::agent_variables(&body, decoded, scope)?;
+            return Ok(DebugSession::done(
+                request,
+                &VariablesBody { list_variables },
+                Vec::new(),
+            ));
+        }
         let map_values = DebugSession::scope_values(machine, scope, frame.as_ref());
         let list_variables = match decoded {
             Reference::Scope(_) => map_values
@@ -936,6 +973,98 @@ impl DebugSession {
         Ok(DebugSession::done(request, &context, Vec::new()))
     }
 
+    fn agent_context(&self, request: &Request) -> Result<Exchange, SessionError> {
+        let arguments: AgentContextArguments = DebugSession::arguments(request)?;
+        let run_id = self.run_id()?;
+        let program = self.store.program(&run_id)?;
+        let list_events = self.store.events(&run_id)?;
+        let point = match (arguments.seq, arguments.at.as_deref()) {
+            (Some(seq), _) => Point::Seq { seq },
+            (None, Some(at)) => DebugSession::point_at(&program, at)?,
+            (None, None) => Point::End,
+        };
+        let body = DataFlow::new(&program, &list_events).agent_context(
+            &AgentQuery {
+                point,
+                job: arguments.job,
+                limit: arguments.limit,
+            },
+            self.store.agent_record(&run_id).as_ref(),
+        )?;
+        Ok(DebugSession::done(request, &body, Vec::new()))
+    }
+
+    /// The `Agent` scope's variables, or the parts of one: `model`; `context`, each entry `[i]
+    /// role` with its text, newest last; `memory`, each file by its path with its text.
+    fn agent_variables(
+        body: &AgentContext,
+        decoded: Reference,
+        scope: ScopeRef,
+    ) -> Result<Vec<Variable>, SessionError> {
+        let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
+        let leaf = |name: String, value: String, kind: &str| Variable {
+            evaluate_name: name.clone(),
+            name,
+            value,
+            kind: kind.to_string(),
+            variables_reference: 0,
+        };
+        match decoded {
+            Reference::Scope(_) => {
+                let counted = |count: usize, one: &str, many: &str| {
+                    format!("{count} {}", if count == 1 { one } else { many })
+                };
+                let entries = counted(body.omitted + body.list_entries.len(), "entry", "entries");
+                let context_value = match (&body.problem, body.context_tokens) {
+                    (Some(problem), _) if body.list_entries.is_empty() => problem.clone(),
+                    (_, Some(tokens)) => format!("{entries} · {tokens} tokens"),
+                    (_, None) => entries,
+                };
+                let list_values = [
+                    (quoted(body.model.as_deref().unwrap_or_default()), "text"),
+                    (context_value, "context"),
+                    (counted(body.list_memory.len(), "file", "files"), "memory"),
+                ];
+                Ok(DebugSession::SESSION_AGENT_NAMES
+                    .iter()
+                    .zip(list_values)
+                    .enumerate()
+                    .map(|(index, (name, (value, kind)))| Variable {
+                        variables_reference: if index == 0 {
+                            0
+                        } else {
+                            Reference::Part { scope, index }.number()
+                        },
+                        ..leaf((*name).to_string(), value, kind)
+                    })
+                    .collect())
+            }
+            Reference::Part { index: 1, .. } => Ok(body
+                .list_entries
+                .iter()
+                .map(|entry| {
+                    let role = serde_json::to_value(entry.role)
+                        .ok()
+                        .and_then(|role| role.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    leaf(
+                        format!("[{}] {role}", entry.index),
+                        quoted(&entry.text),
+                        "text",
+                    )
+                })
+                .collect()),
+            Reference::Part { index: 2, .. } => Ok(body
+                .list_memory
+                .iter()
+                .map(|file| leaf(file.path.clone(), quoted(&file.text), "text"))
+                .collect()),
+            Reference::Part { .. } => Err(SessionError::NoReference {
+                reference: decoded.number(),
+            }),
+        }
+    }
+
     fn fork(&self, request: &Request) -> Result<Exchange, SessionError> {
         let arguments: ForkArguments = DebugSession::arguments(request)?;
         let parent = self.run_id()?;
@@ -1100,6 +1229,7 @@ impl DebugSession {
                     ),
                 ])
             }
+            ScopeKind::Agent => BTreeMap::new(),
             ScopeKind::Globals => program
                 .list_globals
                 .iter()

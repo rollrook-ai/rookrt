@@ -75,7 +75,8 @@ fn a_request_at_a_time_stops_shows_changes_and_moves_a_run_on() {
         .iter()
         .map(|scope| scope["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Locals", "Run", "Globals"]);
+    assert_eq!(names, ["Locals", "Run", "Agent", "Globals"]);
+    assert_eq!(list_scopes[2]["expensive"], true);
     let locals = list_scopes[0]["variablesReference"].as_u64().unwrap();
     let variables = request(
         &rt,
@@ -328,4 +329,112 @@ fn answer_at_an_ask_breakpoint_says_the_run_takes_it_as_it_goes_on() {
     let context = request(&rt, "s6", "context", json!({}));
     let list_told = context["response"]["body"]["told"].as_array().unwrap();
     assert!(list_told.iter().all(|told| told["what"] != "question"));
+}
+
+#[test]
+fn the_agents_context_and_memory_go_through_the_protocol_and_its_scope() {
+    let mut rt = Rt::new("dap-agent");
+    let config = rt.path("codex-home");
+    std::fs::create_dir_all(&config).unwrap();
+    write(&config.join("AGENTS.md"), "user agents");
+    rt.list_env.push((
+        "CODEX_HOME".to_string(),
+        config.to_string_lossy().into_owned(),
+    ));
+    rt.start(RELEASE, "s7", &[]);
+    let transcript = rt.path("rollout.jsonl");
+    let lines = [
+        json!({"timestamp": "2020-01-01T00:00:00Z", "type": "turn_context", "payload": {"model": "gpt-5-codex"}}),
+        json!({"timestamp": "2020-01-01T00:00:01Z", "type": "response_item", "payload": {"type": "message",
+               "role": "user", "content": [{"type": "input_text", "text": "release it"}]}}),
+        json!({"timestamp": "2020-01-01T00:00:02Z", "type": "response_item", "payload": {"type": "message",
+               "role": "assistant", "content": [{"type": "output_text", "text": "On it."}]}}),
+        json!({"timestamp": "2020-01-01T00:00:03Z", "type": "event_msg", "payload": {"type": "token_count",
+               "info": {"last_token_usage": {"input_tokens": 40, "output_tokens": 2}}}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    write(&transcript, &text);
+    rt.hook(
+        "codex",
+        "s7",
+        json!({"hook_event_name": "Stop", "transcript_path": transcript.to_string_lossy()}),
+    );
+    let body = request(&rt, "s7", "agentContext", json!({"limit": 10}));
+    assert_eq!(body["response"]["success"], true);
+    let context = &body["response"]["body"];
+    assert_eq!(context["harness"], "codex");
+    assert_eq!(context["model"], "gpt-5-codex");
+    assert_eq!(context["contextTokens"], 42);
+    assert_eq!(context["entries"][1]["text"], "On it.");
+    assert_eq!(context["memory"][0]["text"], "user agents");
+    assert_eq!(context["memory"][0]["scope"], "user");
+    let bad = request(&rt, "s7", "agentContext", json!({"job": "j3"}));
+    assert_eq!(bad["response"]["success"], false);
+    let trace = request(&rt, "s7", "stackTrace", json!({"threadId": 1}));
+    let frame_id = trace["response"]["body"]["stackFrames"][0]["id"]
+        .as_u64()
+        .unwrap();
+    let scopes = request(&rt, "s7", "scopes", json!({"frameId": frame_id}));
+    let agent = scopes["response"]["body"]["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|scope| scope["name"] == "Agent")
+        .unwrap()
+        .clone();
+    assert_eq!(agent["namedVariables"], 3);
+    let variables = request(
+        &rt,
+        "s7",
+        "variables",
+        json!({"variablesReference": agent["variablesReference"]}),
+    );
+    let list_variables = variables["response"]["body"]["variables"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let shown: Vec<(&str, &str)> = list_variables
+        .iter()
+        .map(|variable| {
+            (
+                variable["name"].as_str().unwrap(),
+                variable["value"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("model", "\"gpt-5-codex\""),
+            ("context", "2 entries · 42 tokens"),
+            ("memory", "1 file"),
+        ]
+    );
+    let entries = request(
+        &rt,
+        "s7",
+        "variables",
+        json!({"variablesReference": list_variables[1]["variablesReference"]}),
+    );
+    assert_eq!(
+        entries["response"]["body"]["variables"][1]["name"],
+        "[1] assistant"
+    );
+    assert_eq!(
+        entries["response"]["body"]["variables"][1]["value"],
+        "\"On it.\""
+    );
+    let memory = request(
+        &rt,
+        "s7",
+        "variables",
+        json!({"variablesReference": list_variables[2]["variablesReference"]}),
+    );
+    assert!(
+        memory["response"]["body"]["variables"][0]["name"]
+            .as_str()
+            .unwrap()
+            .ends_with("AGENTS.md")
+    );
+    assert_eq!(list_variables[0]["variablesReference"], 0);
 }

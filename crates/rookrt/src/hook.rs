@@ -1,7 +1,7 @@
 use crate::app::{App, CliError};
 use crate::cli::Harness;
 use crate::tokens::TokenMeter;
-use rookrt_core::{Input, Reply, RunState, SubagentTurn};
+use rookrt_core::{AgentHarness, AgentRecord, Input, Reply, RunState, SubagentTurn};
 use serde_json::{Value as Json, json};
 use std::io::Read;
 
@@ -68,6 +68,7 @@ impl Hook {
         };
         app.note_pane(&session_id);
         let mut run = app.store().open(&run_id)?;
+        self.note_agent(app, &run_id);
         let tokens = self.turn_tokens(app, &run_id);
         let Some(input) = self.input(run.machine.state(), tokens) else {
             return Ok(String::new());
@@ -192,6 +193,37 @@ impl Hook {
             app.log(&format!("could not keep the token meter of run {run_id}"));
         }
         tokens
+    }
+
+    /// Keep where the agent's transcript, working directory and config folder are, and a
+    /// subagent's transcript, as this hook says, in the run's `agent.json`; a record that cannot be
+    /// kept is logged, and the hook goes on.
+    fn note_agent(&self, app: &App, run_id: &str) {
+        let given =
+            |key: &str| Some(Hook::text(&self.payload, key)).filter(|text| !text.is_empty());
+        let harness = match self.harness {
+            Harness::Claude => AgentHarness::Claude,
+            Harness::Codex => AgentHarness::Codex,
+        };
+        let mut record = AgentRecord {
+            harness: Some(self.harness.name().to_string()),
+            transcript: given("transcript_path"),
+            cwd: given("cwd"),
+            config_dir: harness
+                .config_dir()
+                .map(|dir| dir.to_string_lossy().into_owned()),
+            ..AgentRecord::default()
+        };
+        if let (Some(agent_id), Some(transcript)) =
+            (given("agent_id"), given("agent_transcript_path"))
+        {
+            record.map_subagents.insert(agent_id, transcript);
+        }
+        if let Err(error) = app.store().keep_agent_record(run_id, &record) {
+            app.log(&format!(
+                "could not keep the agent record of run {run_id}: {error}"
+            ));
+        }
     }
 
     fn job_in_transcript(&self) -> Option<String> {

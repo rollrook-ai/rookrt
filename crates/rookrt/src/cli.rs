@@ -44,6 +44,8 @@ pub enum Command {
     },
     /// Print the context at a point of a run: variables, steps told, answers, commands.
     Context(ContextArgs),
+    /// Print the agent's context window and memory at a point of a run, as JSON.
+    AgentContext(AgentContextArgs),
     /// Fork a run at an event, with another answer or a variable changed.
     Fork(ForkArgs),
     /// Compare two runs' data flow.
@@ -167,6 +169,20 @@ pub struct ContextArgs {
     /// time; FUNCTION is a function's id or name.
     #[arg(long)]
     pub at: Option<String>,
+}
+
+/// A point of a run to show the agent's context and memory at.
+#[derive(Debug, Args)]
+pub struct AgentContextArgs {
+    /// The point.
+    #[command(flatten)]
+    pub point: ContextArgs,
+    /// The job whose subagent's context to show; the session's own agent's by default.
+    #[arg(long)]
+    pub job: Option<String>,
+    /// At most this many conversation entries, the latest: 200 by default, 1000 at most.
+    #[arg(long)]
+    pub limit: Option<usize>,
 }
 
 /// An answer.

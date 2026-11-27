@@ -183,6 +183,9 @@ pub enum FlowError {
         /// The event.
         seq: u64,
     },
+    /// A job the run does not have.
+    #[error("the run has no job {0}")]
+    NoJob(String),
     /// The log does not replay.
     #[error("{0}")]
     Replay(#[from] ReplayError),

@@ -74,6 +74,7 @@ fn every_command_goes_by_its_protocol_name() {
         (Command::Fork, "fork"),
         (Command::Diff, "diff"),
         (Command::Events, "events"),
+        (Command::AgentContext, "agentContext"),
     ];
     for (command, name) in list_commands {
         assert_eq!(command.name(), name);
@@ -93,6 +94,10 @@ fn every_command_goes_by_its_protocol_name() {
 fn references_name_scopes_and_parts_and_read_back() {
     let list_references = [
         Reference::Scope(ScopeRef::GLOBALS),
+        Reference::Scope(ScopeRef {
+            frame: Some(0),
+            kind: ScopeKind::Agent,
+        }),
         Reference::Scope(ScopeRef {
             frame: Some(0),
             kind: ScopeKind::Locals,

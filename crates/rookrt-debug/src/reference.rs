@@ -1,5 +1,5 @@
 /// A scope of names: a frame's locals, its parameters or its run names (`error`, `subject`,
-/// `agent.model`, `agent.harness`), or the program's globals.
+/// `agent.model`, `agent.harness`), its agent's context and memory, or the program's globals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeKind {
     /// The frame's variables that are not parameters.
@@ -10,6 +10,9 @@ pub enum ScopeKind {
     Run,
     /// The program's globals.
     Globals,
+    /// The agent of the frame's thread: its `model`, its `context` (the conversation's entries)
+    /// and its `memory` (the files its harness loads), as they are now.
+    Agent,
 }
 
 /// A scope: its kind, and the frame it is of (none for the globals).
@@ -48,6 +51,7 @@ impl ScopeKind {
             ScopeKind::Parameters => 2,
             ScopeKind::Run => 3,
             ScopeKind::Globals => 4,
+            ScopeKind::Agent => 5,
         }
     }
 
@@ -57,6 +61,7 @@ impl ScopeKind {
             2 => Some(ScopeKind::Parameters),
             3 => Some(ScopeKind::Run),
             4 => Some(ScopeKind::Globals),
+            5 => Some(ScopeKind::Agent),
             _ => None,
         }
     }

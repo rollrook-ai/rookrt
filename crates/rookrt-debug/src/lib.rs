@@ -1,7 +1,8 @@
 //! rookrt-debug, the RookLang debug protocol and rookrt's server for it. The protocol is shaped
 //! like the Debug Adapter Protocol: the same envelope, framing and standard requests, with a run's
 //! threads, frames, scopes and variables mapped onto DAP's, and requests of rookrt's own for
-//! answering in the agent's place and for a run's data flow (context, fork, diff). rookrt serves it
+//! answering in the agent's place, for a run's data flow (context, fork, diff) and for the agent's
+//! own context window and memory. rookrt serves it
 //! on a unix socket per run (`rookrt debug-serve`) and one request at a time (`rookrt
 //! debug-request`); rook-gdb is its client. See rook-gdb's `docs/protocol.md`.
 
@@ -17,8 +18,8 @@ pub use codec::{Codec, CodecError};
 pub use event_map::EventMapper;
 pub use listing::Listing;
 pub use protocol::{
-    AddBreakpointArguments, AnswerArguments, AnswerBody, AttachArguments, Breakpoint,
-    BreakpointEventBody, BreakpointListBody, BreakpointsBody, Capabilities, Command,
+    AddBreakpointArguments, AgentContextArguments, AnswerArguments, AnswerBody, AttachArguments,
+    Breakpoint, BreakpointEventBody, BreakpointListBody, BreakpointsBody, Capabilities, Command,
     ContextArguments, ContinuedBody, DataBreakpoint, DataBreakpointInfoArguments,
     DataBreakpointInfoBody, DiffArguments, EvaluateArguments, EvaluateBody, EventMessage,
     EventName, EventsArguments, EventsBody, ExceptionBreakpointsFilter, ExceptionFilterOptions,

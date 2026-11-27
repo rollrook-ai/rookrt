@@ -1,13 +1,13 @@
 use crate::cli::{
-    AnswerArgs, Cli, Command, ContextArgs, DebugArgs, ForkArgs, ModeArg, RunCommand, StartArgs,
-    Target, Verdict,
+    AgentContextArgs, AnswerArgs, Cli, Command, ContextArgs, DebugArgs, ForkArgs, ModeArg,
+    RunCommand, StartArgs, Target, Verdict,
 };
 use crate::hook::Hook;
 use rookbin::{Event as HandlerEvent, Rookbin};
 use rookrt_core::{
-    AnswerValue, AnsweredBy, BreakTarget, DataFlow, DebugCommand, Env, FlowError, ForkChange,
-    ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunDiff, RunError,
-    RunOptions, RunStore, StoreError, SystemShell,
+    AgentQuery, AnswerValue, AnsweredBy, BreakTarget, DataFlow, DebugCommand, Env, FlowError,
+    ForkChange, ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunDiff,
+    RunError, RunOptions, RunStore, StoreError, SystemShell,
 };
 use rookrt_debug::{DebugServer, DebugSession, Message, RunTarget, ServeError};
 use serde_json::json;
@@ -129,6 +129,7 @@ impl App {
             Command::Answer(args) => self.answer(args),
             Command::Status { target, json } => self.status(&target, json),
             Command::Context(args) => self.context(&args),
+            Command::AgentContext(args) => self.agent_context(args),
             Command::Fork(args) => self.fork(args),
             Command::Diff { run_a, run_b } => self.diff(&run_a, &run_b),
             Command::Events { target, after } => {
@@ -322,6 +323,26 @@ impl App {
         };
         let context = DataFlow::new(&program, &list_events).context_at(point)?;
         Ok(App::pretty(&json!(context)))
+    }
+
+    fn agent_context(&self, args: AgentContextArgs) -> Result<String, CliError> {
+        let run_id = self.run_id(&args.point.target)?;
+        let program = self.store.program(&run_id)?;
+        let list_events = self.store.events(&run_id)?;
+        let point = match (args.point.seq, args.point.at.as_deref()) {
+            (Some(seq), _) => Point::Seq { seq },
+            (None, Some(at)) => App::point_at(&program, at)?,
+            (None, None) => Point::End,
+        };
+        let body = DataFlow::new(&program, &list_events).agent_context(
+            &AgentQuery {
+                point,
+                job: args.job,
+                limit: args.limit,
+            },
+            self.store.agent_record(&run_id).as_ref(),
+        )?;
+        Ok(App::pretty(&json!(body)))
     }
 
     fn fork(&self, args: ForkArgs) -> Result<String, CliError> {
