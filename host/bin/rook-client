@@ -839,6 +839,46 @@ class RookRuntime:
     """How long one call may take: a hook runs the program's `sh` commands, whose own timeout is rookrt's."""
     RUNTIME_TIMEOUT_SECONDS = 600
     RUNTIME_HARNESSES = frozenset({"claude", "codex"})
+    """Holds, as JSON, the values a session's launch gives the parameters of its playbook's start task."""
+    RUNTIME_ARGS_ENV = "ROOKRT_ARGS"
+
+    @staticmethod
+    def arguments_of(list_specs: list[str]) -> dict[str, str]:
+        """The run's arguments from `--arg NAME=VALUE` specs, each value taken as text.
+
+        Args:
+            list_specs: the specs as given, in order; a later one for a name wins
+
+        Returns:
+            each parameter's value, by name
+
+        Raises:
+            RookClientError: if a spec has no `=` or no name before it
+        """
+        map_args: dict[str, str] = {}
+        for spec in list_specs:
+            name, is_assigned, value = spec.partition("=")
+            if not is_assigned or not name.strip():
+                raise RookClientError(f"--arg takes NAME=VALUE, not {spec!r}")
+            map_args[name.strip()] = value
+        return map_args
+
+    @classmethod
+    def parameters_of(cls, program: Path) -> list[str]:
+        """The parameters of the task a program starts, whose values a run of it is launched with.
+
+        Args:
+            program: the compiled program
+
+        Returns:
+            their names, in order; empty when it starts no task or one that takes none
+
+        Raises:
+            RookClientError: if rookrt cannot read the program
+        """
+        map_params = json.loads(cls.call(["run", "params", "--program", str(program)]))
+        list_params = map_params.get("params") if isinstance(map_params, dict) else None
+        return [str(name) for name in list_params] if isinstance(list_params, list) else []
 
     @classmethod
     def binary(cls) -> Path | None:
@@ -945,6 +985,9 @@ class PlaybookRun:
     session's run is noted in rook's state, one file a session."""
 
     PANE_OPTION = "@rook-playbook-pane"
+    """The values the picker was given for the start task's parameters of the playbook the pane took, as
+    JSON; rook-playbook clears it whenever the pane takes a playbook."""
+    PANE_ARGS_OPTION = "@rook-playbook-args"
     PANE_NO_PLAYBOOK = "-"
     PANE_TMUX_TIMEOUT_SECONDS = 5
     RUN_PROGRAM_SUFFIX = ".rookbin"
@@ -964,11 +1007,23 @@ class PlaybookRun:
 
     @classmethod
     def playbook_of_pane(cls, tmux_socket: str, pane: str) -> str:
-        """The playbook a pane follows, or empty for none: its pane option where tmux has them, else the file
-        rook-playbook keeps it in, named for the tmux server's pid and the pane."""
+        """The playbook a pane follows, or empty for none."""
+        value = cls._pane_option(tmux_socket, pane, cls.PANE_OPTION)
+        return "" if value == cls.PANE_NO_PLAYBOOK else value
+
+    @classmethod
+    def args_of_pane(cls, tmux_socket: str, pane: str) -> str:
+        """The run's arguments the picker was given for the pane's playbook, as JSON; empty when it was given
+        none, as for a playbook a launch installed, whose arguments come in the environment."""
+        return cls._pane_option(tmux_socket, pane, cls.PANE_ARGS_OPTION)
+
+    @classmethod
+    def _pane_option(cls, tmux_socket: str, pane: str, option: str) -> str:
+        """A pane option rook-playbook keeps, where tmux has them, else in a file named for the tmux server's
+        pid, the pane and the option."""
         try:
             output = subprocess.run(
-                ["tmux", "-S", tmux_socket, "display-message", "-p", "-t", pane, "#{pid}\t#{" + cls.PANE_OPTION + "}"],
+                ["tmux", "-S", tmux_socket, "display-message", "-p", "-t", pane, "#{pid}\t#{" + option + "}"],
                 capture_output=True,
                 text=True,
                 timeout=cls.PANE_TMUX_TIMEOUT_SECONDS,
@@ -978,12 +1033,12 @@ class PlaybookRun:
             return ""
         server_pid, _, value = output.partition("\t")
         if not value and server_pid:
-            state = RookPaths.state_dir() / "pane-options" / f"{server_pid}-{pane.lstrip('%')}.{cls.PANE_OPTION.lstrip('@')}"
+            state = RookPaths.state_dir() / "pane-options" / f"{server_pid}-{pane.lstrip('%')}.{option.lstrip('@')}"
             try:
                 value = state.read_text(encoding="utf-8").strip()
             except OSError:
                 value = ""
-        return "" if value == cls.PANE_NO_PLAYBOOK else value
+        return value
 
     @classmethod
     def noted(cls, session_id: str) -> dict[str, object] | None:
@@ -1042,6 +1097,9 @@ class PlaybookRun:
         ]
         if model:
             list_args += ["--model", model]
+        args_json = cls.args_of_pane(agent_pane.tmux_socket, agent_pane.pane)
+        if args_json:
+            list_args += ["--args", args_json]
         map_started = json.loads(RookRuntime.call(list_args))
         directory = cls.runs_dir()
         directory.mkdir(parents=True, exist_ok=True)
@@ -1050,6 +1108,37 @@ class PlaybookRun:
             encoding="utf-8",
         )
         return True
+
+    @classmethod
+    def ask_arguments(cls, playbook_id: str) -> dict[str, str]:
+        """Ask the person at the picker for a value for each parameter of the task the playbook's program
+        starts, one line of text each, on the terminal the picker runs in.
+
+        Args:
+            playbook_id: the playbook just loaded
+
+        Returns:
+            each parameter's value, by name; empty for a playbook without a program or whose start task
+            takes none
+
+        Raises:
+            RookClientError: if the program cannot be had or read
+        """
+        program = cls.program_file(playbook_id)
+        if program is None:
+            return {}
+        map_args: dict[str, str] = {}
+        list_params = RookRuntime.parameters_of(program)
+        if list_params:
+            sys.stderr.write(f"\n  {playbook_id} starts with {len(list_params)} value(s) to give:\n")
+        for name in list_params:
+            sys.stderr.write(f"    {name}: ")
+            sys.stderr.flush()
+            line = sys.stdin.readline()
+            if not line:
+                raise RookClientError(f"no value given for {name}")
+            map_args[name] = line.rstrip("\n")
+        return map_args
 
     @classmethod
     def program_file(cls, playbook_id: str) -> Path | None:
@@ -1715,6 +1804,12 @@ class ProposeCommands:
             help="start it under rook-gdb, its playbook's program stopping at breakpoints; needs --playbook",
         )
         spawn_parser.add_argument(
+            "--arg",
+            action="append",
+            default=[],
+            help="NAME=VALUE: a value, as text, for a parameter of the task its playbook starts; repeatable",
+        )
+        spawn_parser.add_argument(
             "--team",
             action="append",
             default=[],
@@ -1856,6 +1951,11 @@ class ProposeCommands:
                 if not args.playbook:
                     raise RookClientError("--debug debugs a playbook's program; name it with --playbook")
                 proposal["debug"] = True
+            map_args = RookRuntime.arguments_of(args.arg)
+            if map_args:
+                if not args.playbook:
+                    raise RookClientError("--arg gives values to a playbook's start task; name it with --playbook")
+                proposal["args"] = map_args
             proposal.update({
                 "rook": args.rook,
                 "cwd": args.cwd,
@@ -2159,6 +2259,12 @@ class GdbCommands:
         start_parser.add_argument("--rook", required=True, help="the rook to start it on")
         start_parser.add_argument("--cwd", required=True, help="the directory there, an absolute path")
         start_parser.add_argument("--harness", choices=("claude", "codex"), default="claude")
+        start_parser.add_argument(
+            "--arg",
+            action="append",
+            default=[],
+            help="NAME=VALUE: a value, as text, for a parameter of the task the playbook starts; repeatable",
+        )
         start_parser.add_argument("prompt", nargs="*", help="the session's first prompt")
         for name in GdbCommands.GDB_COMMANDS:
             command_parser = commands.add_parser(name, help=f"{name} on a session's run")
@@ -2179,11 +2285,15 @@ class GdbCommands:
             RookClientError: if roost or the rook refuses it, or it is not carried out in time
         """
         if args.gdb_command == "start":
+            map_options: dict[str, object] = {"cwd": args.cwd, "harness": args.harness, "playbook": args.playbook, "debug": True}
+            map_args = RookRuntime.arguments_of(args.arg)
+            if map_args:
+                map_options["args"] = map_args
             map_delivery = connection.request("POST", "/v1/messages", {
                 "kind": "spawn",
                 "rook": args.rook,
                 "text": " ".join(args.prompt),
-                "options": {"cwd": args.cwd, "harness": args.harness, "playbook": args.playbook, "debug": True},
+                "options": map_options,
             })
             print(f"asked {args.rook} to start {args.harness} under the debugger in {args.cwd}: {map_delivery['id']}")
             print("Once it reports itself, rook-gdb inspect <agent id> shows where its program is.")
@@ -2836,7 +2946,14 @@ class RookClient:
             if not PlaybookRun.drive(session_id, project, mapper.harness, str(map_payload.get("model") or "")):
                 return []
             map_output = RookRuntime.hook(mapper.harness, hook, map_payload)
-        except (RookClientError, OSError, ValueError) as err:
+        except RookClientError as err:
+            EventQueue.log(f"playbook program of {session_id} stopped on {type(err).__name__}: {err.message}")
+            if hook in (cls.CLIENT_START_HOOK, cls.CLIENT_PROMPT_HOOK) and PlaybookRun.noted(session_id) is None:
+                list_warnings.append(
+                    f"The playbook's program did not start: {err.message}. Pick the playbook again to give its values."
+                )
+            return []
+        except (OSError, ValueError) as err:
             EventQueue.log(f"playbook program of {session_id} stopped on {type(err).__name__}: {getattr(err, 'message', err)}")
             return []
         map_specific = map_output.get("hookSpecificOutput")
@@ -3012,6 +3129,11 @@ def main(list_argv: list[str] | None = None) -> int:
     playbook_parser = event_commands.add_parser("playbook")
     playbook_parser.add_argument("session_id")
     playbook_parser.add_argument("resolved_path")
+    args_parser = event_commands.add_parser(
+        "args",
+        help="ask for the values of a loaded playbook's start parameters and print them as JSON",
+    )
+    args_parser.add_argument("playbook_id")
     ResourceCommands.build_parser(commands.add_parser("resource"))
     MessageCommands.build_parser(commands.add_parser("message"))
     PlaybookCommands.build_parser(commands.add_parser("playbook"))
@@ -3030,6 +3152,13 @@ def main(list_argv: list[str] | None = None) -> int:
             return RookClient.report_playbook(args.session_id, args.resolved_path)
         if args.event_command == "reports":
             return 0 if RookClient.reports_session(args.harness, args.transcript) else 1
+        if args.event_command == "args":
+            try:
+                print(json.dumps(PlaybookRun.ask_arguments(args.playbook_id)))
+            except RookClientError as err:
+                sys.stderr.write(f"rook: {err.message}\n")
+                return 1
+            return 0
         return RookClient.flush()
     if args.command == "host":
         try:

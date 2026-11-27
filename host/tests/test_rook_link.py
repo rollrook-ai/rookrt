@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -404,6 +405,22 @@ class DeliveryDeskTest(AgentInPaneTest):
             [command for _, command in self.typer.list_opened],
             ["ROOKRT_MODE=debug claude", "ROOKRT_STOP_ON_ENTRY=0 ROOKRT_MODE=debug claude"],
         )
+
+    def test_a_session_given_arguments_hands_them_to_its_run_in_the_environment(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        map_args = {"version": "it's 2.4", "files": ["a", "b"], "signed": True}
+        map_options = {"cwd": directory, "harness": "claude", "debug": True, "args": map_args}
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options=map_options))
+        self.desk.accept(self.delivery("d-2", "", kind="spawn", options={**map_options, "args": {}}))
+        self.desk.process(accepts_prompts=True)
+        [first, second] = [command for _, command in self.typer.list_opened]
+        self.assertEqual(second, "ROOKRT_MODE=debug claude")
+        list_words = shlex.split(first)
+        self.assertEqual(list_words[1:], ["ROOKRT_MODE=debug", "claude"])
+        name, _, value = list_words[0].partition("=")
+        self.assertEqual(name, "ROOKRT_ARGS")
+        self.assertEqual(json.loads(value), map_args)
 
     def test_an_ended_session_cannot_be_reached(self) -> None:
         self.start_session()

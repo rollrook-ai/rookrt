@@ -33,6 +33,15 @@ esac
 exec "$ROOK_TEST_REAL_TMUX" -S "$ROOK_TEST_SOCKET" "$@"
 """
 
+FAKE_CLIENT = """#!/bin/sh
+if [ "$1 $2" = "event args" ]; then
+  printf '    version: ' >&2
+  read -r version || exit 1
+  printf '{"version": "%s"}\\n' "$version"
+fi
+exit 0
+"""
+
 
 @unittest.skipIf(REAL_TMUX is None, "needs tmux")
 @NEEDS_ROOST
@@ -123,6 +132,20 @@ class PlaybookPaneTest(RookHomeTest):
         ])
         self.playbook(["uninstall", "--agent", "claude", "--project", str(self.project), "--pane", self.pane])
         self.assertEqual(self.playbook(["current", "--pane", self.pane]).stdout.strip(), "")
+
+    def test_the_picker_keeps_the_values_it_asked_for_on_the_pane_until_another_playbook(self) -> None:
+        client = self.home / ".local" / "bin" / "rook-client"
+        client.parent.mkdir(parents=True, exist_ok=True)
+        client.write_text(FAKE_CLIENT)
+        client.chmod(0o755)
+        picked = self.playbook(["pick", "--pane", self.pane, "--agent", "claude", "--project", str(self.project)], stdin="1\n2.4\n")
+        self.assertEqual(picked.returncode, 0, picked.stderr)
+        self.assertEqual(self.playbook(["current", "--pane", self.pane]).stdout.strip(), "review")
+        list_options = self.tmux(["show-options", "-p", "-v", "-t", self.pane, "@rook-playbook-args"]).strip()
+        self.assertEqual(json.loads(list_options), {"version": "2.4"})
+        installed = self.playbook(["install", "review", "--project", str(self.project), "--pane", self.pane, "--quiet"])
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(self.tmux(["show-options", "-p", "-v", "-t", self.pane, "@rook-playbook-args"]).strip(), "")
 
     def test_an_install_the_pane_cannot_keep_fails_rather_than_pass_for_loaded(self) -> None:
         self.map_environment["ROOK_TEST_OLD_TMUX"] = "1"

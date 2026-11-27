@@ -912,6 +912,8 @@ class DeliveryDesk:
     """Set to `0` in a session rook-gdb starts with `--no-stop-on-entry`, whose program runs straight on instead
     of stopping before its first statement."""
     DESK_STOP_ON_ENTRY_ENV = "ROOKRT_STOP_ON_ENTRY"
+    """Holds, as JSON, the values a session's launch gives the parameters of its playbook's start task."""
+    DESK_ARGS_ENV = "ROOKRT_ARGS"
     """A rook-gdb protocol request, which rookrt answers with an exchange, and the thread of the session's own
     agent in it."""
     DESK_DEBUG_REQUEST = "request"
@@ -1348,6 +1350,9 @@ class DeliveryDesk:
             command = f"{self.DESK_DEBUG_ENV}=debug {command}"
             if map_options.get("stop_on_entry") is False:
                 command = f"{self.DESK_STOP_ON_ENTRY_ENV}=0 {command}"
+        map_args = map_options.get("args")
+        if isinstance(map_args, dict) and map_args:
+            command = f"{self.DESK_ARGS_ENV}={shlex.quote(json.dumps(map_args))} {command}"
         if folder_assignment:
             command = f"{folder_assignment} {command}"
         if launch_id and (map_options.get("playbook") or map_options.get("skills")):

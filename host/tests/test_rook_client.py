@@ -479,6 +479,17 @@ class AgentCommandsTest(QueueAndSendTest):
             self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src/api"]), 1)
         self.assertIn("offline", stderr.getvalue())
 
+    def test_a_new_session_is_proposed_with_values_for_its_playbooks_start_task(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
+        self.server.catalog.create("playbook", {"id": "release", "name": "Release"})
+        output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src", "--playbook", "release", "--arg", "version=2.4"])
+        proposal = json.loads(output.splitlines()[0])["proposal"]
+        self.assertEqual(proposal["args"], {"version": "2.4"})
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--arg", "version=2.4"]), 1)
+        self.assertIn("--playbook", stderr.getvalue())
+
     def test_a_new_session_is_proposed_as_an_account_the_rook_reports(self) -> None:
         self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected", "detail": {"accounts": [
             {"harness": "claude", "account": "~/.claude-work", "email": "", "installed": True, "logged_in": True},
@@ -592,8 +603,13 @@ FAKE_ROOKRT = r"""#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ["FAKE_ROOKRT_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\n")
-if sys.argv[1:3] == ["run", "start"]:
+if sys.argv[1:3] == ["run", "start"] and os.environ.get("FAKE_ROOKRT_REFUSE"):
+    sys.stderr.write("rookrt: " + os.environ["FAKE_ROOKRT_REFUSE"] + "\n")
+    sys.exit(1)
+elif sys.argv[1:3] == ["run", "start"]:
     print(json.dumps({"run": "r1", "session": sys.argv[sys.argv.index("--session") + 1]}))
+elif sys.argv[1:3] == ["run", "params"]:
+    print(json.dumps({"task": "release", "params": ["version", "notes"]}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "Stop":
     print(json.dumps({"decision": "block", "reason": "[playbook pb, line 2] Step one.", "systemMessage": "playbook warning: w"}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
@@ -647,6 +663,14 @@ class PlaybookRunTest(FakeRookrtTest):
             rook_client.PlaybookRun,
             "playbook_of_pane",
             side_effect=lambda socket, pane: self.pane_playbook,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.pane_args = ""
+        patcher = mock.patch.object(
+            rook_client.PlaybookRun,
+            "args_of_pane",
+            side_effect=lambda socket, pane: self.pane_args,
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -704,6 +728,56 @@ class PlaybookRunTest(FakeRookrtTest):
         self.pane_playbook = "missing"
         self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
         self.assertEqual(self.list_calls(), [])
+
+    def test_a_run_starts_with_the_values_the_picker_kept_on_the_pane(self) -> None:
+        self.hook({"hook_event_name": "Stop"})
+        [start] = [call["argv"] for call in self.list_calls() if call["argv"][:2] == ["run", "start"]]
+        self.assertNotIn("--args", start)
+        self.write_playbook("other")
+        self.pane_playbook = "other"
+        self.pane_args = json.dumps({"version": "2.4"})
+        self.hook({"hook_event_name": "Stop"})
+        start = [call["argv"] for call in self.list_calls() if call["argv"][:2] == ["run", "start"]][-1]
+        self.assertEqual(json.loads(start[start.index("--args") + 1]), {"version": "2.4"})
+
+    def test_a_run_that_will_not_start_is_shown_to_the_user_as_a_turn_starts(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_ROOKRT_REFUSE": "task release takes version; give it a value"}):
+            self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
+            output = json.loads(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))
+        self.assertIn("task release takes version; give it a value", output["systemMessage"])
+        self.assertIn("Pick the playbook again", output["systemMessage"])
+        self.assertIsNone(rook_client.PlaybookRun.noted(SESSION))
+
+    def test_the_picker_asks_a_line_for_each_start_parameter(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO("2.4\nit's done\n")), mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.PlaybookRun.ask_arguments("pb"), {"version": "2.4", "notes": "it's done"})
+        self.assertIn("version: ", stderr.getvalue())
+        with mock.patch.object(sys, "stdin", io.StringIO("2.4\n")), mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(rook_client.RookClientError):
+                rook_client.PlaybookRun.ask_arguments("pb")
+        self.assertEqual(rook_client.PlaybookRun.ask_arguments("missing"), {})
+
+    def test_arg_specs_give_text_values_by_name(self) -> None:
+        self.assertEqual(
+            rook_client.RookRuntime.arguments_of(["version=2.4", "notes=a=b", "empty="]),
+            {"version": "2.4", "notes": "a=b", "empty": ""},
+        )
+        for spec in ("version", "=2.4"):
+            with self.assertRaises(rook_client.RookClientError):
+                rook_client.RookRuntime.arguments_of([spec])
+
+    def test_gdb_start_carries_the_start_values_in_the_spawn(self) -> None:
+        connection = mock.Mock()
+        connection.request.return_value = {"id": "d-1"}
+        with mock.patch.object(rook_client.Connection, "load", return_value=connection), \
+                mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertEqual(rook_client.main([
+                "gdb", "start", "release", "--rook", "studio", "--cwd", "/src", "--arg", "version=2.4", "--arg", "notes=x",
+            ]), 0)
+        _, _, map_body = connection.request.call_args.args
+        self.assertEqual(map_body["options"]["args"], {"version": "2.4", "notes": "x"})
+        self.assertTrue(map_body["options"]["debug"])
 
     def test_the_old_debug_variable_still_starts_a_run_under_the_debugger(self) -> None:
         with mock.patch.dict(os.environ, {"ROOK_CAW_MODE": "debug"}):

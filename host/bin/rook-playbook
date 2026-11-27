@@ -28,6 +28,7 @@ ROOK_PICK_ROWS=18
 ROOK_LOG="$ROOK_STATE_DIR/playbook.log"
 ROOK_PANE_OPT='@rook-playbook-pane'
 ROOK_INJECTED_OPT='@rook-playbook-injected'
+ROOK_ARGS_OPT='@rook-playbook-args'
 ROOK_AGENTS='claude codex gemini'
 ROOK_HTTP_TIMEOUT=60
 ROOK_GIT_TIMEOUT=120
@@ -552,6 +553,7 @@ bind_pane() {
   # bind_pane <pane> <playbook-id>; fails when the pane cannot keep it
   _bp_pane="${1:-${TMUX_PANE:-}}"
   [ -n "$_bp_pane" ] || return 0
+  pane_unset "$_bp_pane" "$ROOK_ARGS_OPT"
   pane_set "$_bp_pane" "$ROOK_PANE_OPT" "$2" || return 1
   [ "$(pane_get "$_bp_pane" "$ROOK_PANE_OPT")" = "$2" ]
 }
@@ -561,6 +563,7 @@ unbind_pane() {
   [ -n "$_up_pane" ] || return 0
   pane_unset "$_up_pane" "$ROOK_PANE_OPT"
   pane_unset "$_up_pane" "$ROOK_INJECTED_OPT"
+  pane_unset "$_up_pane" "$ROOK_ARGS_OPT"
 }
 
 cmd_current() {
@@ -725,8 +728,10 @@ cmd_pick() {
   if [ "$_pk_choice" -lt 1 ] || [ "$_pk_choice" -gt "$_pk_n" ]; then
     # A pane that was offered the choice and declined must not be asked
     # again every turn, so the refusal is recorded like any other answer.
-    [ -n "$_pk_pane" ] &&
+    if [ -n "$_pk_pane" ]; then
+      pane_unset "$_pk_pane" "$ROOK_ARGS_OPT"
       pane_set "$_pk_pane" "$ROOK_PANE_OPT" "$ROOK_PICK_NONE"
+    fi
     rm -rf "$_pk_work"
     exit 0
   fi
@@ -738,8 +743,24 @@ cmd_pick() {
   set -- install "$_pk_pick" --project "$_pk_project"
   [ -n "$_pk_agent" ] && set -- "$@" --agent "$_pk_agent"
   [ -n "$_pk_pane" ] && set -- "$@" --pane "$_pk_pane"
-  "$0" "$@" || pick_pause
+  "$0" "$@" || { pick_pause; exit 0; }
+  [ -n "$_pk_pane" ] && ask_args "$_pk_pane" "$_pk_pick"
   exit 0
+}
+
+# A playbook whose program starts a task that takes parameters is given
+# their values here, one line each, kept on the pane for rook-client to
+# start the run with. Kept even when empty, so values a launch put in the
+# agent's environment for another playbook are not taken for this one.
+ask_args() {
+  # ask_args <pane> <playbook-id>
+  _aa_client="$HOME/.local/bin/rook-client"
+  [ -x "$_aa_client" ] || return 0
+  if _aa_json="$("$_aa_client" event args "$2")"; then
+    pane_set "$1" "$ROOK_ARGS_OPT" "$_aa_json" || true
+  else
+    pick_pause
+  fi
 }
 
 pick_pause() {

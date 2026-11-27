@@ -22,7 +22,11 @@ rook-playbook uninstall
 
 Starting an agent in a rook pane offers you a playbook in a popup; `Ctrl+t` `p`
 raises the same picker, so you can change a pane's playbook with an agent already
-running in it. The agent is told on its next turn.
+running in it. The agent is told on its next turn. When the playbook's program
+starts a task that takes parameters, the picker then asks for a value for each,
+one line of text apiece, and keeps them on the pane (`@rook-playbook-args`, as
+JSON) for the run to start with; taking another playbook clears them. A run that
+cannot start, as one missing a value, is shown to the user as the next turn starts.
 
 The same works from anywhere roost reaches: `rook playbook <agent> <playbook> [text]`
 asks the agent's rook to load the playbook into the agent's project in place of the
