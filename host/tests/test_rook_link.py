@@ -34,6 +34,7 @@ class RecordingTyper:
     def __init__(self) -> None:
         self.list_typed: list[str] = []
         self.list_pressed: list[str] = []
+        self.list_closed: list[object] = []
         self.list_opened: list[tuple[str, str]] = []
         self.list_window_places: list[tuple[str, str]] = []
         self.is_pane_running = False
@@ -42,6 +43,9 @@ class RecordingTyper:
 
     def press(self, agent_pane: object, key: str) -> None:
         self.list_pressed.append(key)
+
+    def close(self, agent_pane: object) -> None:
+        self.list_closed.append(agent_pane)
 
     def open_window(
         self,
@@ -221,6 +225,20 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.process(accepts_prompts=True)
         self.assertEqual(self.typer.list_pressed, ["Escape"])
         self.assertIn("nothing to interrupt", self.outcome("d-22")["reason"])
+
+    def test_an_end_closes_the_sessions_pane_once(self) -> None:
+        self.start_session()
+        self.typer.is_pane_running = True
+        self.desk.accept(self.delivery("d-1", "", kind="end"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(len(self.typer.list_closed), 1)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.typer.is_pane_running = False
+        self.typer.presence_when_stopped = "gone"
+        self.desk.accept(self.delivery("d-2", "", kind="end"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(len(self.typer.list_closed), 1)
+        self.assertIn("already ended", self.outcome("d-2")["reason"])
 
     def test_an_interrupting_message_stops_a_busy_agent_and_is_typed_at_once(self) -> None:
         self.start_session()

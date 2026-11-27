@@ -59,6 +59,14 @@ class PaneTyper:
         self._tmux(agent_pane, ["display-message", "-p", "-t", agent_pane.pane, "#{pane_id}"])
         self._tmux(agent_pane, ["send-keys", "-t", agent_pane.pane, key])
 
+    def close(self, agent_pane: "rook_client.AgentPane") -> None:
+        """Close a pane and the session running in it, as the user closing it would.
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        self._tmux(agent_pane, ["kill-pane", "-t", agent_pane.pane])
+
     def open_window(
         self,
         tmux_socket: str | None,
@@ -1074,6 +1082,9 @@ class DeliveryDesk:
         if kind == "interrupt":
             self._interrupt(map_record, agent_pane)
             return
+        if kind == "end":
+            self._end(map_record, agent_pane)
+            return
         if kind == "approve":
             self._approve(map_record, agent_pane)
             return
@@ -1130,6 +1141,19 @@ class DeliveryDesk:
             self._finish(map_record, "failed", err.message)
             return
         self._finish(map_record, "delivered", "interrupted with Escape")
+
+    def _end(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> None:
+        """End the agent's session, as the user asked, by closing its pane; rook reports it ended as it does
+        any closed pane."""
+        if self._typer.agent_presence(agent_pane) in (PaneTyper.TYPER_PRESENCE_GONE, PaneTyper.TYPER_PRESENCE_DEAD):
+            self._finish(map_record, "delivered", "the session had already ended")
+            return
+        try:
+            self._typer.close(agent_pane)
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        self._finish(map_record, "delivered", "ended the session and closed its pane")
 
     def _interrupt_and_type(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> None:
         """Stop what a busy agent is doing and type the message at once, as the user or Raven asked; one its

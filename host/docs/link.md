@@ -35,6 +35,7 @@ A delivery carries a kind; the table above is a `prompt`'s. `rook link prompts o
 | Kind | What rook-link does |
 |---|---|
 | `interrupt` | presses Escape in the agent's pane while it thinks, works or compacts; an agent already stopped is left alone |
+| `end` | from the user only: closes the agent's pane, ending its session, which rook then reports ended as it does any closed pane; one already gone is left as it is |
 | `prompt` with `interrupt` | from the user or Raven only: presses Escape in a busy agent's pane and types the prompt at once rather than holding it for the Stop hook; an agent already stopped just has it typed |
 | `approve` | answers Claude Code's approval prompt, only while the agent waits on one: `once` presses 1, the prompt's first choice, allowing that one call; `deny` presses Escape. No other key is pressed, as the prompt's other choices vary; other harnesses are turned away |
 | `playbook` | runs `rook-playbook install <playbook> --pane <pane> --project <its directory>` for the agent's pane in the background, as `Ctrl+t` `p` does, so the agent is told on its next turn; once loaded, a delivery with text goes on as a `prompt`, and one without is delivered. A failed load fails the delivery with rook-playbook's error |
