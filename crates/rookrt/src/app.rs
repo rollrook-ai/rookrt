@@ -122,6 +122,16 @@ impl App {
             Command::Run {
                 command: RunCommand::List,
             } => Ok(App::pretty(&json!({ "runs": self.store.list_runs()? }))),
+            Command::Run {
+                command: RunCommand::Params { program },
+            } => {
+                let program = App::read_program(&program)?;
+                let task = program.start.map(|_| Machine::start_task_name(&program));
+                Ok(App::pretty(&json!({
+                    "task": task,
+                    "params": Machine::start_parameters(&program),
+                })))
+            }
             Command::Hook { harness, event } => {
                 let hook = Hook::new(harness, event, Hook::read_payload());
                 Ok(hook.handle(self).unwrap_or_else(|error| {

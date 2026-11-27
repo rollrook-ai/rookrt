@@ -259,7 +259,7 @@ impl Machine {
     }
 
     /// The name of the task `start` names, empty when there is none.
-    fn start_task_name(program: &Rookbin) -> String {
+    pub fn start_task_name(program: &Rookbin) -> String {
         program
             .start
             .and_then(|start| program.function(start.function))
@@ -268,8 +268,8 @@ impl Machine {
     }
 
     /// The names of the start task's parameters, in order: the source map's locals in its first
-    /// slots.
-    fn start_parameters(program: &Rookbin) -> Vec<String> {
+    /// slots; empty when the program starts no task.
+    pub fn start_parameters(program: &Rookbin) -> Vec<String> {
         let Some(start) = program.start else {
             return Vec::new();
         };

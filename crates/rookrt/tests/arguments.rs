@@ -74,3 +74,18 @@ fn run_start_refuses_arguments_that_do_not_fit_and_creates_no_run() {
     );
     assert_eq!(rt.stop("claude", "s1"), None);
 }
+
+#[test]
+fn run_params_names_the_start_task_and_the_parameters_it_takes() {
+    let rt = Rt::new("args-params");
+    let program = rt.program(RELEASE, "s1");
+    assert_eq!(
+        rt.json(&["run", "params", "--program", &program]),
+        serde_json::json!({"task": "release", "params": ["version", "signed"]})
+    );
+    let program = rt.program("on idle\n  do \"x\"\n", "s2");
+    assert_eq!(
+        rt.json(&["run", "params", "--program", &program]),
+        serde_json::json!({"task": null, "params": []})
+    );
+}

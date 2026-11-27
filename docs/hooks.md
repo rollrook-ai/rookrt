@@ -2,6 +2,8 @@
 
 `rookrt hook <claude|codex> [EVENT]` takes one hook payload on stdin, moves the run its session drives (`session_id` in the payload, mapped to a run by `rookrt run start --session`), and prints what the harness expects, or nothing. A hook never fails the agent: it always exits 0, prints nothing when the session drives no run or the payload is not a JSON object, and writes any failure to `rookrt.log` in the state directory. EVENT defaults to the payload's `hook_event_name`.
 
+A run of a program whose start task takes parameters is launched with their values: `rookrt run start --args '{"version": "2.4", "files": ["a", "b"], "signed": true}'`, else the same JSON in `ROOKRT_ARGS`. A string is text, an array of strings a list, `true` or `false` a yes or no answer. A parameter with no value, a name the task does not take or a value of another kind refuses the start (`task release takes version; give it a value`) and no run is made. `rookrt run params --program F` prints the start task and its parameters (`{"task": "release", "params": ["version"]}`, `null` and `[]` for a program that starts none), for whoever asks for the values.
+
 Before the event's own input, a hook whose harness, or whose payload's `model`, differs from what the run knows writes a `harness` input, which `agent.harness`, `agent.model` and `spawn` read.
 
 ## Claude Code

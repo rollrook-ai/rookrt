@@ -109,6 +109,13 @@ pub enum RunCommand {
     Start(StartArgs),
     /// List the runs kept.
     List,
+    /// Print the task a program starts and the parameters it takes, whose values a run is launched
+    /// with, as JSON.
+    Params {
+        /// The compiled program.
+        #[arg(long)]
+        program: PathBuf,
+    },
 }
 
 /// What a run starts with.
