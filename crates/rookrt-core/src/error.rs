@@ -59,4 +59,35 @@ pub enum RunError {
     /// Nothing is running to look in.
     #[error("nothing is running in that thread")]
     NothingRunning,
+    /// A parameter of the start task was given no value at launch.
+    #[error("task {task} takes {parameter}; give it a value")]
+    MissingArgument {
+        /// The task `start` names.
+        task: String,
+        /// The parameter with no value.
+        parameter: String,
+    },
+    /// An argument was given at launch for a parameter the start task does not take.
+    #[error("task {task} takes no parameter {name}; it takes {takes}")]
+    UnknownArgument {
+        /// The task `start` names.
+        task: String,
+        /// The name given.
+        name: String,
+        /// The parameters the task takes, or `none`.
+        takes: String,
+    },
+    /// An argument was given at launch of a kind no parameter takes.
+    #[error(
+        "task {task} takes {parameter} as text, a list of text, or yes or no; give it a string, an array of strings, or true or false"
+    )]
+    WrongArgumentKind {
+        /// The task `start` names.
+        task: String,
+        /// The parameter given the value.
+        parameter: String,
+    },
+    /// Arguments were given at launch to a program that starts no task.
+    #[error("this program starts no task, so it takes no arguments")]
+    ArgumentsWithoutStart,
 }

@@ -213,7 +213,7 @@ impl<'a> DataFlow<'a> {
     /// What the run was started with.
     pub(crate) fn options(&self) -> Option<RunOptions> {
         match self.list_events.first().and_then(Event::input) {
-            Some(Input::Start { options }) => Some(options.clone()),
+            Some(Input::Start { options }) => Some(options.as_ref().clone()),
             _ => None,
         }
     }

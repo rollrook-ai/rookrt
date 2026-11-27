@@ -209,7 +209,7 @@ dependencies = [
 [[package]]
 name = "rookbin"
 version = "0.1.0"
-source = "git+https://github.com/rollrook-ai/rookcc.git?rev=3ceec37#3ceec37942c8cc73b665195c003599cec91dc133"
+source = "git+https://github.com/rollrook-ai/rookcc.git?rev=0ea0141#0ea0141eb6ec7b0ca26df13541eec4f9e3a4a981"
 dependencies = [
  "serde",
  "serde_json",
@@ -219,7 +219,7 @@ dependencies = [
 [[package]]
 name = "rookcc"
 version = "0.1.0"
-source = "git+https://github.com/rollrook-ai/rookcc.git?rev=3ceec37#3ceec37942c8cc73b665195c003599cec91dc133"
+source = "git+https://github.com/rollrook-ai/rookcc.git?rev=0ea0141#0ea0141eb6ec7b0ca26df13541eec4f9e3a4a981"
 dependencies = [
  "rookbin",
  "serde",

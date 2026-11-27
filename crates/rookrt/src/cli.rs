@@ -142,6 +142,10 @@ pub struct StartArgs {
     /// `ROOKRT_STOP_ON_ENTRY` is `0`, `false` or `no`.
     #[arg(long)]
     pub no_stop_on_entry: bool,
+    /// The run's arguments: a JSON object giving each parameter of the task `start` names its
+    /// value, a string, an array of strings or a boolean; from `ROOKRT_ARGS` when not given.
+    #[arg(long)]
+    pub args: Option<String>,
 }
 
 /// The run a command acts on: else the session `ROOKRT_SESSION` names, else the one the hooks last

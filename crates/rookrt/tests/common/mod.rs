@@ -57,16 +57,21 @@ impl Rt {
         }
     }
 
-    /// Compile a program into the project and start a run of it for a session.
-    pub fn start(&self, source: &str, session: &str, list_extra: &[&str]) -> String {
+    /// Compile a program into the project, for a session, and give the rookbin's path.
+    pub fn program(&self, source: &str, session: &str) -> String {
         let build = Compiler::build(&SourceFile::new(Some("pb.rook".to_string()), source));
         let rookbin = build
             .rookbin
             .unwrap_or_else(|| panic!("does not compile: {:#?}", build.analysis.list_diagnostics));
         let path = self.project.path.join(format!("{session}.rookbin"));
         std::fs::write(&path, rookbin.to_json().unwrap()).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Compile a program into the project and start a run of it for a session.
+    pub fn start(&self, source: &str, session: &str, list_extra: &[&str]) -> String {
+        let program = self.program(source, session);
         let project = self.project.path.to_string_lossy().into_owned();
-        let program = path.to_string_lossy().into_owned();
         let mut list_args = vec![
             "run",
             "start",
@@ -94,6 +99,7 @@ impl Rt {
             .env_remove("ROOKRT_MODE")
             .env_remove("ROOK_CAW_MODE")
             .env_remove("ROOKRT_STOP_ON_ENTRY")
+            .env_remove("ROOKRT_ARGS")
             .env_remove("ROOKRT_STATE_DIR")
             .env_remove("ROOKRT_SESSION")
             .env_remove("ROOK_AGENT_ID")

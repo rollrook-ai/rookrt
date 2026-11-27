@@ -5,10 +5,11 @@ use crate::glob::Glob;
 use crate::shell::Shell;
 use crate::state::{
     AnsweredBy, Caller, Frame, FrameEntry, GivenAnswer, JobStatus, Mode, Pending, Place,
-    QueuedHandler, RunOptions, RunState, RunStatus, Thread,
+    QueuedHandler, RunArgument, RunOptions, RunState, RunStatus, Thread,
 };
 use crate::value::{JobView, Value};
 use rookbin::{Event as HandlerEvent, Op, Rookbin, Slot};
+use std::collections::BTreeMap;
 
 /// A run of a program: its state, and the events it has written since they were last taken. Every
 /// change to the state comes from an [`Input`] given to [`Machine::apply`], which writes the input
@@ -87,7 +88,12 @@ impl Machine {
         env: &mut Env,
     ) -> Result<Machine, RunError> {
         let mut machine = Machine::unstarted(program, &options);
-        machine.apply(Input::Start { options }, env)?;
+        machine.apply(
+            Input::Start {
+                options: Box::new(options),
+            },
+            env,
+        )?;
         Ok(machine)
     }
 
@@ -214,7 +220,7 @@ impl Machine {
     fn check(&self, input: &Input) -> Result<(), RunError> {
         match input {
             Input::Start { .. } if self.state.seq > 0 => Err(RunError::AlreadyStarted),
-            Input::Start { .. } => Ok(()),
+            Input::Start { options } => self.check_arguments(&options.map_args),
             _ if self.state.seq == 0 => Err(RunError::NotStarted),
             Input::Answer { job, answer } => self.check_answer(
                 job.as_deref(),
@@ -225,6 +231,100 @@ impl Machine {
             Input::Resume if self.state.status != RunStatus::Paused => Err(RunError::NotPaused),
             _ => Ok(()),
         }
+    }
+
+    /// Read a run's arguments from the JSON object given at launch, which maps a parameter of the
+    /// task `start` names to its value.
+    ///
+    /// - Parameter program: the program the run runs
+    /// - Parameter map_json: the object given at launch
+    /// - Returns: the arguments, by parameter name
+    /// - Throws: [`RunError::WrongArgumentKind`] when a value is not a string, an array of strings,
+    ///   or a boolean
+    pub fn arguments_from_json(
+        program: &Rookbin,
+        map_json: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<BTreeMap<String, RunArgument>, RunError> {
+        let mut map_args = BTreeMap::new();
+        for (name, value) in map_json {
+            let Some(argument) = RunArgument::from_json(value) else {
+                return Err(RunError::WrongArgumentKind {
+                    task: Machine::start_task_name(program),
+                    parameter: name.clone(),
+                });
+            };
+            map_args.insert(name.clone(), argument);
+        }
+        Ok(map_args)
+    }
+
+    /// The name of the task `start` names, empty when there is none.
+    fn start_task_name(program: &Rookbin) -> String {
+        program
+            .start
+            .and_then(|start| program.function(start.function))
+            .map(|function| function.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// The names of the start task's parameters, in order: the source map's locals in its first
+    /// slots.
+    fn start_parameters(program: &Rookbin) -> Vec<String> {
+        let Some(start) = program.start else {
+            return Vec::new();
+        };
+        let param_count = program
+            .function(start.function)
+            .map_or(0, |function| function.param_count);
+        let list_locals = program
+            .source_map
+            .function(start.function)
+            .map(|source| source.list_locals.as_slice())
+            .unwrap_or_default();
+        (0..param_count)
+            .map(|index| {
+                list_locals
+                    .iter()
+                    .find(|local| local.slot == Slot(index))
+                    .map_or_else(
+                        || format!("parameter {}", index + 1),
+                        |local| local.name.clone(),
+                    )
+            })
+            .collect()
+    }
+
+    fn check_arguments(&self, map_args: &BTreeMap<String, RunArgument>) -> Result<(), RunError> {
+        if self.program.start.is_none() {
+            return if map_args.is_empty() {
+                Ok(())
+            } else {
+                Err(RunError::ArgumentsWithoutStart)
+            };
+        }
+        let task = Machine::start_task_name(&self.program);
+        let list_params = Machine::start_parameters(&self.program);
+        if let Some(name) = map_args.keys().find(|name| !list_params.contains(name)) {
+            return Err(RunError::UnknownArgument {
+                task,
+                name: name.clone(),
+                takes: if list_params.is_empty() {
+                    "none".to_string()
+                } else {
+                    list_params.join(", ")
+                },
+            });
+        }
+        if let Some(parameter) = list_params
+            .iter()
+            .find(|name| !map_args.contains_key(*name))
+        {
+            return Err(RunError::MissingArgument {
+                task,
+                parameter: parameter.clone(),
+            });
+        }
+        Ok(())
     }
 
     fn begin(&mut self, options: &RunOptions) {
@@ -240,7 +340,10 @@ impl Machine {
                 0,
                 FrameEntry {
                     function: start.function,
-                    list_args: Vec::new(),
+                    list_args: Machine::start_parameters(&self.program)
+                        .iter()
+                        .filter_map(|name| options.map_args.get(name).map(RunArgument::value))
+                        .collect(),
                     caller: Caller::Start,
                     subject: String::new(),
                 },

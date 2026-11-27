@@ -353,6 +353,44 @@ pub struct RunOptions {
     /// there was a stop at entry did not.
     #[serde(default, rename = "stop_on_entry")]
     pub stops_on_entry: bool,
+    /// The run's arguments: a value for each parameter of the task `start` names, by name, given
+    /// when the run is launched; runs started before there were arguments took none.
+    #[serde(default, rename = "args", skip_serializing_if = "BTreeMap::is_empty")]
+    pub map_args: BTreeMap<String, RunArgument>,
+}
+
+/// A value given at launch for a parameter of the task `start` names, written as JSON: a string
+/// for text, an array of strings for a list, `true` or `false` for a yes or no answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RunArgument {
+    /// Text.
+    Text(String),
+    /// A list of text.
+    List(Vec<String>),
+    /// A yes or no answer.
+    Answer(bool),
+}
+
+impl RunArgument {
+    /// Read an argument from its JSON form.
+    ///
+    /// - Parameter value: the JSON value given for a parameter
+    /// - Returns: the argument, or `None` when the value is of no kind an argument takes
+    pub fn from_json(value: &serde_json::Value) -> Option<RunArgument> {
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    /// The value the parameter holds as the run starts.
+    pub fn value(&self) -> Value {
+        match self {
+            RunArgument::Text(text) => Value::Text { text: text.clone() },
+            RunArgument::List(list_items) => Value::List {
+                list_items: list_items.clone(),
+            },
+            RunArgument::Answer(yes) => Value::Answer { yes: *yes },
+        }
+    }
 }
 
 /// A place in a program: a function and one of its instructions.

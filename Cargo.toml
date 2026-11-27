@@ -13,8 +13,8 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
-rookbin = { git = "https://github.com/rollrook-ai/rookcc.git", rev = "3ceec37" }
-rookcc = { git = "https://github.com/rollrook-ai/rookcc.git", rev = "3ceec37", default-features = false }
+rookbin = { git = "https://github.com/rollrook-ai/rookcc.git", rev = "0ea0141" }
+rookcc = { git = "https://github.com/rollrook-ai/rookcc.git", rev = "0ea0141", default-features = false }
 rookrt-core = { path = "crates/rookrt-core" }
 rookrt-debug = { path = "crates/rookrt-debug" }
 serde = { version = "1", features = ["derive"] }

@@ -26,7 +26,7 @@ A span is rookbin's: lines and columns from 1, columns in characters, byte offse
 
 | `type` | Fields | Comes from |
 |---|---|---|
-| `start` | `options`: `run_id`, `session_id`, `playbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false) | `rookrt run start`, or `rookrt fork` |
+| `start` | `options`: `run_id`, `session_id`, `playbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false), `args` (the run's arguments: each parameter of the task `start` names, mapped to a string, an array of strings or a boolean, given by `rookrt run start --args` or `ROOKRT_ARGS`; absent when there are none) | `rookrt run start`, or `rookrt fork` |
 | `harness` | `harness`, `model` | a hook from a harness or model the run has not seen yet |
 | `context` | `is_session_start`, `prompt` | `SessionStart` (`prompt` null) and `UserPromptSubmit` |
 | `tool` | `tool_name`, `tool_input`, `agent_id` | `PostToolUse` |

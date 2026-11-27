@@ -324,7 +324,7 @@ pub enum Input {
     /// The run starts: the start task and the `on start` handlers are due.
     Start {
         /// What the run is started with.
-        options: RunOptions,
+        options: Box<RunOptions>,
     },
     /// A hook said which harness and model the agent runs.
     Harness {

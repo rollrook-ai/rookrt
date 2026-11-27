@@ -6,11 +6,12 @@ use crate::hook::Hook;
 use rookbin::{Event as HandlerEvent, Rookbin};
 use rookrt_core::{
     AgentQuery, AnswerValue, AnsweredBy, BreakTarget, DataFlow, DebugCommand, Env, FlowError,
-    ForkChange, ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunDiff,
-    RunError, RunOptions, RunStore, StoreError, SystemShell,
+    ForkChange, ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunArgument,
+    RunDiff, RunError, RunOptions, RunStore, StoreError, SystemShell,
 };
 use rookrt_debug::{DebugServer, DebugSession, Message, RunTarget, ServeError};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -68,6 +69,8 @@ impl App {
     pub const APP_STOP_ON_ENTRY_ENV: &'static str = "ROOKRT_STOP_ON_ENTRY";
     /// The values of that variable that turn the stop at entry off.
     pub const APP_OFF_VALUES: [&'static str; 3] = ["0", "false", "no"];
+    /// The environment variable holding a run's arguments, as `--args` does, when it is not given.
+    pub const APP_ARGS_ENV: &'static str = "ROOKRT_ARGS";
     /// The log a hook's failures are written to, in the state directory.
     pub const APP_LOG_FILE: &'static str = "rookrt.log";
     /// The environment variable naming the session a command acts on, before the pane's.
@@ -188,6 +191,7 @@ impl App {
 
     fn start(&self, args: StartArgs) -> Result<String, CliError> {
         let program = App::read_program(&args.program)?;
+        let map_args = App::run_arguments(&program, args.args)?;
         let is_debug_env = App::APP_MODE_ENVS
             .iter()
             .any(|name| std::env::var(name).is_ok_and(|value| value == "debug"));
@@ -226,6 +230,7 @@ impl App {
             stops_on_entry: !args.no_stop_on_entry
                 && !std::env::var(App::APP_STOP_ON_ENTRY_ENV)
                     .is_ok_and(|value| App::APP_OFF_VALUES.contains(&value.trim())),
+            map_args,
         };
         let mut shell = SystemShell::new();
         let mut env = Env {
@@ -618,6 +623,31 @@ impl App {
                 .join(App::APP_PANES_DIR)
                 .join(RunStore::key_of(&format!("{socket}{pane}"))),
         )
+    }
+
+    /// The run's arguments from `--args`, else from `ROOKRT_ARGS`; none when neither is given.
+    fn run_arguments(
+        program: &Rookbin,
+        args_json: Option<String>,
+    ) -> Result<BTreeMap<String, RunArgument>, CliError> {
+        let Some(text) = args_json.or_else(|| {
+            std::env::var(App::APP_ARGS_ENV)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        }) else {
+            return Ok(BTreeMap::new());
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            CliError::Usage(format!(
+                "the run's arguments are not JSON ({error}); give an object mapping each parameter to its value"
+            ))
+        })?;
+        let Some(map_json) = value.as_object() else {
+            return Err(CliError::Usage(
+                "the run's arguments are an object mapping each parameter to its value".to_string(),
+            ));
+        };
+        Ok(Machine::arguments_from_json(program, map_json)?)
     }
 
     fn read_program(path: &Path) -> Result<Rookbin, CliError> {

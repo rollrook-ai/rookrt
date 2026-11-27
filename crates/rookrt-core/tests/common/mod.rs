@@ -5,8 +5,9 @@ use rookcc::compiler::Compiler;
 use rookcc::source::SourceFile;
 use rookrt_core::{
     AnswerValue, AnsweredBy, DebugCommand, Env, Event, EventBody, GivenAnswer, Input, Machine,
-    Mode, Replay, Reply, RunError, RunOptions, RunState, ScriptedShell, SubagentTurn,
+    Mode, Replay, Reply, RunArgument, RunError, RunOptions, RunState, ScriptedShell, SubagentTurn,
 };
+use std::collections::BTreeMap;
 
 pub const SESSION: &str = "s-1";
 
@@ -23,6 +24,7 @@ pub fn compile(source: &str) -> Rookbin {
 }
 
 /// A run driven as hooks would drive it, every event it writes kept.
+#[derive(Debug)]
 pub struct Driver {
     pub machine: Machine,
     pub shell: ScriptedShell,
@@ -48,6 +50,38 @@ impl Driver {
         Driver::started(source, None, Mode::Debug, ScriptedShell::new(), true)
     }
 
+    /// A run of a program whose start task is given arguments at launch, or why it does not start.
+    pub fn launched(
+        source: &str,
+        map_args: BTreeMap<String, RunArgument>,
+    ) -> Result<Driver, RunError> {
+        let mut shell = ScriptedShell::new();
+        let options = RunOptions {
+            run_id: "r1".to_string(),
+            session_id: Some(SESSION.to_string()),
+            playbook: "pb".to_string(),
+            project: "/project".to_string(),
+            mode: Mode::Use,
+            harness: None,
+            model: None,
+            fork: None,
+            stops_on_entry: false,
+            map_args,
+        };
+        let mut env = Env {
+            shell: &mut shell,
+            now_ms: 1000,
+        };
+        let mut machine = Machine::start(compile(source), options, &mut env)?;
+        let list_log = machine.take_events();
+        Ok(Driver {
+            machine,
+            shell,
+            list_log,
+            now_ms: 1000,
+        })
+    }
+
     pub fn with(source: &str, harness: Option<&str>, mode: Mode, shell: ScriptedShell) -> Driver {
         Driver::started(source, harness, mode, shell, false)
     }
@@ -70,6 +104,7 @@ impl Driver {
             model: Some("claude-test".to_string()),
             fork: None,
             stops_on_entry,
+            map_args: Default::default(),
         };
         let mut env = Env {
             shell: &mut shell,
@@ -257,6 +292,7 @@ pub fn started(source: &str, harness: Option<&str>) -> Machine {
         model: None,
         fork: None,
         stops_on_entry: false,
+        map_args: Default::default(),
     };
     let mut shell = ScriptedShell::new();
     let mut env = Env {

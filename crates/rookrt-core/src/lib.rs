@@ -48,8 +48,8 @@ pub use replay::{Replay, ReplayError};
 pub use shell::{RecordedShell, ScriptedShell, Shell, SystemShell};
 pub use state::{
     AnswerValue, AnsweredBy, Caller, EndHow, EndStage, Ending, Frame, GivenAnswer, Job, JobStatus,
-    KeptDefer, Mode, Pending, Place, QueuedHandler, RunOptions, RunState, RunStatus, SlotValue,
-    Thread,
+    KeptDefer, Mode, Pending, Place, QueuedHandler, RunArgument, RunOptions, RunState, RunStatus,
+    SlotValue, Thread,
 };
 pub use store::{OpenRun, RunStore, StoreError};
 pub use transcript::{AgentEntry, EntryRole, Transcript};
