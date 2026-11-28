@@ -90,13 +90,21 @@ rook_install_file() {
 }
 
 # ──────────────────────────────────────────────────────────────────────
-COMMIT_HASH="$(curl -fsSL https://api.github.com/repos/rollrook-ai/rookrt/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7)" || true
-COMMIT_HASH="${COMMIT_HASH:-unknown}"
+# A bundle from rollrook.com carries its version; a checkout names its commit.
+ROOK_VERSION=""
+if [ -n "$ROOK_SCRIPT_DIR" ] && [ -f "$ROOK_SCRIPT_DIR/VERSION" ]; then
+  ROOK_VERSION="$(head -1 "$ROOK_SCRIPT_DIR/VERSION")"
+  ROOK_BUILT_FROM="version: $ROOK_VERSION"
+elif [ -n "$ROOK_SCRIPT_DIR" ] && git -C "$ROOK_SCRIPT_DIR" rev-parse --short HEAD >/dev/null 2>&1; then
+  ROOK_BUILT_FROM="commit: $(git -C "$ROOK_SCRIPT_DIR" rev-parse --short HEAD)"
+else
+  ROOK_BUILT_FROM="commit: $(curl -fsSL https://api.github.com/repos/rollrook-ai/rookrt/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7 || true)"
+fi
 
 echo ""
 echo "══════════════════════════════════════════════════"
 echo "  rook setup"
-echo "  commit: $COMMIT_HASH"
+echo "  $ROOK_BUILT_FROM"
 echo "══════════════════════════════════════════════════"
 
 # ─── 1. tmux ─────────────────────────────────────────────────────────
@@ -484,25 +492,15 @@ fi
 echo ""
 echo "── RookLang runtime ──────────────────────────"
 
-# rook's two binaries, the runtime and the debugger, come from the same sources, in order: an executable
-# named by an environment variable; a checkout built with cargo, so it matches these scripts (this one for
-# the runtime, rook-gdb's beside it for the debugger); the latest release of its repository (anonymously
-# once the repository is public, else through a signed-in gh); or cargo install --git.
-
-rook_target() {
-  case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64)  echo aarch64-apple-darwin ;;
-    Darwin-x86_64) echo x86_64-apple-darwin ;;
-    Linux-x86_64)  echo x86_64-unknown-linux-gnu ;;
-    Linux-aarch64|Linux-arm64) echo aarch64-unknown-linux-gnu ;;
-    *) return 1 ;;
-  esac
-}
+# rook's binaries, the runtime, the debugger and the compiler, come from the same sources, in order: an
+# executable named by an environment variable; the bundle this setup came in, from rollrook.com/install.sh;
+# a checkout built with cargo, so it matches these scripts (this one for the runtime, rook-gdb's and
+# rookcc's beside it); or cargo install --git.
 
 rook_binary_install() {
   # rook_binary_install <name> <repo> <dest> <given executable or empty> <checkout or empty>
   # Sets ROOK_BINARY_FROM to where the binary came from.
-  local name="$1" repo="$2" dest="$3" given="$4" checkout="$5" work target asset
+  local name="$1" repo="$2" dest="$3" given="$4" checkout="$5" work
   work="$(mktemp -d)"
   ROOK_BINARY_FROM=""
   mkdir -p "$(dirname "$dest")"
@@ -512,6 +510,8 @@ rook_binary_install() {
     else
       warn "$given is no executable $name"
     fi
+  elif [ -n "$ROOK_SCRIPT_DIR" ] && [ -x "$ROOK_SCRIPT_DIR/dist/$name" ]; then
+    cp "$ROOK_SCRIPT_DIR/dist/$name" "$work/$name" && ROOK_BINARY_FROM="rook ${ROOK_VERSION:-bundle}"
   elif [ -n "$checkout" ] && [ -f "$checkout/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
     if (cd "$checkout" && cargo build --quiet --release --locked -p "$name") \
       && cp "$checkout/target/release/$name" "$work/$name"; then
@@ -519,22 +519,10 @@ rook_binary_install() {
     else
       warn "cargo could not build $name in $(cd "$checkout" && pwd)"
     fi
-  elif target="$(rook_target)"; then
-    asset="$name-$target.tar.gz"
-    if curl -fsSL "https://github.com/$repo/releases/latest/download/$asset" -o "$work/$asset" 2>/dev/null \
-      && tar -xzf "$work/$asset" -C "$work" "$name" 2>/dev/null; then
-      ROOK_BINARY_FROM="the latest release of $repo"
-    elif command -v gh >/dev/null 2>&1 \
-      && gh release download --repo "$repo" --pattern "$asset" --dir "$work" >/dev/null 2>&1 \
-      && tar -xzf "$work/$asset" -C "$work" "$name" 2>/dev/null; then
-      ROOK_BINARY_FROM="the latest release of $repo, through gh"
-    elif command -v cargo >/dev/null 2>&1 \
-      && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --quiet --locked --git "https://github.com/$repo" "$name" --root "$work/cargo" >/dev/null 2>&1 \
-      && cp "$work/cargo/bin/$name" "$work/$name"; then
-      ROOK_BINARY_FROM="cargo install --git https://github.com/$repo"
-    fi
-  else
-    warn "No $name is built for $(uname -s) $(uname -m)"
+  elif command -v cargo >/dev/null 2>&1 \
+    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --quiet --locked --git "https://github.com/$repo" "$name" --root "$work/cargo" >/dev/null 2>&1 \
+    && cp "$work/cargo/bin/$name" "$work/$name"; then
+    ROOK_BINARY_FROM="cargo install --git https://github.com/$repo"
   fi
   if [ -n "$ROOK_BINARY_FROM" ] && chmod +x "$work/$name" && mv -f "$work/$name" "$dest"; then
     rm -rf "$work"
@@ -557,8 +545,8 @@ elif [ -x "$ROOKRT_DEST" ]; then
   warn "Could not fetch a newer RookLang runtime; keeping $ROOKRT_DEST ($("$ROOKRT_DEST" --version 2>/dev/null))"
 else
   warn "Could not install the RookLang runtime: playbook programs will not run on this machine until it is."
-  warn "$ROOKRT_REPO is private: sign gh in with access to it (gh auth login; gh auth setup-git), or install"
-  warn "Rust and run setup again, or build it yourself and run setup with ROOKRT_BIN=/path/to/rookrt."
+  warn "Install rook with curl -fsSL https://rollrook.com/install.sh | bash, or build it yourself and run"
+  warn "setup with ROOKRT_BIN=/path/to/rookrt."
 fi
 
 # ─── 6. install rook-gdb ──────────────────────────────────────────
@@ -578,8 +566,32 @@ elif [ -x "$ROOK_GDB_DEST" ] && "$ROOK_GDB_DEST" --version >/dev/null 2>&1; then
 else
   # The shell rook-gdb of older installs only called rook-client gdb, which stays the fallback.
   rm -f "$ROOK_GDB_DEST"
-  warn "Could not install rook-gdb ($ROOK_GDB_REPO is private: as for the runtime, sign gh in, install Rust,"
-  warn "or run setup with ROOK_GDB_BIN=/path/to/rook-gdb); until then, rook-client gdb debugs through roost."
+  warn "Could not install rook-gdb (install rook with curl -fsSL https://rollrook.com/install.sh | bash, or run"
+  warn "setup with ROOK_GDB_BIN=/path/to/rook-gdb); until then, rook-client gdb debugs through roost."
+fi
+
+# ─── rookcc ───────────────────────────────────────────────────────
+echo ""
+echo "── rookcc ────────────────────────────────────"
+
+# rookcc, the RookLang compiler, checks and compiles playbooks here as RollRook and roost do.
+ROOKCC_REPO="rollrook-ai/rookcc"
+ROOKCC_DEST="$HOME/.local/bin/rookcc"
+ROOKCC_CHECKOUT=""
+[ -n "$ROOK_SCRIPT_DIR" ] && [ -d "$ROOK_SCRIPT_DIR/../../rookcc" ] && ROOKCC_CHECKOUT="$ROOK_SCRIPT_DIR/../../rookcc"
+
+if rook_binary_install rookcc "$ROOKCC_REPO" "$ROOKCC_DEST" "${ROOKCC_BIN:-}" "$ROOKCC_CHECKOUT"; then
+  info "Installed rookcc to $ROOKCC_DEST, from $ROOK_BINARY_FROM ($("$ROOKCC_DEST" --version 2>/dev/null || echo "version unknown"))"
+elif [ -x "$ROOKCC_DEST" ]; then
+  warn "Could not fetch a newer rookcc; keeping $ROOKCC_DEST"
+else
+  warn "Could not install rookcc; playbooks are still checked by RollRook and roost."
+fi
+
+# The version of rook installed here, which rookrt update compares with the site's.
+if [ -n "$ROOK_VERSION" ]; then
+  mkdir -p "$HOME/.local/lib/rookrt"
+  echo "$ROOK_VERSION" > "$HOME/.local/lib/rookrt/VERSION"
 fi
 
 # ensure ~/.local/bin is in PATH

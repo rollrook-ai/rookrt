@@ -29,6 +29,9 @@ usage() {
   echo "  rookrt link [status]          Show the live link to roost"
   echo "  rookrt link prompts on|off    Let prompts from RollRook and other agents reach agents here"
   echo ""
+  echo "  rookrt update [setup options]  Install the latest rook from rollrook.com, keeping this machine's setup"
+  echo "  rookrt version                The version of rook installed here"
+  echo ""
   echo "  rookrt answer yes|no --why <reason>"
   echo "                                Answer the question the playbook asked this agent"
   echo "  rookrt status                 Where this agent's playbook program stands"
@@ -149,6 +152,17 @@ case "$CMD" in
       exit 1
     fi
     exec "$ROOKRT_RUNTIME" "$CMD" "$@"
+    ;;
+  update)
+    ROOK_CONFIG_NAME="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${XDG_CONFIG_HOME:-$HOME/.config}/rook/config.json" 2>/dev/null | head -1)"
+    case " $* " in
+      *" --name "*) ;;
+      *) [ -z "$ROOK_CONFIG_NAME" ] || set -- --name "$ROOK_CONFIG_NAME" "$@" ;;
+    esac
+    curl -fsSL "${ROOK_SITE:-https://rollrook.com}/install.sh" | bash -s -- "$@"
+    ;;
+  version)
+    cat "$HOME/.local/lib/rookrt/VERSION" 2>/dev/null || echo "rook was installed from a checkout, with no version"
     ;;
   -h|--help) usage ;;
   *)         usage ;;
