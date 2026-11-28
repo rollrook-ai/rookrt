@@ -9,18 +9,19 @@ Its command is `rookrt`, which also runs playbooks' [RookLang](docs/rooklang.md)
 ## Install
 
 ```bash
-git clone https://github.com/rollrook-ai/rookrt.git ~/rookrt
-bash ~/rookrt/host/setup.sh
+curl -fsSL https://rollrook.com/install.sh | bash
 
 # or name this machine's agents up front (they go by <name>/<tab>)
-bash ~/rookrt/host/setup.sh --name studio
+curl -fsSL https://rollrook.com/install.sh | bash -s -- --name studio
 ```
 
-Setup installs the `rookrt` command and its host scripts, rook-gdb (from a rook-gdb checkout beside this one, else as below), and the RookLang runtime: built from the checkout
-when cargo is there, else the latest release's binary, else `cargo install --git`; `ROOKRT_BIN=/path/to/rookrt`
-installs one you built. To upgrade, `git pull` and run it again. rollrook-ai/rookrt is private for now, so
-cloning, fetching a release and `curl | bash` (which fetches setup's files from GitHub's API) all need your
-GitHub access: `gh auth login`, or `GITHUB_TOKEN`. Once it is public they need nothing.
+This installs the latest rook for macOS on Apple silicon or Linux (x86_64, aarch64): the `rookrt` command and
+its host scripts, the RookLang runtime, rook-gdb and rookcc. `rookrt update` installs the latest again,
+keeping the machine's name, and `rookrt version` says which one is here.
+
+From a checkout, `bash host/setup.sh` builds the binaries with cargo instead (rook-gdb and rookcc from their
+checkouts beside this one); `ROOKRT_BIN`, `ROOK_GDB_BIN` and `ROOKCC_BIN` install ones you built. A release's
+bundles come from `scripts/bundle.sh`, and are published with rollrook-site's `deploy/publish.sh`.
 
 ## Usage
 
