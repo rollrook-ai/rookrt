@@ -8,13 +8,16 @@ import importlib.util
 import json
 import os
 import platform
+import random
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import urllib.error
@@ -25,6 +28,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TextIO
 
 
 class RookClientError(Exception):
@@ -115,6 +119,27 @@ class RookPaths:
         """The deliveries rook-link holds, and what became of each."""
         return cls.state_dir() / "deliveries"
 
+    @classmethod
+    def update_log_file(cls) -> Path:
+        """What each check for a newer rook found, and what the setup it ran printed."""
+        return cls.state_dir() / "update.log"
+
+    @classmethod
+    def update_lock_file(cls) -> Path:
+        """Held by the one update under way."""
+        return cls.state_dir() / "update.lock"
+
+    @classmethod
+    def update_state_file(cls) -> Path:
+        """The release last tried, when, and how it went, so a failing one is not tried again at once."""
+        return cls.state_dir() / "update.json"
+
+    @staticmethod
+    def version_file() -> Path:
+        """The version of rook installed here, as setup wrote it: a release's version, or the commit of
+        the checkout it came from."""
+        return Path.home() / ".local" / "lib" / "runa-rt" / "VERSION"
+
     @staticmethod
     def key_of(text: str) -> str:
         """A file name for a session id or a pane, which may hold characters a file name cannot."""
@@ -154,6 +179,16 @@ class RookConfig:
         """Whether prompts from RollRook and other agents may be typed into this machine's agents; on unless
         turned off with `rook link prompts off`."""
         return cls._read().get("accepts_prompts") is not False
+
+    @classmethod
+    def auto_updates(cls) -> bool:
+        """Whether rook-link installs a newer rook on its own; on unless `auto_update` is false."""
+        return cls._read().get("auto_update") is not False
+
+    @classmethod
+    def runs_as_service(cls) -> bool:
+        """Whether setup installed rook-link as a user service; false once it ran with `--no-service`."""
+        return cls._read().get("service") is not False
 
     @classmethod
     def reports_entrypoint(cls, entrypoint: str | None) -> bool:
@@ -2822,13 +2857,587 @@ class RookLinkProcess:
 
     @staticmethod
     def is_running() -> bool:
-        """Whether the process named in rook-link's pid file is alive."""
+        """Whether the process named in rook-link's pid file is alive, and not this one, which a rook-link
+        starting again as a newer rook still is."""
         try:
             pid = int(RookPaths.link_pid_file().read_text(encoding="utf-8").strip())
             os.kill(pid, 0)
         except (OSError, ValueError):
             return False
-        return True
+        return pid != os.getpid()
+
+
+@dataclass(frozen=True)
+class RookVersion:
+    """A semantic version of rook's toolset, as a release names it: `MAJOR.MINOR.PATCH`, with an optional
+    pre-release after `-` and build metadata after `+`, which does not count in comparing."""
+
+    VERSION_PATTERN = re.compile(
+        r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+        r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$"
+    )
+
+    major: int
+    minor: int
+    patch: int
+    list_prerelease: tuple[str, ...] = ()
+
+    @classmethod
+    def parse(cls, text: str) -> "RookVersion | None":
+        """Read a version.
+
+        Args:
+            text: the version as written, such as `0.2.1` or `1.0.0-rc.1`
+
+        Returns:
+            the version, or None when the text names none, as a checkout's commit does
+        """
+        match = cls.VERSION_PATTERN.match(text.strip())
+        if match is None:
+            return None
+        return RookVersion(
+            major=int(match.group(1)),
+            minor=int(match.group(2)),
+            patch=int(match.group(3)),
+            list_prerelease=tuple(match.group(4).split(".")) if match.group(4) else (),
+        )
+
+    def is_newer_than(self, other: "RookVersion") -> bool:
+        """Whether this version comes after another by semantic versioning's precedence."""
+        return self._compare(other) > 0
+
+    def _compare(self, other: "RookVersion") -> int:
+        """Below zero, zero or above zero as this version comes before, with or after the other."""
+        for mine, theirs in ((self.major, other.major), (self.minor, other.minor), (self.patch, other.patch)):
+            if mine != theirs:
+                return -1 if mine < theirs else 1
+        if self.list_prerelease == other.list_prerelease:
+            return 0
+        if not self.list_prerelease:
+            return 1
+        if not other.list_prerelease:
+            return -1
+        for mine_identifier, their_identifier in zip(self.list_prerelease, other.list_prerelease):
+            if mine_identifier == their_identifier:
+                continue
+            is_mine_numeric = mine_identifier.isdigit()
+            is_their_numeric = their_identifier.isdigit()
+            if is_mine_numeric and is_their_numeric:
+                return -1 if int(mine_identifier) < int(their_identifier) else 1
+            if is_mine_numeric != is_their_numeric:
+                return -1 if is_mine_numeric else 1
+            return -1 if mine_identifier < their_identifier else 1
+        return len(self.list_prerelease) - len(other.list_prerelease)
+
+
+@dataclass(frozen=True)
+class ToolsetRelease:
+    """The latest release of rook's toolset for one platform, as rollrook.com lists it: its version, and
+    the bundle to download with its checksum."""
+
+    version: str
+    platform: str
+    url: str
+    sha256: str
+    size: int
+
+
+@dataclass(frozen=True)
+class UpdateCheck:
+    """What a check for a newer rook found: the version installed here, the latest release when the site
+    was asked, and what to do about it, one of RookUpdater's `UPDATE_DECISION_*`."""
+
+    installed: str
+    release: ToolsetRelease | None
+    decision: str
+
+
+class RookUpdater:
+    """Keeps rook's toolset current from rollrook.com, as a code agent keeps itself: compares the version
+    installed here with the latest release, and when that is newer downloads this platform's bundle,
+    checks it against the release's sha256 and runs the setup inside it, with this machine's name and
+    service as they are, so its roost connection and hooks carry on. One update runs at a time, under a
+    lock, and a release that was tried is not tried again on its own for a few hours."""
+
+    UPDATE_SITE_ENV = "ROOK_SITE"
+    UPDATE_SITE_DEFAULT = "https://rollrook.com"
+    UPDATE_LATEST_PATH = "/api/v1/releases/latest"
+    UPDATE_BUNDLE_KIND = "bundle"
+    UPDATE_PLATFORMS = {
+        ("Darwin", "arm64"): "macos-arm64",
+        ("Linux", "x86_64"): "linux-x86_64",
+        ("Linux", "amd64"): "linux-x86_64",
+        ("Linux", "aarch64"): "linux-aarch64",
+        ("Linux", "arm64"): "linux-aarch64",
+    }
+    UPDATE_CHECK_EVERY_SECONDS = 3600.0
+    UPDATE_JITTER_SECONDS = 300.0
+    UPDATE_RETRY_AFTER_SECONDS = 4 * 3600.0
+    UPDATE_REQUEST_TIMEOUT_SECONDS = 30.0
+    UPDATE_CHUNK_BYTES = 1024 * 1024
+    UPDATE_LOG_MAX_BYTES = 1024 * 1024
+    UPDATE_USER_AGENT = "rook-updater"
+    """Executables setup would install in place of the bundle's own; an update installs the bundle's."""
+    UPDATE_SETUP_ENV_DROPPED = ("RUNA_RT_BIN", "RUNA_GDB_BIN", "RUNA_CC_BIN", "ROOK_NAME")
+    UPDATE_DECISION_NEWER = "newer"
+    UPDATE_DECISION_CURRENT = "current"
+    UPDATE_DECISION_CHECKOUT = "checkout"
+    UPDATE_DECISION_DISABLED = "disabled"
+    UPDATE_DECISION_RETRY_LATER = "retry-later"
+
+    def __init__(self, is_echoed: bool = False) -> None:
+        """An updater.
+
+        Args:
+            is_echoed: whether what it logs is printed too, as `rook update` does
+        """
+        self._is_echoed = is_echoed
+
+    @classmethod
+    def site(cls) -> str:
+        """The site releases come from: ROOK_SITE, else rollrook.com."""
+        return (os.environ.get(cls.UPDATE_SITE_ENV) or cls.UPDATE_SITE_DEFAULT).rstrip("/")
+
+    @classmethod
+    def platform(cls) -> str | None:
+        """This machine's platform as releases name it, or None when rook is not built for it."""
+        return cls.UPDATE_PLATFORMS.get((platform.system(), platform.machine()))
+
+    @staticmethod
+    def installed_version() -> str:
+        """The version setup recorded here, a release's or a checkout's commit; empty when none was."""
+        try:
+            return RookPaths.version_file().read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    @classmethod
+    def toolset_facts(cls) -> dict[str, object]:
+        """What rook tells roost about the toolset here: its version and whether it updates itself."""
+        return {
+            "version": cls.installed_version(),
+            "auto_update": RookConfig.auto_updates(),
+        }
+
+    @classmethod
+    def setup_args(cls) -> list[str]:
+        """The options that run setup again as this machine was set up: its name, and no service when
+        setup was told not to install one."""
+        list_args = ["--name", RookConfig.name()]
+        if not RookConfig.runs_as_service():
+            list_args.append("--no-service")
+        return list_args
+
+    @classmethod
+    def latest(cls) -> ToolsetRelease:
+        """The latest release of the toolset for this platform.
+
+        Returns:
+            the release
+
+        Raises:
+            RookClientError: if the site cannot be reached, answers with something else, or has no bundle
+                for this platform
+        """
+        target_platform = cls.platform()
+        if target_platform is None:
+            raise RookClientError(f"rook is not built for {platform.system()} {platform.machine()}")
+        url = cls.site() + cls.UPDATE_LATEST_PATH
+        request = urllib.request.Request(url, headers={"User-Agent": cls.UPDATE_USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=cls.UPDATE_REQUEST_TIMEOUT_SECONDS) as response:
+                map_latest = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError) as err:
+            raise RookClientError(f"could not read the latest release from {url}: {err}") from err
+        map_toolchain = map_latest.get("toolchain") if isinstance(map_latest, dict) else None
+        if not isinstance(map_toolchain, dict) or RookVersion.parse(str(map_toolchain.get("version") or "")) is None:
+            raise RookClientError(f"{url} names no toolchain version")
+        for map_file in map_toolchain.get("files") or []:
+            if (
+                isinstance(map_file, dict)
+                and map_file.get("platform") == target_platform
+                and map_file.get("kind") == cls.UPDATE_BUNDLE_KIND
+                and isinstance(map_file.get("url"), str)
+                and isinstance(map_file.get("sha256"), str)
+            ):
+                return ToolsetRelease(
+                    version=str(map_toolchain["version"]),
+                    platform=target_platform,
+                    url=urllib.parse.urljoin(cls.site() + "/", map_file["url"]),
+                    sha256=map_file["sha256"].lower(),
+                    size=int(map_file.get("size") or 0),
+                )
+        raise RookClientError(f"rook {map_toolchain['version']} has no bundle for {target_platform}")
+
+    @classmethod
+    def check(cls, is_automatic: bool) -> UpdateCheck:
+        """Compare the version installed here with the latest release.
+
+        Args:
+            is_automatic: whether rook-link asks on its own, which asks the site nothing when automatic
+                updates are off or this is a checkout's install
+
+        Returns:
+            what was found
+
+        Raises:
+            RookClientError: if the latest release cannot be read
+        """
+        installed = cls.installed_version()
+        installed_version = RookVersion.parse(installed)
+        if is_automatic and not RookConfig.auto_updates():
+            return UpdateCheck(installed=installed, release=None, decision=cls.UPDATE_DECISION_DISABLED)
+        if is_automatic and installed_version is None:
+            return UpdateCheck(installed=installed, release=None, decision=cls.UPDATE_DECISION_CHECKOUT)
+        release = cls.latest()
+        latest_version = RookVersion.parse(release.version)
+        if installed_version is None or latest_version is None:
+            decision = cls.UPDATE_DECISION_CHECKOUT
+        elif latest_version.is_newer_than(installed_version):
+            decision = cls.UPDATE_DECISION_NEWER
+        else:
+            decision = cls.UPDATE_DECISION_CURRENT
+        return UpdateCheck(installed=installed, release=release, decision=decision)
+
+    def update(
+        self,
+        is_automatic: bool,
+        is_forced: bool = False,
+        list_setup_args: list[str] | None = None,
+    ) -> "subprocess.Popen[bytes] | None":
+        """Install the latest release when it is newer than what is installed here. rook-link's own
+        updates run setup in a process of its own, detached from rook-link, which setup restarts; `rook
+        update` runs it in the foreground.
+
+        Args:
+            is_automatic: whether rook-link updates on its own: then setup is detached, and a release that
+                was tried in the last few hours, or a checkout's install, is left alone
+            is_forced: install the latest release even when it is not newer, or over a checkout's install
+            list_setup_args: setup's options; this machine's own when None
+
+        Returns:
+            the detached setup, for rook-link to wait for; None when nothing was started or setup ran in
+            the foreground
+
+        Raises:
+            RookClientError: if the release cannot be read, downloaded or checked, or setup failed
+        """
+        found = self.check(is_automatic)
+        release = found.release
+        installed = found.installed or "no version"
+        if found.decision == self.UPDATE_DECISION_DISABLED:
+            self.log("automatic updates are off (auto_update is false in rook's config.json)")
+            return None
+        if release is None or (found.decision == self.UPDATE_DECISION_CHECKOUT and not is_forced):
+            self.log(f"rook here is a checkout's install ({installed}); not updating it")
+            return None
+        if found.decision == self.UPDATE_DECISION_CURRENT and not is_forced:
+            self.log(f"rook {installed} is up to date (latest {release.version})")
+            return None
+        map_state = self._read_state()
+        if (
+            is_automatic
+            and map_state.get("version") == release.version
+            and time.time() - float(map_state.get("attempted_at") or 0) < self.UPDATE_RETRY_AFTER_SECONDS
+        ):
+            self.log(f"rook {release.version} was tried at {map_state.get('attempted')} ({map_state.get('outcome')}); trying it again later")
+            return None
+        lock_handle = self.lock()
+        if lock_handle is None:
+            self.log("another update of rook is under way")
+            return None
+        work_dir = Path(tempfile.mkdtemp(prefix="rook-update-"))
+        is_handed_over = False
+        try:
+            self._record(release.version, "downloading")
+            self.log(f"updating rook {installed} to {release.version} from {release.url}")
+            bundle_dir = self._fetch(release, work_dir)
+            list_args = list_setup_args if list_setup_args is not None else self.setup_args()
+            if is_automatic:
+                process = self._launch(bundle_dir, work_dir, release.version, list_args, lock_handle)
+                is_handed_over = True
+                return process
+            self.apply(bundle_dir, release.version, list_args, is_output_logged=False)
+            return None
+        except RookClientError as err:
+            self._record(release.version, f"failed: {err.message}")
+            self.log(f"could not update rook to {release.version}: {err.message}")
+            raise
+        finally:
+            lock_handle.close()
+            if not is_handed_over:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    def apply(self, bundle_dir: Path, version: str, list_setup_args: list[str], is_output_logged: bool) -> None:
+        """Run a downloaded bundle's setup, unattended, and note how it went.
+
+        Args:
+            bundle_dir: the bundle, unpacked
+            version: the release it holds
+            list_setup_args: setup's options
+            is_output_logged: whether setup's output goes to the update log rather than this terminal
+
+        Raises:
+            RookClientError: if setup cannot run or fails
+        """
+        list_command = ["bash", str(bundle_dir / "setup.sh"), *list_setup_args]
+        self.log(f"running {shlex.join(list_command)}")
+        map_env = {key: value for key, value in os.environ.items() if key not in self.UPDATE_SETUP_ENV_DROPPED}
+        try:
+            if is_output_logged:
+                with RookPaths.update_log_file().open("ab") as log_handle:
+                    result = subprocess.run(
+                        list_command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=subprocess.STDOUT,
+                        env=map_env,
+                        cwd=str(Path.home()),
+                        check=False,
+                    )
+            else:
+                result = subprocess.run(
+                    list_command,
+                    stdin=subprocess.DEVNULL,
+                    env=map_env,
+                    cwd=str(Path.home()),
+                    check=False,
+                )
+        except OSError as err:
+            self._record(version, f"failed: {err}")
+            raise RookClientError(f"could not run rook {version}'s setup: {err}") from err
+        if result.returncode != 0:
+            self._record(version, f"failed: setup exited {result.returncode}")
+            raise RookClientError(f"rook {version}'s setup exited {result.returncode}; see {RookPaths.update_log_file()}")
+        self._record(version, "installed")
+        self.log(f"installed rook {version}")
+
+    @classmethod
+    def apply_detached(cls, bundle_dir: Path, work_dir: Path, version: str, list_setup_args: list[str], lock_fd: int) -> int:
+        """The detached process an automatic update runs in: runs the bundle's setup holding the update's
+        lock, which it was handed open, then removes the download.
+
+        Returns:
+            the process exit status
+        """
+        updater = RookUpdater()
+        try:
+            updater.apply(bundle_dir, version, list_setup_args, is_output_logged=True)
+        except RookClientError as err:
+            updater.log(err.message)
+            return 1
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            os.close(lock_fd)
+        return 0
+
+    @staticmethod
+    def lock() -> TextIO | None:
+        """Take the update's lock, which is let go when the returned file is closed.
+
+        Returns:
+            the open lock file, or None when another update holds it
+        """
+        path = RookPaths.update_lock_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return None
+        return handle
+
+    @classmethod
+    def is_under_way(cls) -> bool:
+        """Whether an update holds the lock now."""
+        handle = cls.lock()
+        if handle is None:
+            return True
+        handle.close()
+        return False
+
+    def log(self, message: str) -> None:
+        """Note what a check or an update did in the update log, keeping it short."""
+        if self._is_echoed:
+            print(message, flush=True)
+        path = RookPaths.update_log_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > self.UPDATE_LOG_MAX_BYTES:
+            path.unlink()
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{HookEventMapper.now()} {message}\n")
+
+    @classmethod
+    def next_check_in(cls) -> float:
+        """How long until the next automatic check: an hour and a few minutes, so many rooks do not ask
+        the site at once."""
+        return cls.UPDATE_CHECK_EVERY_SECONDS + random.uniform(0, cls.UPDATE_JITTER_SECONDS)
+
+    def _fetch(self, release: ToolsetRelease, work_dir: Path) -> Path:
+        """Download a release's bundle, check its sha256 and unpack it, returning the bundle's directory."""
+        archive = work_dir / f"rook-{release.version}-{release.platform}.tar.gz"
+        digest = hashlib.sha256()
+        request = urllib.request.Request(release.url, headers={"User-Agent": self.UPDATE_USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=self.UPDATE_REQUEST_TIMEOUT_SECONDS) as response:
+                with archive.open("wb") as handle:
+                    chunk = response.read(self.UPDATE_CHUNK_BYTES)
+                    while chunk:
+                        digest.update(chunk)
+                        handle.write(chunk)
+                        chunk = response.read(self.UPDATE_CHUNK_BYTES)
+        except (urllib.error.URLError, OSError) as err:
+            raise RookClientError(f"could not download {release.url}: {err}") from err
+        if digest.hexdigest() != release.sha256:
+            raise RookClientError(
+                f"the bundle from {release.url} does not match its checksum "
+                f"(expected {release.sha256}, got {digest.hexdigest()}); not installing it"
+            )
+        unpacked = work_dir / "bundle"
+        unpacked.mkdir()
+        try:
+            subprocess.run(
+                ["tar", "-xzf", str(archive), "-C", str(unpacked)],
+                capture_output=True,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as err:
+            raise RookClientError(f"could not unpack {archive.name}: {err}") from err
+        for bundle_dir in sorted(unpacked.glob("rook-*")):
+            if (bundle_dir / "setup.sh").is_file():
+                return bundle_dir
+        raise RookClientError(f"{archive.name} holds no setup")
+
+    def _launch(
+        self,
+        bundle_dir: Path,
+        work_dir: Path,
+        version: str,
+        list_setup_args: list[str],
+        lock_handle: TextIO,
+    ) -> "subprocess.Popen[bytes]":
+        """Start the bundle's setup in a session of its own, holding the update's lock, so setup restarting
+        rook-link's service does not stop it."""
+        lock_fd = lock_handle.fileno()
+        list_command = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "update",
+            "--apply", str(bundle_dir),
+            "--work", str(work_dir),
+            "--release", version,
+            "--lock-fd", str(lock_fd),
+            *list_setup_args,
+        ]
+        try:
+            with RookPaths.update_log_file().open("ab") as log_handle:
+                process = subprocess.Popen(
+                    list_command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    cwd=str(Path.home()),
+                    pass_fds=(lock_fd,),
+                    start_new_session=True,
+                )
+        except OSError as err:
+            raise RookClientError(f"could not start rook {version}'s setup: {err}") from err
+        self.log(f"started rook {version}'s setup apart from rook-link (pid {process.pid})")
+        return process
+
+    @staticmethod
+    def _read_state() -> dict[str, object]:
+        try:
+            map_state = json.loads(RookPaths.update_state_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return map_state if isinstance(map_state, dict) else {}
+
+    @staticmethod
+    def _record(version: str, outcome: str) -> None:
+        """Note the release tried and how it went."""
+        path = RookPaths.update_state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "version": version,
+            "attempted_at": time.time(),
+            "attempted": HookEventMapper.now(),
+            "outcome": outcome,
+        }) + "\n", encoding="utf-8")
+
+
+class UpdateCommands:
+    """`rook update`: install the latest rook now when it is newer, or with `--check` only say whether it
+    is."""
+
+    @staticmethod
+    def build_parser(parser: argparse.ArgumentParser) -> None:
+        """Add the update options to a parser."""
+        parser.add_argument("--check", action="store_true", help="only say what is installed and what is latest")
+        parser.add_argument("--force", action="store_true", help="install the latest release even when it is not newer")
+        parser.add_argument("--name", help="the name this machine's agents go by; the one set up before otherwise")
+        parser.add_argument("--no-service", action="store_true", help="do not start rook-link as a user service")
+        parser.add_argument("--apply", help=argparse.SUPPRESS)
+        parser.add_argument("--work", help=argparse.SUPPRESS)
+        parser.add_argument("--release", help=argparse.SUPPRESS)
+        parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
+
+    @classmethod
+    def run(cls, args: argparse.Namespace) -> int:
+        """Check for a newer rook and install it, or only report.
+
+        Returns:
+            the process exit status
+        """
+        list_setup_args = cls._setup_args(args)
+        if args.apply:
+            return RookUpdater.apply_detached(
+                bundle_dir=Path(args.apply),
+                work_dir=Path(args.work),
+                version=str(args.release),
+                list_setup_args=list_setup_args,
+                lock_fd=int(args.lock_fd),
+            )
+        if args.check:
+            return cls._report()
+        try:
+            RookUpdater(is_echoed=True).update(
+                is_automatic=False,
+                is_forced=args.force,
+                list_setup_args=list_setup_args,
+            )
+        except RookClientError as err:
+            sys.stderr.write(f"rook: {err.message}\n")
+            return 1
+        return 0
+
+    @staticmethod
+    def _setup_args(args: argparse.Namespace) -> list[str]:
+        """This machine's setup options, with those given on the command line in their place."""
+        list_args = ["--name", args.name or RookConfig.name()]
+        if args.no_service or not RookConfig.runs_as_service():
+            list_args.append("--no-service")
+        return list_args
+
+    @staticmethod
+    def _report() -> int:
+        try:
+            found = RookUpdater.check(is_automatic=False)
+        except RookClientError as err:
+            sys.stderr.write(f"rook: {err.message}\n")
+            return 1
+        print(f"installed: {found.installed or 'no version recorded'}")
+        if found.release is not None:
+            print(f"latest:    {found.release.version} ({found.release.platform}, from {RookUpdater.site()})")
+        print(f"automatic updates: {'on' if RookConfig.auto_updates() else 'off'}")
+        if found.decision == RookUpdater.UPDATE_DECISION_NEWER:
+            print("a newer rook is out; rook update installs it")
+        elif found.decision == RookUpdater.UPDATE_DECISION_CHECKOUT:
+            print("rook here was installed from a checkout, which is not updated; rook update --force installs the release over it")
+        else:
+            print("rook is up to date")
+        return 0
 
 
 class RookClient:
@@ -3178,6 +3787,7 @@ def main(list_argv: list[str] | None = None) -> int:
     InboxCommands.build_parser(commands.add_parser("inbox"))
     HostCommands.build_parser(commands.add_parser("host"))
     GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's playbook runs"))
+    UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook when it is newer"))
     args = parser.parse_args(list_argv)
     if args.command == "event":
         if args.event_command == "hook":
@@ -3194,6 +3804,8 @@ def main(list_argv: list[str] | None = None) -> int:
                 return 1
             return 0
         return RookClient.flush()
+    if args.command == "update":
+        return UpdateCommands.run(args)
     if args.command == "host":
         try:
             return HostCommands.run(args)
