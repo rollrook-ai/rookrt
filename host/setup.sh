@@ -487,8 +487,9 @@ if _rook_install_or_fail bin/runa-rt "$ROOK_BIN" "runa-rt"; then
   ln -sf runa-rt "$HOME/.local/bin/rook"
   info "Installed the runa-rt command to $ROOK_BIN, and rook as another name for it"
 fi
-# rookrt, rookcc and rook-gdb are runa-rt, runa-cc and runa-gdb now; an older install's copies go.
-rm -f "$HOME/.local/bin/rookrt" "$HOME/.local/bin/rookcc" "$HOME/.local/bin/rook-gdb"
+# rookrt, rookcc, rook-gdb and rook-playbook are runa-rt, runa-cc, runa-gdb and rook-cookbook now; an older
+# install's copies go.
+rm -f "$HOME/.local/bin/rookrt" "$HOME/.local/bin/rookcc" "$HOME/.local/bin/rook-gdb" "$HOME/.local/bin/rook-playbook"
 rm -rf "$HOME/.local/lib/rookrt"
 
 # ─── 5. install the Runa runtime ──────────────────────────────────
