@@ -2,7 +2,7 @@
 # rook's installer, served as https://rollrook.com/install.sh:
 #   curl -fsSL https://rollrook.com/install.sh | bash
 #   curl -fsSL https://rollrook.com/install.sh | bash -s -- --name studio
-# It downloads the latest rook bundle for this machine (rookrt, rook-gdb, rookcc and rook's host tools),
+# It downloads the latest rook bundle for this machine (runa-rt, runa-gdb, runa-cc and rook's host tools),
 # checks it against the site's checksum and runs the setup inside it, handing on every option.
 set -euo pipefail
 

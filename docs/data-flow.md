@@ -1,6 +1,6 @@
 # Data flow: context, fork and diff
 
-Because a run is its event log, everything it knew and did at any point can be read back: what each frame's variables held, what the agent had been told, what it answered and why, what each command printed. From any point a run can be forked with a different judgement and carried on, and two runs can be laid side by side to see where they parted and what came of it. The types are in `crates/rookrt-core/src/dataflow.rs`, `fork.rs` and `diff.rs`.
+Because a run is its event log, everything it knew and did at any point can be read back: what each frame's variables held, what the agent had been told, what it answered and why, what each command printed. From any point a run can be forked with a different judgement and carried on, and two runs can be laid side by side to see where they parted and what came of it. The types are in `crates/runa-rt-core/src/dataflow.rs`, `fork.rs` and `diff.rs`.
 
 ## Points
 
@@ -16,7 +16,7 @@ A point names a place in a run's history:
 
 ## Context
 
-`rookrt context --run R [--seq N | --at F:PC#HIT]`, or `DataFlow::context_at`, gives:
+`runa-rt context --run R [--seq N | --at F:PC#HIT]`, or `DataFlow::context_at`, gives:
 
 | Field | Holds |
 |---|---|
@@ -32,19 +32,19 @@ A point names a place in a run's history:
 
 ## Fork
 
-`rookrt fork --run R --seq N (--answer JSON [--why W] | --set NAME=VALUE [--job J]) [--session S] [--run-id ID]`, or `DataFlow::fork`, makes a new run of the same program that is where the parent was at the point, changes one thing, and goes on.
+`runa-rt fork --run R --seq N (--answer JSON [--why W] | --set NAME=VALUE [--job J]) [--session S] [--run-id ID]`, or `DataFlow::fork`, makes a new run of the same program that is where the parent was at the point, changes one thing, and goes on.
 
 * **Another answer.** Event N must be an `answer` input, or a debugger `answer`. The fork is fed every input of the parent before it, then given the new answer in its place, with `by: fork` and the reason given. Like the parent there, it then waits for the agent to end its turn, and from then on goes its own way: the next step it hands is the one the new answer leads to. A debugger answer given at a stop before the question was put to the agent (see [debugger.md](debugger.md)) has no turn to wait for: the fork, stopped there as the parent was, takes the new answer and goes on as `continue` would, handing back its next step (or stopping at the next breakpoint the parent had set).
 * **Another variable.** The fork is fed the parent's inputs up to the one during which event N was written, and stops just after N (`paused`, reason `fork`), mid-turn if that is where N is. The variable is set in the innermost frame of the thread (the session's agent's, or the job's with `--job`), as the debugger's `set` does, and the run is moved on as `continue` would move it, handing back its next step (`instruction`).
 * **Nothing.** As for a variable, with no change: a copy of the run up to N.
 
-While being fed, the fork's commands get the results the parent's log recorded; once it goes its own way, commands run for real. The fork's own log is complete on its own: its `start` input carries `fork` (`parent_run`, `parent_seq`, `pause_at`, `change`), its run id and its session; then come the copied inputs and the change. Replaying it gives the fork back, like any run. A fork given `--session` becomes the run that session's hooks drive; without one it is driven with `--run`, and its questions name the run (`rookrt answer --run ID …`).
+While being fed, the fork's commands get the results the parent's log recorded; once it goes its own way, commands run for real. The fork's own log is complete on its own: its `start` input carries `fork` (`parent_run`, `parent_seq`, `pause_at`, `change`), its run id and its session; then come the copied inputs and the change. Replaying it gives the fork back, like any run. A fork given `--session` becomes the run that session's hooks drive; without one it is driven with `--run`, and its questions name the run (`runa-rt answer --run ID …`).
 
 Because the fork's events carry the same numbers as the parent's up to the point, `context` and `diff` line the two up event by event.
 
 ## Diff
 
-`rookrt diff RUN_A RUN_B`, or `RunDiff::between`, compares two runs' data flow. Events are compared by what they record and where (thread, frame, function, instruction), not by their numbers or times; the `start` inputs are not compared, since a fork's names its parent, and `told` events are compared by kind and the program's text, not by the prompts around it, which name each run's own session.
+`runa-rt diff RUN_A RUN_B`, or `RunDiff::between`, compares two runs' data flow. Events are compared by what they record and where (thread, frame, function, instruction), not by their numbers or times; the `start` inputs are not compared, since a fork's names its parent, and `told` events are compared by kind and the program's text, not by the prompts around it, which name each run's own session.
 
 | Field | Holds |
 |---|---|
@@ -59,7 +59,7 @@ Because the fork's events carry the same numbers as the parent's up to the point
 
 ## The agent's context and memory
 
-`rookrt agent-context (--run R | --session S) [--seq N | --at F:PC#HIT] [--job J] [--limit N]`, the debug protocol's `agentContext` request, or `DataFlow::agent_context`, gives what the agent itself worked from at a point: its conversation as its harness's transcript had it then, and the memory files and skills its harness loads for the project. The types are in `crates/rookrt-core/src/agent.rs`, `transcript.rs` and `memory.rs`. The transcript, the working directory and the config folder come from the record the hooks keep ([hooks.md](hooks.md#the-agents-record)); a job's subagent is found through the job's `agent_id`, and a job run in its agent's own turn (Codex) reads the session's transcript. To ask the agent rather than read it, `agentAsk` asks a copy of it ([debugger.md](debugger.md#asking-a-copy-of-the-agent)).
+`runa-rt agent-context (--run R | --session S) [--seq N | --at F:PC#HIT] [--job J] [--limit N]`, the debug protocol's `agentContext` request, or `DataFlow::agent_context`, gives what the agent itself worked from at a point: its conversation as its harness's transcript had it then, and the memory files and skills its harness loads for the project. The types are in `crates/runa-rt-core/src/agent.rs`, `transcript.rs` and `memory.rs`. The transcript, the working directory and the config folder come from the record the hooks keep ([hooks.md](hooks.md#the-agents-record)); a job's subagent is found through the job's `agent_id`, and a job run in its agent's own turn (Codex) reads the session's transcript. To ask the agent rather than read it, `agentAsk` asks a copy of it ([debugger.md](debugger.md#asking-a-copy-of-the-agent)).
 
 | Field | Holds |
 |---|---|
@@ -85,7 +85,7 @@ An entry's `role` is one of these:
 | `system` | a meta user message (a Stop hook's feedback among them), a hook's added context, a system line with content, the mark of a compaction (`compact_boundary`) | a developer message, Codex's own context |
 | `summary` | a compaction's summary (`isCompactSummary`), a `summary` line | a `compacted` line |
 
-`tool` names the tool of a call and of its result. A call's `text` is its input in short: its `command` (or `cmd`, a `bash -lc` wrapper taken off) for a shell, its `file_path` (or `notebook_path`, `path`) for an edit or a read, else its input as compact JSON. `fromProgram` marks a `user` or `system` entry that holds a prompt rookrt handed the agent, or the program's text of one: a `told` event's `prompt` or `text`. `isCompactedAway` marks the entries before the last compaction before the point, no longer in the window as themselves.
+`tool` names the tool of a call and of its result. A call's `text` is its input in short: its `command` (or `cmd`, a `bash -lc` wrapper taken off) for a shell, its `file_path` (or `notebook_path`, `path`) for an edit or a read, else its input as compact JSON. `fromProgram` marks a `user` or `system` entry that holds a prompt runa-rt handed the agent, or the program's text of one: a `told` event's `prompt` or `text`. `isCompactedAway` marks the entries before the last compaction before the point, no longer in the window as themselves.
 
 The body stays under 200,000 characters, as roost relays at most 256 Ki: each entry's text is cut to 4,000 characters and each memory file's to 16,000, the memory files together to 96,000, the skills' descriptions to 300 and at most 200 skills are given; then entries are taken newest first while they fit, at most `limit` (200 by default, 1000 at most). `isTruncated` marks a cut text.
 
@@ -107,4 +107,4 @@ In the debug protocol each frame's scopes also hold `Agent`, after `Run`: `model
 
 ## For the site
 
-The same material, for readers of the Runa docs: a run keeps a trace from which `rook-gdb` (and the app) can show the context at any step: the variables, every step the agent was told, every judgement with its reason and every command's output; and a run can be forked at a judgement, answered the other way, and compared with the original, to see what that judgement decided.
+The same material, for readers of the Runa docs: a run keeps a trace from which `runa-gdb` (and the app) can show the context at any step: the variables, every step the agent was told, every judgement with its reason and every command's output; and a run can be forked at a judgement, answered the other way, and compared with the original, to see what that judgement decided.

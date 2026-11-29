@@ -414,7 +414,7 @@ class AgentCommandsTest(QueueAndSendTest):
         map_all = {row["id"]: row for row in json.loads(self.run_client(["agent", "status", "--all", "--json"]))}
         self.assertEqual(map_all["busy"]["state"], "dismissed")
 
-    def test_rook_gdb_carries_a_command_to_the_rook_and_shows_what_it_answers(self) -> None:
+    def test_runa_gdb_carries_a_command_to_the_rook_and_shows_what_it_answers(self) -> None:
         self.start_agent("debugged", "idle", "2026-11-23T01:00:00.000+00:00")
         self.report([{"actor": {"kind": "agent", "id": "debugged"}, "verb": "caw", "detail": {"playbook": "pb", "mode": "debug", "kind": "paused", "line": 3}}])
 
@@ -608,12 +608,12 @@ class AgentCommandsTest(QueueAndSendTest):
 
 
 
-FAKE_ROOKRT = r"""#!/usr/bin/env python3
+FAKE_RUNA_RT = r"""#!/usr/bin/env python3
 import json, os, sys
-with open(os.environ["FAKE_ROOKRT_LOG"], "a") as log:
+with open(os.environ["FAKE_RUNA_RT_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\n")
-if sys.argv[1:3] == ["run", "start"] and os.environ.get("FAKE_ROOKRT_REFUSE"):
-    sys.stderr.write("rookrt: " + os.environ["FAKE_ROOKRT_REFUSE"] + "\n")
+if sys.argv[1:3] == ["run", "start"] and os.environ.get("FAKE_RUNA_RT_REFUSE"):
+    sys.stderr.write("runa-rt: " + os.environ["FAKE_RUNA_RT_REFUSE"] + "\n")
     sys.exit(1)
 elif sys.argv[1:3] == ["run", "start"]:
     print(json.dumps({"run": "r1", "session": sys.argv[sys.argv.index("--session") + 1]}))
@@ -626,14 +626,14 @@ elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
 elif sys.argv[1] == "debug-request":
     request = json.loads(sys.argv[sys.argv.index("--json") + 1])
     if request["command"] == "bogus":
-        sys.stderr.write("rookrt: no such request: bogus\n")
+        sys.stderr.write("runa-rt: no such request: bogus\n")
         sys.exit(1)
     if request["command"] == "agentAsk":
         import time
-        while not os.path.exists(os.environ["FAKE_ROOKRT_ASK_RELEASE"]):
+        while not os.path.exists(os.environ["FAKE_RUNA_RT_ASK_RELEASE"]):
             time.sleep(0.01)
         if request["arguments"].get("question") == "crash":
-            sys.stderr.write("rookrt: the store failed\n")
+            sys.stderr.write("runa-rt: the store failed\n")
             sys.exit(1)
         print(json.dumps({"response": {"seq": 1, "type": "response", "request_seq": request["seq"], "success": True,
             "command": "agentAsk", "body": {"answer": "I was never told.", "fork": "fork-1", "harness": "claude"}},
@@ -648,19 +648,19 @@ elif sys.argv[1] == "debug":
 """
 
 
-class FakeRookrtTest(RookHomeTest):
-    """rook-client against a stand-in rookrt that logs how it was called and answers as rookrt does."""
+class FakeRunaRtTest(RookHomeTest):
+    """rook-client against a stand-in runa-rt that logs how it was called and answers as runa-rt does."""
 
     def setUp(self) -> None:
         super().setUp()
-        binary = self.home / "rookrt"
-        binary.write_text(FAKE_ROOKRT)
+        binary = self.home / "runa-rt"
+        binary.write_text(FAKE_RUNA_RT)
         binary.chmod(0o755)
-        self.calls = self.home / "rookrt-calls.jsonl"
-        patcher = mock.patch.dict(os.environ, {"ROOKRT_BIN": str(binary), "FAKE_ROOKRT_LOG": str(self.calls)})
+        self.calls = self.home / "runa-rt-calls.jsonl"
+        patcher = mock.patch.dict(os.environ, {"RUNA_RT_BIN": str(binary), "FAKE_RUNA_RT_LOG": str(self.calls)})
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name in ("ROOKRT_MODE", "ROOK_CAW_MODE"):
+        for name in ("RUNA_RT_MODE", "ROOK_CAW_MODE"):
             os.environ.pop(name, None)
 
     def list_calls(self) -> list[dict[str, object]]:
@@ -669,8 +669,8 @@ class FakeRookrtTest(RookHomeTest):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
 
-class PlaybookRunTest(FakeRookrtTest):
-    """The session's hooks going to the rookrt run its pane's playbook drives."""
+class PlaybookRunTest(FakeRunaRtTest):
+    """The session's hooks going to the runa-rt run its pane's playbook drives."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -698,7 +698,7 @@ class PlaybookRunTest(FakeRookrtTest):
     def write_playbook(self, playbook_id: str) -> None:
         resolved = rook_client.PlaybookRun.playbooks_dir() / f"{playbook_id}.json"
         resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved.write_text(json.dumps({"id": playbook_id, "source": "...", "rookbin": {"format": "rookbin", "id": playbook_id}}))
+        resolved.write_text(json.dumps({"id": playbook_id, "source": "...", "runa_bin": {"format": "runa-bin", "id": playbook_id}}))
 
     def hook(self, map_payload: dict[str, object]) -> str:
         stdout = io.StringIO()
@@ -722,7 +722,7 @@ class PlaybookRunTest(FakeRookrtTest):
         self.assertEqual(start[start.index("--mode") + 1], "use")
         self.assertEqual(start[start.index("--playbook") + 1], "pb")
         program = Path(start[start.index("--program") + 1])
-        self.assertEqual(json.loads(program.read_text()), {"format": "rookbin", "id": "pb"})
+        self.assertEqual(json.loads(program.read_text()), {"format": "runa-bin", "id": "pb"})
         self.assertEqual(json.loads(list_calls[2]["stdin"])["hook_event_name"], "Stop")
 
     def test_the_held_messages_and_the_step_go_in_one_reason(self) -> None:
@@ -732,7 +732,7 @@ class PlaybookRunTest(FakeRookrtTest):
         self.assertIn("Step one.", output["reason"])
 
     def test_a_new_playbook_in_the_pane_starts_a_new_run_in_the_same_mode(self) -> None:
-        with mock.patch.dict(os.environ, {"ROOKRT_MODE": "debug"}):
+        with mock.patch.dict(os.environ, {"RUNA_RT_MODE": "debug"}):
             self.hook({"hook_event_name": "Stop"})
         self.write_playbook("other")
         self.pane_playbook = "other"
@@ -761,7 +761,7 @@ class PlaybookRunTest(FakeRookrtTest):
         self.assertEqual(json.loads(start[start.index("--args") + 1]), {"version": "2.4"})
 
     def test_a_run_that_will_not_start_is_shown_to_the_user_as_a_turn_starts(self) -> None:
-        with mock.patch.dict(os.environ, {"FAKE_ROOKRT_REFUSE": "task release takes version; give it a value"}):
+        with mock.patch.dict(os.environ, {"FAKE_RUNA_RT_REFUSE": "task release takes version; give it a value"}):
             self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
             output = json.loads(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))
         self.assertIn("task release takes version; give it a value", output["systemMessage"])

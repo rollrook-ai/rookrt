@@ -982,7 +982,7 @@ class CawSession:
 
     SESSION_PANE_OPTION = "@rook-playbook-pane"
     SESSION_NO_PLAYBOOK = "-"
-    """Set to `debug` in a session rook-gdb starts, whose program runs under the debugger."""
+    """Set to `debug` in a session runa-gdb starts, whose program runs under the debugger."""
     SESSION_MODE_ENV = "ROOK_CAW_MODE"
 
     @classmethod
@@ -1042,7 +1042,7 @@ class CawSession:
 
 
 class CawDebugger:
-    """rook-gdb's commands on a session's run: where it is and how it got there, breakpoints, stepping and
+    """runa-gdb's commands on a session's run: where it is and how it got there, breakpoints, stepping and
     going on, and setting a variable or answering a question in the agent's place. Each returns what the
     user, or Raven, is shown; going on returns the step to hand the agent, which rook-link types into its
     pane, as an agent stopped at a breakpoint is waiting for no one."""
@@ -1071,7 +1071,7 @@ class CawDebugger:
             raise CawError(f"no such debugger command: {command}")
         map_state = run.map_state
         if command != "inspect" and map_state["mode"] != CawRun.RUN_MODE_DEBUG:
-            raise CawError("this session's program runs in use mode; start one under rook-gdb to debug it")
+            raise CawError("this session's program runs in use mode; start one under runa-gdb to debug it")
         instruction = ""
         if command in ("break", "clear"):
             line = cls._line(list_args)

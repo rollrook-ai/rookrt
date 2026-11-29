@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 class RookCawShim:
-    """`rook-caw`, kept for the prompts that still name it: a run rook-caw started before rook moved to rookrt
-    finishes under rook-caw; anything else goes to rookrt, `answer`, `status` and `debug` as rook-caw took them."""
+    """`rook-caw`, kept for the prompts that still name it: a run rook-caw started before rook moved to runa-rt
+    finishes under rook-caw; anything else goes to runa-rt, `answer`, `status` and `debug` as rook-caw took them."""
 
     SHIM_COMMANDS = frozenset({"answer", "status", "debug"})
 
@@ -26,9 +26,9 @@ class RookCawShim:
 
     @classmethod
     def main(cls, list_argv: list[str]) -> int:
-        """Hand the command to rook-caw's engine or to rookrt."""
+        """Hand the command to rook-caw's engine or to runa-rt."""
         if not list_argv or list_argv[0] not in cls.SHIM_COMMANDS:
-            sys.stderr.write("usage: rook-caw answer|status|debug ...; rook-caw is now rookrt (rookrt --help)\n")
+            sys.stderr.write("usage: rook-caw answer|status|debug ...; rook-caw is now runa-rt (runa-rt --help)\n")
             return 2
         rook_client = cls.rook_client()
         command, list_rest = list_argv[0], list_argv[1:]
@@ -42,7 +42,7 @@ class RookCawShim:
             return rook_client.LegacyCawRun.module().main(list_argv)
         binary = rook_client.RookRuntime.binary()
         if binary is None:
-            sys.stderr.write("rook-caw: rookrt is not installed; run rook's setup.sh again\n")
+            sys.stderr.write("rook-caw: runa-rt is not installed; run rook's setup.sh again\n")
             return 1
         if command == "debug":
             list_args = ["debug", "--session", session_id, *list_rest[1:]]

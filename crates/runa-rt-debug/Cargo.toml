@@ -1,0 +1,20 @@
+[package]
+name = "runa-rt-debug"
+description = "The Runa debug protocol, shaped like the Debug Adapter Protocol, and runa-rt's server for it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+runa-bin.workspace = true
+runa-rt-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+runa-cc.workspace = true
+
+[lints]
+workspace = true

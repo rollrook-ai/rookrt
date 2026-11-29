@@ -1,0 +1,59 @@
+//! runa-rt-core, the Runa runtime's core: an interpreter over runa-bin that runs a playbook's
+//! program between a code agent's turns. Every run is an append-only event log: its inputs (hooks,
+//! answers, debugger commands) and every effect they had, from which the run's state, and the
+//! context at any point of it, can be rebuilt; a run can be forked at a point with a different
+//! answer or variable, and two runs compared; and the agent's own context window and memory at a
+//! point read from its harness's transcript and files, or a copy of the agent asked about them.
+
+mod agent;
+mod ask;
+mod dataflow;
+mod debug;
+mod diff;
+mod error;
+mod eval;
+mod event;
+mod exec;
+mod fork;
+mod glob;
+mod machine;
+mod memory;
+mod prompt;
+mod replay;
+mod shell;
+mod state;
+mod store;
+mod transcript;
+mod value;
+mod view;
+
+pub use agent::{AgentContext, AgentHarness, AgentQuery, AgentRecord};
+pub use ask::{AgentAnswer, AgentAsk, AskError};
+pub use dataflow::{
+    AnswerRecord, CommandRecord, Context, DataFlow, FlowError, NoteRecord, Point, Sequenced,
+    ToldRecord,
+};
+pub use debug::{
+    BreakTarget, Breakpoint, DebugCommand, DebugState, PauseReason, PausedAt, StepMode, StopPoint,
+};
+pub use diff::{Divergence, RunDiff, Sides, VariableDiff};
+pub use error::RunError;
+pub use event::{
+    Event, EventBody, ForkChange, ForkOrigin, Input, Location, ShResult, SubagentTurn, ToldKind,
+    WrittenBy,
+};
+pub use fork::{ForkRequest, Forked};
+pub use glob::Glob;
+pub use machine::{Env, Machine, Reply};
+pub use memory::{AgentMemory, MemoryFile, SkillInfo};
+pub use replay::{Replay, ReplayError};
+pub use shell::{RecordedShell, ScriptedShell, Shell, SystemShell};
+pub use state::{
+    AnswerValue, AnsweredBy, Caller, EndHow, EndStage, Ending, Frame, GivenAnswer, Job, JobStatus,
+    KeptDefer, Mode, Pending, Place, QueuedHandler, RunArgument, RunOptions, RunState, RunStatus,
+    SlotValue, Thread,
+};
+pub use store::{OpenRun, RunStore, StoreError};
+pub use transcript::{AgentEntry, EntryRole, Transcript};
+pub use value::{JobView, Value};
+pub use view::{FrameView, Inspection, ThreadView};

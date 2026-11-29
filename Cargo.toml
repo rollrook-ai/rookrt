@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rookrt-core",
-    "crates/rookrt-debug",
-    "crates/rookrt",
+    "crates/runa-rt-core",
+    "crates/runa-rt-debug",
+    "crates/runa-rt",
 ]
 
 [workspace.package]
@@ -13,10 +13,10 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
-rookbin = { git = "https://github.com/rollrook-ai/rookcc.git", rev = "0ea0141" }
-rookcc = { git = "https://github.com/rollrook-ai/rookcc.git", rev = "0ea0141", default-features = false }
-rookrt-core = { path = "crates/rookrt-core" }
-rookrt-debug = { path = "crates/rookrt-debug" }
+runa-bin = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "8b07dc5" }
+runa-cc = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "8b07dc5", default-features = false }
+runa-rt-core = { path = "crates/runa-rt-core" }
+runa-rt-debug = { path = "crates/runa-rt-debug" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

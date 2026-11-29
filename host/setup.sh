@@ -25,8 +25,8 @@ warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
 err()   { echo -e "${RED}[✗]${NC} $*"; }
 
 # ─── fetch a file from this repo's raw API (avoids CDN cache) ────────
-ROOK_REPO_API="https://api.github.com/repos/rollrook-ai/rookrt/contents/host"
-# rollrook-ai/rookrt is private: a file is fetched with GITHUB_TOKEN, else the token of a signed-in gh.
+ROOK_REPO_API="https://api.github.com/repos/rollrook-ai/runa-rt/contents/host"
+# rollrook-ai/runa-rt is private: a file is fetched with GITHUB_TOKEN, else the token of a signed-in gh.
 ROOK_GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}"
 ROOK_AUTH_HEADER=()
 [ -n "$ROOK_GITHUB_TOKEN" ] && ROOK_AUTH_HEADER=(-H "Authorization: Bearer $ROOK_GITHUB_TOKEN")
@@ -98,7 +98,7 @@ if [ -n "$ROOK_SCRIPT_DIR" ] && [ -f "$ROOK_SCRIPT_DIR/VERSION" ]; then
 elif [ -n "$ROOK_SCRIPT_DIR" ] && git -C "$ROOK_SCRIPT_DIR" rev-parse --short HEAD >/dev/null 2>&1; then
   ROOK_BUILT_FROM="commit: $(git -C "$ROOK_SCRIPT_DIR" rev-parse --short HEAD)"
 else
-  ROOK_BUILT_FROM="commit: $(curl -fsSL https://api.github.com/repos/rollrook-ai/rookrt/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7 || true)"
+  ROOK_BUILT_FROM="commit: $(curl -fsSL https://api.github.com/repos/rollrook-ai/runa-rt/commits/main 2>/dev/null | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-7 || true)"
 fi
 
 echo ""
@@ -450,7 +450,7 @@ if _rook_install_or_fail bin/rook-client "$HOME/.local/bin/rook-client" "rook-cl
   info "Installed rook-client"
 fi
 
-# rook-caw is a shim for prompts that still name it; rook-caw-legacy finishes the runs it started before rookrt.
+# rook-caw is a shim for prompts that still name it; rook-caw-legacy finishes the runs it started before runa-rt.
 for ROOK_CAW_TOOL in rook-caw rook-caw-legacy; do
   if _rook_install_or_fail "bin/$ROOK_CAW_TOOL" "$HOME/.local/bin/$ROOK_CAW_TOOL" "$ROOK_CAW_TOOL"; then
     chmod +x "$HOME/.local/bin/$ROOK_CAW_TOOL"
@@ -475,18 +475,21 @@ if mkdir -p "$ROOK_TEAM_SKILL_DIR" \
   info "Installed the rook-team skill into $ROOK_TEAM_SKILL_DIR"
 fi
 
-# ─── 4. install the rookrt command ─────────────────────────────────
+# ─── 4. install the runa-rt command ─────────────────────────────────
 echo ""
-echo "── rookrt command ────────────────────────────"
+echo "── runa-rt command ────────────────────────────"
 
-# rookrt is rook's command line; `rook` stays a name for it for a while.
-ROOK_BIN="$HOME/.local/bin/rookrt"
+# runa-rt is rook's command line; `rook` stays a name for it for a while.
+ROOK_BIN="$HOME/.local/bin/runa-rt"
 
-if _rook_install_or_fail bin/rookrt "$ROOK_BIN" "rookrt"; then
+if _rook_install_or_fail bin/runa-rt "$ROOK_BIN" "runa-rt"; then
   chmod +x "$ROOK_BIN"
-  ln -sf rookrt "$HOME/.local/bin/rook"
-  info "Installed the rookrt command to $ROOK_BIN, and rook as another name for it"
+  ln -sf runa-rt "$HOME/.local/bin/rook"
+  info "Installed the runa-rt command to $ROOK_BIN, and rook as another name for it"
 fi
+# rookrt, rookcc and rook-gdb are runa-rt, runa-cc and runa-gdb now; an older install's copies go.
+rm -f "$HOME/.local/bin/rookrt" "$HOME/.local/bin/rookcc" "$HOME/.local/bin/rook-gdb"
+rm -rf "$HOME/.local/lib/rookrt"
 
 # ─── 5. install the Runa runtime ──────────────────────────────────
 echo ""
@@ -494,8 +497,8 @@ echo "── Runa runtime ──────────────────
 
 # rook's binaries, the runtime, the debugger and the compiler, come from the same sources, in order: an
 # executable named by an environment variable; the bundle this setup came in, from rollrook.com/install.sh;
-# a checkout built with cargo, so it matches these scripts (this one for the runtime, rook-gdb's and
-# rookcc's beside it); or cargo install --git.
+# a checkout built with cargo, so it matches these scripts (this one for the runtime, runa-gdb's and
+# runa-cc's beside it); or cargo install --git.
 
 rook_binary_install() {
   # rook_binary_install <name> <repo> <dest> <given executable or empty> <checkout or empty>
@@ -533,65 +536,65 @@ rook_binary_install() {
   return 1
 }
 
-# The runtime lives out of PATH: `rookrt` on PATH is the command above, which hands it its own subcommands.
-ROOKRT_REPO="rollrook-ai/rookrt"
-ROOKRT_DEST="$HOME/.local/lib/rookrt/rookrt"
-ROOKRT_CHECKOUT=""
-[ -n "$ROOK_SCRIPT_DIR" ] && ROOKRT_CHECKOUT="$ROOK_SCRIPT_DIR/.."
+# The runtime lives out of PATH: `runa-rt` on PATH is the command above, which hands it its own subcommands.
+RUNA_RT_REPO="rollrook-ai/runa-rt"
+RUNA_RT_DEST="$HOME/.local/lib/runa-rt/runa-rt"
+RUNA_RT_CHECKOUT=""
+[ -n "$ROOK_SCRIPT_DIR" ] && RUNA_RT_CHECKOUT="$ROOK_SCRIPT_DIR/.."
 
-if rook_binary_install rookrt "$ROOKRT_REPO" "$ROOKRT_DEST" "${ROOKRT_BIN:-}" "$ROOKRT_CHECKOUT"; then
-  info "Installed the Runa runtime to $ROOKRT_DEST, from $ROOK_BINARY_FROM ($("$ROOKRT_DEST" --version 2>/dev/null || echo "version unknown"))"
-elif [ -x "$ROOKRT_DEST" ]; then
-  warn "Could not fetch a newer Runa runtime; keeping $ROOKRT_DEST ($("$ROOKRT_DEST" --version 2>/dev/null))"
+if rook_binary_install runa-rt "$RUNA_RT_REPO" "$RUNA_RT_DEST" "${RUNA_RT_BIN:-}" "$RUNA_RT_CHECKOUT"; then
+  info "Installed the Runa runtime to $RUNA_RT_DEST, from $ROOK_BINARY_FROM ($("$RUNA_RT_DEST" --version 2>/dev/null || echo "version unknown"))"
+elif [ -x "$RUNA_RT_DEST" ]; then
+  warn "Could not fetch a newer Runa runtime; keeping $RUNA_RT_DEST ($("$RUNA_RT_DEST" --version 2>/dev/null))"
 else
   warn "Could not install the Runa runtime: playbook programs will not run on this machine until it is."
   warn "Install rook with curl -fsSL https://rollrook.com/install.sh | bash, or build it yourself and run"
-  warn "setup with ROOKRT_BIN=/path/to/rookrt."
+  warn "setup with RUNA_RT_BIN=/path/to/runa-rt."
 fi
 
-# ─── 6. install rook-gdb ──────────────────────────────────────────
+# ─── 6. install runa-gdb ──────────────────────────────────────────
 echo ""
-echo "── rook-gdb ──────────────────────────────────"
+echo "── runa-gdb ──────────────────────────────────"
 
-# rook-gdb, the Runa debugger, from rollrook-ai/rook-gdb; a checkout of it beside this one is built.
-ROOK_GDB_REPO="rollrook-ai/rook-gdb"
-ROOK_GDB_DEST="$HOME/.local/bin/rook-gdb"
-ROOK_GDB_CHECKOUT=""
-[ -n "$ROOK_SCRIPT_DIR" ] && [ -d "$ROOK_SCRIPT_DIR/../../rook-gdb" ] && ROOK_GDB_CHECKOUT="$ROOK_SCRIPT_DIR/../../rook-gdb"
+# runa-gdb, the Runa debugger, from rollrook-ai/runa-gdb; a checkout of it beside this one is built.
+RUNA_GDB_REPO="rollrook-ai/runa-gdb"
+RUNA_GDB_DEST="$HOME/.local/bin/runa-gdb"
+RUNA_GDB_CHECKOUT=""
+[ -n "$ROOK_SCRIPT_DIR" ] && [ -d "$ROOK_SCRIPT_DIR/../../runa-gdb" ] && RUNA_GDB_CHECKOUT="$ROOK_SCRIPT_DIR/../../runa-gdb"
 
-if rook_binary_install rook-gdb "$ROOK_GDB_REPO" "$ROOK_GDB_DEST" "${ROOK_GDB_BIN:-}" "$ROOK_GDB_CHECKOUT"; then
-  info "Installed rook-gdb to $ROOK_GDB_DEST, from $ROOK_BINARY_FROM ($("$ROOK_GDB_DEST" --version 2>/dev/null || echo "version unknown"))"
-elif [ -x "$ROOK_GDB_DEST" ] && "$ROOK_GDB_DEST" --version >/dev/null 2>&1; then
-  warn "Could not fetch a newer rook-gdb; keeping $ROOK_GDB_DEST"
+if rook_binary_install runa-gdb "$RUNA_GDB_REPO" "$RUNA_GDB_DEST" "${RUNA_GDB_BIN:-}" "$RUNA_GDB_CHECKOUT"; then
+  info "Installed runa-gdb to $RUNA_GDB_DEST, from $ROOK_BINARY_FROM ($("$RUNA_GDB_DEST" --version 2>/dev/null || echo "version unknown"))"
+elif [ -x "$RUNA_GDB_DEST" ] && "$RUNA_GDB_DEST" --version >/dev/null 2>&1; then
+  warn "Could not fetch a newer runa-gdb; keeping $RUNA_GDB_DEST"
 else
-  # The shell rook-gdb of older installs only called rook-client gdb, which stays the fallback.
-  rm -f "$ROOK_GDB_DEST"
-  warn "Could not install rook-gdb (install rook with curl -fsSL https://rollrook.com/install.sh | bash, or run"
-  warn "setup with ROOK_GDB_BIN=/path/to/rook-gdb); until then, rook-client gdb debugs through roost."
+  # A runa-gdb that does not run is removed: rook-client gdb is the fallback.
+  rm -f "$RUNA_GDB_DEST"
+  warn "Could not install runa-gdb (install rook with curl -fsSL https://rollrook.com/install.sh | bash, or run"
+  warn "setup with RUNA_GDB_BIN=/path/to/runa-gdb); until then, rook-client gdb debugs through roost."
 fi
 
-# ─── rookcc ───────────────────────────────────────────────────────
+# ─── runa-cc ───────────────────────────────────────────────────────
 echo ""
-echo "── rookcc ────────────────────────────────────"
+echo "── runa-cc ────────────────────────────────────"
 
-# rookcc, the Runa compiler, checks and compiles playbooks here as RollRook and roost do.
-ROOKCC_REPO="rollrook-ai/rookcc"
-ROOKCC_DEST="$HOME/.local/bin/rookcc"
-ROOKCC_CHECKOUT=""
-[ -n "$ROOK_SCRIPT_DIR" ] && [ -d "$ROOK_SCRIPT_DIR/../../rookcc" ] && ROOKCC_CHECKOUT="$ROOK_SCRIPT_DIR/../../rookcc"
+# runa-cc, the Runa compiler, checks and compiles playbooks here as RollRook and roost do.
+RUNA_CC_REPO="rollrook-ai/runa-cc"
+RUNA_CC_DEST="$HOME/.local/bin/runa-cc"
+RUNA_CC_CHECKOUT=""
+[ -n "$ROOK_SCRIPT_DIR" ] && [ -d "$ROOK_SCRIPT_DIR/../../runa-cc" ] && RUNA_CC_CHECKOUT="$ROOK_SCRIPT_DIR/../../runa-cc"
 
-if rook_binary_install rookcc "$ROOKCC_REPO" "$ROOKCC_DEST" "${ROOKCC_BIN:-}" "$ROOKCC_CHECKOUT"; then
-  info "Installed rookcc to $ROOKCC_DEST, from $ROOK_BINARY_FROM ($("$ROOKCC_DEST" --version 2>/dev/null || echo "version unknown"))"
-elif [ -x "$ROOKCC_DEST" ]; then
-  warn "Could not fetch a newer rookcc; keeping $ROOKCC_DEST"
+if rook_binary_install runa-cc "$RUNA_CC_REPO" "$RUNA_CC_DEST" "${RUNA_CC_BIN:-}" "$RUNA_CC_CHECKOUT"; then
+  info "Installed runa-cc to $RUNA_CC_DEST, from $ROOK_BINARY_FROM ($("$RUNA_CC_DEST" --version 2>/dev/null || echo "version unknown"))"
+elif [ -x "$RUNA_CC_DEST" ]; then
+  warn "Could not fetch a newer runa-cc; keeping $RUNA_CC_DEST"
 else
-  warn "Could not install rookcc; playbooks are still checked by RollRook and roost."
+  warn "Could not install runa-cc; playbooks are still checked by RollRook and roost."
 fi
 
-# The version of rook installed here, which rookrt update compares with the site's.
+# The version of rook installed here, which runa-rt update compares with the site's.
 if [ -n "$ROOK_VERSION" ]; then
-  mkdir -p "$HOME/.local/lib/rookrt"
-  echo "$ROOK_VERSION" > "$HOME/.local/lib/rookrt/VERSION"
+  mkdir -p "$HOME/.local/lib/runa-rt"
+  echo "$ROOK_VERSION" > "$HOME/.local/lib/runa-rt/VERSION"
 fi
 
 # ensure ~/.local/bin is in PATH

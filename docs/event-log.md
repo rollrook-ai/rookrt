@@ -1,6 +1,6 @@
 # The event log, version 1
 
-Every run is an append-only log of events, `runs/<run>/events.jsonl` under the state directory, one JSON object a line. The log is the run's source of truth: it holds every input that moved the run (the start, each hook, each answer, each debugger command) and every effect those inputs had. Feeding the inputs again, in order, to a run of the same rookbin gives back the same events and the same state; `state.json` ([state.md](state.md)) is only a snapshot that saves replaying the whole log. The Rust types are `Event`, `EventBody` and `Input` in `crates/rookrt-core/src/event.rs`.
+Every run is an append-only log of events, `runs/<run>/events.jsonl` under the state directory, one JSON object a line. The log is the run's source of truth: it holds every input that moved the run (the start, each hook, each answer, each debugger command) and every effect those inputs had. Feeding the inputs again, in order, to a run of the same runa-bin gives back the same events and the same state; `state.json` ([state.md](state.md)) is only a snapshot that saves replaying the whole log. The Rust types are `Event`, `EventBody` and `Input` in `crates/runa-rt-core/src/event.rs`.
 
 ## A line
 
@@ -15,10 +15,10 @@ Every run is an append-only log of events, `runs/<run>/events.jsonl` under the s
 | `seq` | the event's number in its run, from 1, with no gaps |
 | `at_ms` | when the input it came from arrived, in milliseconds since the Unix epoch; every event an input causes carries that input's time |
 | `thread` | the agent it happened for: 0 is the session's own agent, 1 and up a subagent running a job |
-| `location` | where the thread's innermost frame was as it happened: the frame's id, its function, its instruction (`pc`) and that instruction's span in the source, from the rookbin's source map. Left out when nothing was running in the thread |
+| `location` | where the thread's innermost frame was as it happened: the frame's id, its function, its instruction (`pc`) and that instruction's span in the source, from the runa-bin's source map. Left out when nothing was running in the thread |
 | `kind` | what happened; the other fields are the kind's, below |
 
-A span is rookbin's: lines and columns from 1, columns in characters, byte offsets from 0.
+A span is runa-bin's: lines and columns from 1, columns in characters, byte offsets from 0.
 
 ## Inputs
 
@@ -26,14 +26,14 @@ A span is rookbin's: lines and columns from 1, columns in characters, byte offse
 
 | `type` | Fields | Comes from |
 |---|---|---|
-| `start` | `options`: `run_id`, `session_id`, `playbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false), `args` (the run's arguments: each parameter of the task `start` names, mapped to a string, an array of strings or a boolean, given by `rookrt run start --args` or `ROOKRT_ARGS`; absent when there are none) | `rookrt run start`, or `rookrt fork` |
+| `start` | `options`: `run_id`, `session_id`, `playbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false), `args` (the run's arguments: each parameter of the task `start` names, mapped to a string, an array of strings or a boolean, given by `runa-rt run start --args` or `RUNA_RT_ARGS`; absent when there are none) | `runa-rt run start`, or `runa-rt fork` |
 | `harness` | `harness`, `model` | a hook from a harness or model the run has not seen yet |
 | `context` | `is_session_start`, `prompt` | `SessionStart` (`prompt` null) and `UserPromptSubmit` |
 | `tool` | `tool_name`, `tool_input`, `agent_id` | `PostToolUse` |
 | `turn_ended` | `tokens` (null unless the payload says) | `Stop` |
 | `subagent_turn_ended` | `agent_id`, `job` (the job its transcript names, the first time), `last_message` | Claude Code's `SubagentStop` |
-| `answer` | `job`, `answer`: `value` (`true`/`false`, a list of text, or text), `why`, `by` (`agent`, `debugger`, `fork`) | `rookrt answer` |
-| `debug` | `command`, tagged by `command`: `break` (`target`), `delete` (`id`), `clear` (`line`), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`, `job`), `answer` (`value`, `why`, `job`) | `rookrt debug …` |
+| `answer` | `job`, `answer`: `value` (`true`/`false`, a list of text, or text), `why`, `by` (`agent`, `debugger`, `fork`) | `runa-rt answer` |
+| `debug` | `command`, tagged by `command`: `break` (`target`), `delete` (`id`), `clear` (`line`), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`, `job`), `answer` (`value`, `why`, `job`) | `runa-rt debug …` |
 | `resume` | | going on from where a fork stopped its run |
 
 An input the run refuses (an answer of the wrong form, a debugger command in use mode, …) is not written: it changed nothing.
@@ -73,13 +73,13 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 
 ## Replaying
 
-`Replay` (`crates/rookrt-core/src/replay.rs`) rebuilds a run:
+`Replay` (`crates/runa-rt-core/src/replay.rs`) rebuilds a run:
 
-1. The first event must be a `start` input; a run of the rookbin is made from its options.
+1. The first event must be a `start` input; a run of the runa-bin is made from its options.
 2. Each later input is applied in order, with its own `at_ms` as the time, and with every `sh` given, in order, the result an `sh` event of the log recorded, so no command runs again.
 3. Every event the replay writes is compared with the one the log holds; the first that differs is an error (`Diverged`), as is a command the log has no result for. A log only replays against the program it ran (the snapshot names its `source.hash`, and a changed program writes different events).
 
-`Replay::resume` does the same from a snapshot, feeding only the events past the snapshot's `seq`. `rookrt replay --run R` rebuilds a run from its log alone and says whether it matches its snapshot. `Replay::rebuild_to(Some(n))` stops just after event `n`; the context at a point ([data-flow.md](data-flow.md)) is read that way.
+`Replay::resume` does the same from a snapshot, feeding only the events past the snapshot's `seq`. `runa-rt replay --run R` rebuilds a run from its log alone and says whether it matches its snapshot. `Replay::rebuild_to(Some(n))` stops just after event `n`; the context at a point ([data-flow.md](data-flow.md)) is read that way.
 
 ## Writing
 

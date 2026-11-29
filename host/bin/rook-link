@@ -817,11 +817,11 @@ class RookSignIn:
 
 
 class AgentAsking:
-    """One `agentAsk` protocol request under way on this machine: `rookrt debug-request` asking a copy of a
+    """One `agentAsk` protocol request under way on this machine: `runa-rt debug-request` asking a copy of a
     run's agent a question, which takes as long as the copy takes to answer, so it runs beside the link's
-    loop rather than in it. What rookrt prints goes to files, so a long answer never fills a pipe."""
+    loop rather than in it. What runa-rt prints goes to files, so a long answer never fills a pipe."""
 
-    """rookrt gives the copy 300 seconds; past this the request itself is stopped."""
+    """runa-rt gives the copy 300 seconds; past this the request itself is stopped."""
     ASKING_TIMEOUT_SECONDS = 330
     ASKING_ERROR_TAIL_CHARS = 300
 
@@ -842,11 +842,11 @@ class AgentAsking:
             )
         except OSError as err:
             self.close()
-            raise RookLinkError(f"rookrt debug-request did not run: {err.strerror or err}") from err
+            raise RookLinkError(f"runa-rt debug-request did not run: {err.strerror or err}") from err
 
     @property
     def is_running(self) -> bool:
-        """Whether rookrt is still asking."""
+        """Whether runa-rt is still asking."""
         return self._process.poll() is None
 
     @property
@@ -855,24 +855,24 @@ class AgentAsking:
         return time.monotonic() - self._started_at > self.ASKING_TIMEOUT_SECONDS
 
     def exchange(self) -> dict[str, object]:
-        """The exchange rookrt printed, once it has ended.
+        """The exchange runa-rt printed, once it has ended.
 
         Returns:
             the `response`, with the copy's answer in its body, and the `events`
 
         Raises:
-            RookLinkError: if rookrt failed or printed what does not read, with what it said
+            RookLinkError: if runa-rt failed or printed what does not read, with what it said
         """
         self._stdout.seek(0)
         self._stderr.seek(0)
         output = self._stdout.read()
-        error = self._stderr.read().strip().removeprefix("rookrt: ")
+        error = self._stderr.read().strip().removeprefix("runa-rt: ")
         if self._process.returncode != 0:
-            raise RookLinkError(error[-self.ASKING_ERROR_TAIL_CHARS:] or f"rookrt debug-request exited with status {self._process.returncode}")
+            raise RookLinkError(error[-self.ASKING_ERROR_TAIL_CHARS:] or f"runa-rt debug-request exited with status {self._process.returncode}")
         try:
             return rook_client.RookRuntime.exchange_of(output)
         except ValueError as err:
-            raise RookLinkError(f"rookrt printed what is not an exchange: {output[-self.ASKING_ERROR_TAIL_CHARS:]}") from err
+            raise RookLinkError(f"runa-rt printed what is not an exchange: {output[-self.ASKING_ERROR_TAIL_CHARS:]}") from err
 
     def cancel(self) -> None:
         """Stop the request, and the copy it runs, if it still runs."""
@@ -884,7 +884,7 @@ class AgentAsking:
             self._process.wait()
 
     def close(self) -> None:
-        """Let go of the files rookrt printed into."""
+        """Let go of the files runa-rt printed into."""
         self._stdout.close()
         self._stderr.close()
 
@@ -989,14 +989,14 @@ class DeliveryDesk:
     DESK_SIGNIN_KINDS = frozenset({"signin", "signin_code", "signin_cancel"})
     """Named in a session a launch starts, which the session reports as it starts."""
     DESK_LAUNCH_ENV = "ROOK_LAUNCH"
-    """Named in a session rook-gdb starts, whose playbook's program runs under the debugger."""
-    DESK_DEBUG_ENV = "ROOKRT_MODE"
-    """Set to `0` in a session rook-gdb starts with `--no-stop-on-entry`, whose program runs straight on instead
+    """Named in a session runa-gdb starts, whose playbook's program runs under the debugger."""
+    DESK_DEBUG_ENV = "RUNA_RT_MODE"
+    """Set to `0` in a session runa-gdb starts with `--no-stop-on-entry`, whose program runs straight on instead
     of stopping before its first statement."""
-    DESK_STOP_ON_ENTRY_ENV = "ROOKRT_STOP_ON_ENTRY"
+    DESK_STOP_ON_ENTRY_ENV = "RUNA_RT_STOP_ON_ENTRY"
     """Holds, as JSON, the values a session's launch gives the parameters of its playbook's start task."""
-    DESK_ARGS_ENV = "ROOKRT_ARGS"
-    """A rook-gdb protocol request, which rookrt answers with an exchange, and the thread of the session's own
+    DESK_ARGS_ENV = "RUNA_RT_ARGS"
+    """A runa-gdb protocol request, which runa-rt answers with an exchange, and the thread of the session's own
     agent in it."""
     DESK_DEBUG_REQUEST = "request"
     DESK_AGENT_THREAD = 1
@@ -1331,7 +1331,7 @@ class DeliveryDesk:
         self._finish(map_record, "delivered", "allowed once" if choice == "once" else "declined")
 
     def _debug(self, map_record: dict[str, object], session_id: str) -> None:
-        """Carry out a rook-gdb command on the session's run, reporting what it shows; going on from a
+        """Carry out a runa-gdb command on the session's run, reporting what it shows; going on from a
         breakpoint types the next step into the agent's pane, as the agent waits for no one there."""
         map_options = map_record["delivery"].get("options") or {}
         command = str(map_options.get("command") or "")
@@ -1358,7 +1358,7 @@ class DeliveryDesk:
         self._finish(map_record, "delivered", f"ran {command}")
 
     def _debug_request(self, map_record: dict[str, object], session_id: str) -> None:
-        """Carry out one rook-gdb protocol request on the session's run, reporting the exchange; a step the
+        """Carry out one runa-gdb protocol request on the session's run, reporting the exchange; a step the
         response hands the session's own agent (thread 1) is typed into its pane, while a subagent's waits
         for its next turn. `agentAsk` runs beside the link instead, and types nothing."""
         map_request = (map_record["delivery"].get("options") or {}).get("request")
@@ -1366,7 +1366,7 @@ class DeliveryDesk:
             self._finish(map_record, "failed", "a debugger request needs its request")
             return
         if rook_client.LegacyCawRun.is_active(session_id):
-            self._finish(map_record, "failed", "the session's program runs under rook-caw, which takes only rook-gdb's old commands")
+            self._finish(map_record, "failed", "the session's program runs under rook-caw, which takes only runa-gdb's old commands")
             return
         if map_request.get("command") == self.DESK_AGENT_ASK:
             self._ask(map_record, session_id, map_request)
@@ -1394,7 +1394,7 @@ class DeliveryDesk:
         self._finish(map_record, "delivered", f"ran {map_request.get('command')}")
 
     def _ask(self, map_record: dict[str, object], session_id: str, map_request: dict[str, object]) -> None:
-        """Move an `agentAsk` request on: start rookrt asking a copy of the run's agent, report it waiting
+        """Move an `agentAsk` request on: start runa-rt asking a copy of the run's agent, report it waiting
         while the copy answers, then report the exchange as any other request's. One a restarted rook-link
         no longer holds fails, as its answer is lost."""
         delivery_id = str(map_record["delivery"]["id"])
@@ -1430,7 +1430,7 @@ class DeliveryDesk:
 
     @staticmethod
     def _debug_legacy(session_id: str, command: str, list_args: list[str]) -> dict[str, object]:
-        """Carry out a rook-gdb command on a run rook-caw started before rook moved to rookrt."""
+        """Carry out a runa-gdb command on a run rook-caw started before rook moved to runa-rt."""
         caw = rook_client.LegacyCawRun.module()
         run = caw.CawRun.load(session_id)
         if run is None:
@@ -1611,9 +1611,9 @@ class DeliveryDesk:
 
 
 class RunLogForwarder:
-    """Sends roost what each rookrt run on this machine does, from the run's event log: one short `program`
+    """Sends roost what each runa-rt run on this machine does, from the run's event log: one short `program`
     event per line, its number, kind, line and a few words of what happened, the full texts staying in the
-    log. Roost keeps the agent's place in its program from them, and rook-gdb reads them. How far each
+    log. Roost keeps the agent's place in its program from them, and runa-gdb reads them. How far each
     log was sent is kept, so nothing is sent twice and a link that was down catches up."""
 
     FORWARD_VERB = "program"
@@ -1636,7 +1636,7 @@ class RunLogForwarder:
     @classmethod
     def cursor_file(cls) -> Path:
         """How far each run's log was sent, and the run's session, playbook and mode."""
-        return rook_client.RookPaths.state_dir() / "rookrt-forwarded.json"
+        return rook_client.RookPaths.state_dir() / "runa-rt-forwarded.json"
 
     @classmethod
     def forward(cls) -> int:

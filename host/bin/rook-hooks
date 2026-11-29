@@ -11,11 +11,12 @@
 # Every rook hook invokes $HOME/.local/bin/rook-<something>, and the
 # merge strips every entry matching that marker before re-adding the
 # current set. That keeps re-runs idempotent and cleans up hooks left
-# behind by older installs (the long-dead rook-music ones among them).
+# behind by older installs (the long-dead rook-music ones among them,
+# and any `rookrt hook` entry, a name the runtime has dropped).
 
 set -u
 
-ROOK_OWNED_MARKER='rook-(agent|music|session|playbook|client)'
+ROOK_OWNED_MARKER='rook-(agent|music|session|playbook|client)|rookrt hook'
 ROOK_CONNECT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json"
 CLAUDE_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 CODEX_HOOKS="${CODEX_HOME:-$HOME/.codex}/hooks.json"

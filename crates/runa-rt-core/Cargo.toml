@@ -1,0 +1,19 @@
+[package]
+name = "runa-rt-core"
+description = "The Runa runtime's core: an interpreter over runa-bin whose every run is an append-only event log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+runa-bin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+runa-cc.workspace = true
+
+[lints]
+workspace = true

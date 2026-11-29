@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# [rook] runa-rt — rook's command line: sessions, the roost link and its resources, and the Runa
+# runtime's own commands, which go to the runa-rt binary. Installed as `rook` too, for a while.
+set -euo pipefail
+
+# The runtime, installed out of PATH by setup.sh.
+RUNA_RT_RUNTIME="${RUNA_RT_BIN:-$HOME/.local/lib/runa-rt/runa-rt}"
+
+usage() {
+  echo "Usage:"
+  echo "  runa-rt new <session-name>     Create and attach to a new rook session"
+  echo "  runa-rt attach <name>          Attach to an existing session"
+  echo "  runa-rt ls                     List all rook sessions"
+  echo "  runa-rt kill <name>            Kill a session by name"
+  echo "  runa-rt exit                   Kill current session"
+  echo ""
+  echo "  runa-rt connect <host> <port> --token <token>"
+  echo "                                Upload agent session history to a roost server"
+  echo "  runa-rt disconnect             Stop uploading session history"
+  echo "  runa-rt sessions               Show the upload connection and its backlog"
+  echo "  runa-rt resource <command>     Read and change roost's agents, skills, playbooks and memories"
+  echo "  runa-rt message <agent> <text> Send text to an agent, as the agent in this pane"
+  echo "  runa-rt playbook <agent> <playbook> [text]"
+  echo "                                Load a playbook into an agent's project in place of its own"
+  echo "  runa-rt agent status|tail      See every agent's state, or what one did lately"
+  echo "  runa-rt team list|roster|send  This agent's teams, who is in one, a message to a whole team"
+  echo "  runa-rt me [role|focus <text>] Who this agent is to its teammates, and what it works on now"
+  echo "  runa-rt inbox                  The messages this agent received and sent lately"
+  echo "  runa-rt link [status]          Show the live link to roost"
+  echo "  runa-rt link prompts on|off    Let prompts from RollRook and other agents reach agents here"
+  echo ""
+  echo "  runa-rt update [setup options]  Install the latest rook from rollrook.com, keeping this machine's setup"
+  echo "  runa-rt version                The version of rook installed here"
+  echo ""
+  echo "  runa-rt answer yes|no --why <reason>"
+  echo "                                Answer the question the playbook asked this agent"
+  echo "  runa-rt status                 Where this agent's playbook program stands"
+  echo "  runa-rt run|hook|context|fork|diff|events|replay|debug|debug-request ..."
+  echo "                                The Runa runtime's own commands (runa-rt <command> --help)"
+  exit 1
+}
+
+if [ $# -lt 1 ]; then
+  usage
+fi
+
+CMD="$1"
+shift
+
+case "$CMD" in
+  exit)
+    if [ -n "${TMUX:-}" ]; then
+      tmux kill-session
+    else
+      echo "Not inside a tmux session."
+    fi
+    ;;
+  attach)
+    if [ $# -lt 1 ]; then
+      echo "Usage: runa-rt attach <session-name>"
+      exit 1
+    fi
+    SESSION_NAME="$(whoami)-$1"
+    if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+      tmux attach-session -t "$SESSION_NAME"
+    else
+      echo "Session '$SESSION_NAME' not found."
+      echo "Available sessions:"
+      tmux list-sessions 2>/dev/null || echo "  (none)"
+      exit 1
+    fi
+    ;;
+  ls)
+    PREFIX="$(whoami)-"
+    FOUND=0
+    NOW=$(date +%s)
+    while IFS="|" read -r SNAME CREATED; do
+      if [[ "$SNAME" == "$PREFIX"* ]]; then
+        SHORT="${SNAME#$PREFIX}"
+        ELAPSED=$(( NOW - CREATED ))
+        DAYS=$(( ELAPSED / 86400 ))
+        HOURS=$(( (ELAPSED % 86400) / 3600 ))
+        MINS=$(( (ELAPSED % 3600) / 60 ))
+        if [ "$DAYS" -gt 0 ]; then
+          DUR="${DAYS}d ${HOURS}h"
+        elif [ "$HOURS" -gt 0 ]; then
+          DUR="${HOURS}h ${MINS}m"
+        else
+          DUR="${MINS}m"
+        fi
+        CREATED_FMT=$(date -d "@$CREATED" "+%Y-%m-%d %H:%M" 2>/dev/null || date -r "$CREATED" "+%Y-%m-%d %H:%M" 2>/dev/null || echo "unknown")
+        printf "  %-20s created: %s  uptime: %s\n" "$SHORT" "$CREATED_FMT" "$DUR"
+        FOUND=1
+      fi
+    done < <(tmux list-sessions -F "#{session_name}|#{session_created}" 2>/dev/null || true)
+    if [ "$FOUND" -eq 0 ]; then
+      echo "No rook sessions."
+    fi
+    ;;
+  kill)
+    if [ $# -lt 1 ]; then
+      echo "Usage: runa-rt kill <session-name>"
+      exit 1
+    fi
+    SESSION_NAME="$(whoami)-$1"
+    if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+      tmux kill-session -t "$SESSION_NAME"
+      echo "Killed session: $1"
+    else
+      echo "Session '$1' not found."
+    fi
+    ;;
+  new)
+    NAME=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; NAME="${1:-}"; break ;;
+        -*) echo "runa-rt new: unknown flag $1" >&2; exit 1 ;;
+        *)  NAME="$1"; shift ;;
+      esac
+    done
+    if [ -z "$NAME" ]; then
+      echo "Usage: runa-rt new <session-name>"
+      exit 1
+    fi
+    SESSION_NAME="$(whoami)-$NAME"
+    if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+      echo "Session '$SESSION_NAME' already exists. Use 'runa-rt attach $NAME' instead."
+      exit 1
+    fi
+    tmux new-session -d -s "$SESSION_NAME" -c "$HOME"
+    # Only agents in a session or window rook opened are rook's to report.
+    tmux set-option -t "$SESSION_NAME" @rook-session 1
+    tmux attach-session -t "$SESSION_NAME"
+    ;;
+  connect|disconnect)
+    exec "$HOME/.local/bin/rook-session" "$CMD" "$@"
+    ;;
+  sessions)
+    exec "$HOME/.local/bin/rook-session" status
+    ;;
+  resource|message|playbook|agent|team|me|inbox)
+    exec "$HOME/.local/bin/rook-client" "$CMD" "$@"
+    ;;
+  link)
+    [ $# -gt 0 ] || set -- status
+    exec "$HOME/.local/share/rook/venv/bin/python" "$HOME/.local/bin/rook-link" "$@"
+    ;;
+  run|hook|answer|status|context|fork|diff|events|replay|debug|debug-serve|debug-request|--version|-V|--state-dir|--state-dir=*)
+    if [ ! -x "$RUNA_RT_RUNTIME" ]; then
+      echo "runa-rt: the Runa runtime is not installed at $RUNA_RT_RUNTIME; run rook's setup.sh again" >&2
+      exit 1
+    fi
+    exec "$RUNA_RT_RUNTIME" "$CMD" "$@"
+    ;;
+  update)
+    ROOK_CONFIG_NAME="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${XDG_CONFIG_HOME:-$HOME/.config}/rook/config.json" 2>/dev/null | head -1)"
+    case " $* " in
+      *" --name "*) ;;
+      *) [ -z "$ROOK_CONFIG_NAME" ] || set -- --name "$ROOK_CONFIG_NAME" "$@" ;;
+    esac
+    curl -fsSL "${ROOK_SITE:-https://rollrook.com}/install.sh" | bash -s -- "$@"
+    ;;
+  version)
+    cat "$HOME/.local/lib/runa-rt/VERSION" 2>/dev/null || echo "rook was installed from a checkout, with no version"
+    ;;
+  -h|--help) usage ;;
+  *)         usage ;;
+esac

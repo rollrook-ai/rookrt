@@ -820,27 +820,27 @@ class AgentPane:
 
 
 class RookRuntime:
-    """rookrt, the Runa runtime, which runs a playbook's compiled program (its rookbin) between the
+    """runa-rt, the Runa runtime, which runs a playbook's compiled program (its runa-bin) between the
     agent's turns: rook starts a run of it for each session whose pane follows a playbook, passes it the
-    session's hooks, and debugs it for rook-gdb. Each run keeps its own event log under rookrt's state
+    session's hooks, and debugs it for runa-gdb. Each run keeps its own event log under runa-rt's state
     directory, which rook-link forwards to roost."""
 
-    RUNTIME_BIN_ENV = "ROOKRT_BIN"
-    """Where setup installs the runtime, out of PATH: `rookrt` on PATH is rook's own command line, which
+    RUNTIME_BIN_ENV = "RUNA_RT_BIN"
+    """Where setup installs the runtime, out of PATH: `runa-rt` on PATH is rook's own command line, which
     hands the runtime's subcommands to it."""
-    RUNTIME_INSTALLED = ".local/lib/rookrt/rookrt"
-    RUNTIME_STATE_ENV = "ROOKRT_STATE_DIR"
-    RUNTIME_STATE_NAME = "rookrt"
-    """Set to `debug` in a session rook-gdb starts, whose program runs under the debugger; old sessions
+    RUNTIME_INSTALLED = ".local/lib/runa-rt/runa-rt"
+    RUNTIME_STATE_ENV = "RUNA_RT_STATE_DIR"
+    RUNTIME_STATE_NAME = "runa-rt"
+    """Set to `debug` in a session runa-gdb starts, whose program runs under the debugger; old sessions
     were started with the second."""
-    RUNTIME_MODE_ENVS = ("ROOKRT_MODE", "ROOK_CAW_MODE")
+    RUNTIME_MODE_ENVS = ("RUNA_RT_MODE", "ROOK_CAW_MODE")
     RUNTIME_MODE_DEBUG = "debug"
     RUNTIME_MODE_USE = "use"
-    """How long one call may take: a hook runs the program's `sh` commands, whose own timeout is rookrt's."""
+    """How long one call may take: a hook runs the program's `sh` commands, whose own timeout is runa-rt's."""
     RUNTIME_TIMEOUT_SECONDS = 600
     RUNTIME_HARNESSES = frozenset({"claude", "codex"})
     """Holds, as JSON, the values a session's launch gives the parameters of its playbook's start task."""
-    RUNTIME_ARGS_ENV = "ROOKRT_ARGS"
+    RUNTIME_ARGS_ENV = "RUNA_RT_ARGS"
 
     @staticmethod
     def arguments_of(list_specs: list[str]) -> dict[str, str]:
@@ -874,7 +874,7 @@ class RookRuntime:
             their names, in order; empty when it starts no task or one that takes none
 
         Raises:
-            RookClientError: if rookrt cannot read the program
+            RookClientError: if runa-rt cannot read the program
         """
         map_params = json.loads(cls.call(["run", "params", "--program", str(program)]))
         list_params = map_params.get("params") if isinstance(map_params, dict) else None
@@ -891,7 +891,7 @@ class RookRuntime:
 
     @classmethod
     def state_dir(cls) -> Path:
-        """Where rookrt keeps its runs, as it finds it itself."""
+        """Where runa-rt keeps its runs, as it finds it itself."""
         named = os.environ.get(cls.RUNTIME_STATE_ENV)
         if named:
             return Path(named)
@@ -899,41 +899,41 @@ class RookRuntime:
 
     @classmethod
     def mode_here(cls) -> str:
-        """The mode a run started from this process takes: debug in a session rook-gdb started."""
+        """The mode a run started from this process takes: debug in a session runa-gdb started."""
         is_debug = any(os.environ.get(name) == cls.RUNTIME_MODE_DEBUG for name in cls.RUNTIME_MODE_ENVS)
         return cls.RUNTIME_MODE_DEBUG if is_debug else cls.RUNTIME_MODE_USE
 
     @classmethod
     def command(cls, list_args: list[str]) -> list[str]:
-        """The command line of one rookrt command.
+        """The command line of one runa-rt command.
 
         Args:
-            list_args: its arguments, after `rookrt`
+            list_args: its arguments, after `runa-rt`
 
         Returns:
             the runtime's executable, then the arguments
 
         Raises:
-            RookClientError: if rookrt is not installed
+            RookClientError: if runa-rt is not installed
         """
         binary = cls.binary()
         if binary is None:
-            raise RookClientError("rookrt is not installed; run rook's setup.sh again")
+            raise RookClientError("runa-rt is not installed; run rook's setup.sh again")
         return [str(binary), *list_args]
 
     @classmethod
     def call(cls, list_args: list[str], stdin: str = "") -> str:
-        """Run one rookrt command and return what it printed.
+        """Run one runa-rt command and return what it printed.
 
         Args:
-            list_args: its arguments, after `rookrt`
+            list_args: its arguments, after `runa-rt`
             stdin: what to feed it
 
         Returns:
             its standard output
 
         Raises:
-            RookClientError: if rookrt is not installed, fails or takes too long
+            RookClientError: if runa-rt is not installed, fails or takes too long
         """
         list_command = cls.command(list_args)
         try:
@@ -946,9 +946,9 @@ class RookRuntime:
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as err:
-            raise RookClientError(f"rookrt {list_args[0]} did not run: {err}") from err
+            raise RookClientError(f"runa-rt {list_args[0]} did not run: {err}") from err
         if completed.returncode != 0:
-            raise RookClientError(completed.stderr.strip().removeprefix("rookrt: ") or f"rookrt {list_args[0]} failed")
+            raise RookClientError(completed.stderr.strip().removeprefix("runa-rt: ") or f"runa-rt {list_args[0]} failed")
         return completed.stdout
 
     @classmethod
@@ -956,7 +956,7 @@ class RookRuntime:
         """Pass one hook to the run its session drives.
 
         Returns:
-            what rookrt prints for the harness, empty when nothing
+            what runa-rt prints for the harness, empty when nothing
         """
         output = cls.call(["hook", harness, event], json.dumps(map_payload))
         if not output.strip():
@@ -966,10 +966,10 @@ class RookRuntime:
 
     @classmethod
     def debug(cls, session_id: str, command: str, list_args: list[str]) -> dict[str, object]:
-        """Carry out one rook-gdb command on the run a session drives.
+        """Carry out one runa-gdb command on the run a session drives.
 
         Returns:
-            what rookrt shows: `state`, and after a command that moves the run, the `instruction` to hand
+            what runa-rt shows: `state`, and after a command that moves the run, the `instruction` to hand
             the agent; `breakpoints`, `frames` or `value` for info, backtrace and print
 
         Raises:
@@ -982,24 +982,24 @@ class RookRuntime:
 
     @classmethod
     def debug_request(cls, session_id: str, map_request: dict[str, object]) -> dict[str, object]:
-        """Carry out one rook-gdb protocol request on the run a session drives.
+        """Carry out one runa-gdb protocol request on the run a session drives.
 
         Returns:
-            the exchange rookrt prints: the `response` and the `events` the request caused
+            the exchange runa-rt prints: the `response` and the `events` the request caused
 
         Raises:
-            RookClientError: if rookrt refuses the request, with what it said
+            RookClientError: if runa-rt refuses the request, with what it said
         """
         return cls.exchange_of(cls.call(cls.debug_request_arguments(session_id, map_request)))
 
     @staticmethod
     def debug_request_arguments(session_id: str, map_request: dict[str, object]) -> list[str]:
-        """The arguments of `rookrt debug-request` for one protocol request on the run a session drives."""
+        """The arguments of `runa-rt debug-request` for one protocol request on the run a session drives."""
         return ["debug-request", "--session", session_id, "--json", json.dumps(map_request)]
 
     @staticmethod
     def exchange_of(output: str) -> dict[str, object]:
-        """The exchange `rookrt debug-request` printed: the `response` and the `events` the request caused.
+        """The exchange `runa-rt debug-request` printed: the `response` and the `events` the request caused.
 
         Raises:
             ValueError: if what it printed is not JSON
@@ -1009,7 +1009,7 @@ class RookRuntime:
 
 
 class PlaybookRun:
-    """The rookrt run a session's pane drives: started from the playbook the pane follows, as rook-playbook
+    """The runa-rt run a session's pane drives: started from the playbook the pane follows, as rook-playbook
     keeps it, with the program roost compiled for it, and started again when the pane takes another. Each
     session's run is noted in rook's state, one file a session."""
 
@@ -1019,15 +1019,15 @@ class PlaybookRun:
     PANE_ARGS_OPTION = "@rook-playbook-args"
     PANE_NO_PLAYBOOK = "-"
     PANE_TMUX_TIMEOUT_SECONDS = 5
-    RUN_PROGRAM_SUFFIX = ".rookbin"
-    """A local rookcc, used only when roost sent a playbook without its compiled program."""
-    RUN_COMPILER = "rookcc"
+    RUN_PROGRAM_SUFFIX = ".runabin"
+    """A local runa-cc, used only when roost sent a playbook without its compiled program."""
+    RUN_COMPILER = "runa-cc"
     RUN_COMPILE_TIMEOUT_SECONDS = 30
 
     @classmethod
     def runs_dir(cls) -> Path:
         """Where each session's run is noted."""
-        return RookPaths.state_dir() / "rookrt-runs"
+        return RookPaths.state_dir() / "runa-rt-runs"
 
     @classmethod
     def playbooks_dir(cls) -> Path:
@@ -1171,8 +1171,8 @@ class PlaybookRun:
 
     @classmethod
     def program_file(cls, playbook_id: str) -> Path | None:
-        """The compiled program of a playbook as it was loaded here, written beside it from the `rookbin` roost
-        resolved it with, or compiled from its source by a local rookcc for a roost that sent none; None
+        """The compiled program of a playbook as it was loaded here, written beside it from the `runa_bin` roost
+        resolved it with, or compiled from its source by a local runa-cc for a roost that sent none; None
         for a playbook without a program.
 
         Raises:
@@ -1190,10 +1190,10 @@ class PlaybookRun:
             map_resolved = json.loads(resolved_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        rookbin = map_resolved.get("rookbin")
+        map_runa_bin = map_resolved.get("runa_bin")
         source = str(map_resolved.get("source") or "")
-        if isinstance(rookbin, dict):
-            text = json.dumps(rookbin, ensure_ascii=False)
+        if isinstance(map_runa_bin, dict):
+            text = json.dumps(map_runa_bin, ensure_ascii=False)
         elif source.strip():
             text = cls._compile(playbook_id, source)
         else:
@@ -1215,7 +1215,7 @@ class PlaybookRun:
             )
         except (OSError, subprocess.SubprocessError) as err:
             raise RookClientError(
-                f"roost sent playbook {playbook_id} without its compiled program and no rookcc is here; update roost"
+                f"roost sent playbook {playbook_id} without its compiled program and no runa-cc is here; update roost"
             ) from err
         if completed.returncode != 0:
             raise RookClientError(f"playbook {playbook_id} does not compile: {completed.stderr.strip()[-500:]}")
@@ -1223,7 +1223,7 @@ class PlaybookRun:
 
 
 class LegacyCawRun:
-    """A run rook-caw, rookrt's Python predecessor, started before rook moved to rookrt, left to finish under
+    """A run rook-caw, runa-rt's Python predecessor, started before rook moved to runa-rt, left to finish under
     rook-caw: its prompts tell the agent to answer with `rook-caw answer`."""
 
     LEGACY_ACTIVE = frozenset({"running", "paused"})
@@ -1830,7 +1830,7 @@ class ProposeCommands:
         spawn_parser.add_argument(
             "--debug",
             action="store_true",
-            help="start it under rook-gdb, its playbook's program stopping at breakpoints; needs --playbook",
+            help="start it under runa-gdb, its playbook's program stopping at breakpoints; needs --playbook",
         )
         spawn_parser.add_argument(
             "--arg",
@@ -2251,12 +2251,12 @@ class MessageCommands:
 
 
 class GdbCommands:
-    """`rook-client gdb`, the fallback for a machine without rook-gdb (rollrook-ai/rook-gdb, which setup installs):
-    debug the Runa program a session's playbook runs, from anywhere roost reaches, with rook-gdb's old
+    """`rook-client gdb`, the fallback for a machine without runa-gdb (rollrook-ai/runa-gdb, which setup installs):
+    debug the Runa program a session's playbook runs, from anywhere roost reaches, with runa-gdb's old
     commands. It
     starts a session under the debugger on a rook, and carries each command to the session's rook through
     roost, waiting for what it shows: where the run is, its variables, what it waits on, its breakpoints
-    and its latest trace. A person debugs any session; an agent, as Raven, only one started under rook-gdb."""
+    and its latest trace. A person debugs any session; an agent, as Raven, only one started under runa-gdb."""
 
     GDB_COMMANDS = (
         "inspect",
@@ -2325,7 +2325,7 @@ class GdbCommands:
                 "options": map_options,
             })
             print(f"asked {args.rook} to start {args.harness} under the debugger in {args.cwd}: {map_delivery['id']}")
-            print("Once it reports itself, rook-gdb inspect <agent id> shows where its program is.")
+            print("Once it reports itself, runa-gdb inspect <agent id> shows where its program is.")
             return 0
         map_body: dict[str, object] = {
             "kind": "caw",
@@ -2392,7 +2392,7 @@ class GdbCommands:
 
     @classmethod
     def _print_run(cls, state: dict[str, object]) -> None:
-        """Print a run as rookrt shows it: its threads' frames and variables, what each waits on, the
+        """Print a run as runa-rt shows it: its threads' frames and variables, what each waits on, the
         breakpoints and the latest events."""
         map_status = state.get("status") or {}
         status = map_status.get("status") if isinstance(map_status, dict) else map_status
@@ -2840,7 +2840,7 @@ class RookClient:
     CLIENT_PROMPT_HOOK = "UserPromptSubmit"
     CLIENT_TOOL_DONE_HOOK = "PostToolUse"
     CLIENT_SUBAGENT_STOP_HOOK = "SubagentStop"
-    """Set on a copy of an agent rookrt makes to answer a debugger's question (`agentAsk`): its hooks do nothing,
+    """Set on a copy of an agent runa-rt makes to answer a debugger's question (`agentAsk`): its hooks do nothing,
     so the copy neither moves the run nor shows up as an agent of its own."""
     CLIENT_AGENT_COPY_ENV = "ROOK_AGENT_COPY"
     """The harnesses whose hooks take context to add to the conversation, as rook tells an agent of its teams."""
@@ -2953,9 +2953,9 @@ class RookClient:
         list_contexts: list[str],
         list_warnings: list[str],
     ) -> list[str]:
-        """Move on the program the session's playbook runs, if it runs one, under rookrt: its rules as a turn
+        """Move on the program the session's playbook runs, if it runs one, under runa-rt: its rules as a turn
         starts, the handlers a tool call sets off, and its next step as the agent finishes a turn. A run
-        rook-caw started before rook moved to rookrt finishes under rook-caw.
+        rook-caw started before rook moved to runa-rt finishes under rook-caw.
 
         Args:
             mapper: the hook's events
@@ -3006,7 +3006,7 @@ class RookClient:
         map_payload: dict[str, object],
         list_contexts: list[str],
     ) -> list[str]:
-        """Move on a run rook-caw started, as rook did before rookrt."""
+        """Move on a run rook-caw started, as rook did before runa-rt."""
         session_id = mapper.session_id
         hook = map_payload.get("hook_event_name")
         project = str(map_payload.get("cwd") or "")

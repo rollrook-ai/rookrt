@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
-from host.tests.test_rook_client import HAS_ROOST, HOST_ROOT, SESSION, FakeRookrtTest, QueueAndSendTest, RookHomeTest, rook_client
+from host.tests.test_rook_client import HAS_ROOST, HOST_ROOT, SESSION, FakeRunaRtTest, QueueAndSendTest, RookHomeTest, rook_client
 
 if HAS_ROOST:
     from roost.resources import ResourceRef
@@ -421,7 +421,7 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.process(accepts_prompts=True)
         self.assertEqual(
             [command for _, command in self.typer.list_opened],
-            ["ROOKRT_MODE=debug claude", "ROOKRT_STOP_ON_ENTRY=0 ROOKRT_MODE=debug claude"],
+            ["RUNA_RT_MODE=debug claude", "RUNA_RT_STOP_ON_ENTRY=0 RUNA_RT_MODE=debug claude"],
         )
 
     def test_a_session_given_arguments_hands_them_to_its_run_in_the_environment(self) -> None:
@@ -433,11 +433,11 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-2", "", kind="spawn", options={**map_options, "args": {}}))
         self.desk.process(accepts_prompts=True)
         [first, second] = [command for _, command in self.typer.list_opened]
-        self.assertEqual(second, "ROOKRT_MODE=debug claude")
+        self.assertEqual(second, "RUNA_RT_MODE=debug claude")
         list_words = shlex.split(first)
-        self.assertEqual(list_words[1:], ["ROOKRT_MODE=debug", "claude"])
+        self.assertEqual(list_words[1:], ["RUNA_RT_MODE=debug", "claude"])
         name, _, value = list_words[0].partition("=")
-        self.assertEqual(name, "ROOKRT_ARGS")
+        self.assertEqual(name, "RUNA_RT_ARGS")
         self.assertEqual(json.loads(value), map_args)
 
     def test_an_ended_session_cannot_be_reached(self) -> None:
@@ -722,8 +722,8 @@ class RookLinkTest(QueueAndSendTest):
 
 
 
-class RookrtDebugTest(FakeRookrtTest):
-    """rook-gdb's commands reaching the session's rookrt run, the step it hands over typed into the pane."""
+class RunaRtDebugTest(FakeRunaRtTest):
+    """runa-gdb's commands reaching the session's runa-rt run, the step it hands over typed into the pane."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -816,7 +816,7 @@ class RookrtDebugTest(FakeRookrtTest):
 
     def test_asking_a_copy_of_the_agent_waits_beside_the_link_and_types_nothing(self) -> None:
         release = self.home / "release-ask"
-        with mock.patch.dict(os.environ, {"FAKE_ROOKRT_ASK_RELEASE": str(release)}):
+        with mock.patch.dict(os.environ, {"FAKE_RUNA_RT_ASK_RELEASE": str(release)}):
             self.ask("d-ask", "what do you not know?")
             started_at = time.monotonic()
             self.desk.process(accepts_prompts=True)
@@ -838,7 +838,7 @@ class RookrtDebugTest(FakeRookrtTest):
     def test_an_ask_that_fails_or_outlives_its_rook_link_fails_with_why(self) -> None:
         release = self.home / "release-ask"
         release.touch()
-        with mock.patch.dict(os.environ, {"FAKE_ROOKRT_ASK_RELEASE": str(release)}):
+        with mock.patch.dict(os.environ, {"FAKE_RUNA_RT_ASK_RELEASE": str(release)}):
             self.ask("d-crash", "crash")
             self.desk.process(accepts_prompts=True)
             map_report = self.process_until("d-crash", "failed")
@@ -855,12 +855,12 @@ class RookrtDebugTest(FakeRookrtTest):
             ("failed", "rook-link restarted while it asked a copy of the agent"),
         )
 
-    def test_a_session_rook_gdb_starts_runs_under_the_debugger(self) -> None:
-        self.assertEqual(rook_link.DeliveryDesk.DESK_DEBUG_ENV, "ROOKRT_MODE")
+    def test_a_session_runa_gdb_starts_runs_under_the_debugger(self) -> None:
+        self.assertEqual(rook_link.DeliveryDesk.DESK_DEBUG_ENV, "RUNA_RT_MODE")
 
 
 class RunLogForwarderTest(RookHomeTest):
-    """Each rookrt run's log going to roost as short program events, each line once."""
+    """Each runa-rt run's log going to roost as short program events, each line once."""
 
     def setUp(self) -> None:
         super().setUp()

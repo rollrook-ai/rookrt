@@ -326,7 +326,7 @@ start t
 
 
 class CawDebuggerTest(RookHomeTest):
-    """rook-gdb's commands on a run, and rook-link carrying them out from roost."""
+    """runa-gdb's commands on a run, and rook-link carrying them out from roost."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -396,7 +396,7 @@ class CawDebuggerTest(RookHomeTest):
 
 
 class CawHookTest(RookHomeTest):
-    """The session's hooks moving on a program rook-caw started before rook moved to rookrt, and the agent
+    """The session's hooks moving on a program rook-caw started before rook moved to runa-rt, and the agent
     answering from its pane."""
 
     def setUp(self) -> None:

@@ -1,0 +1,21 @@
+[package]
+name = "runa-rt"
+description = "The Runa runtime: runs a playbook's runa-bin from a code agent's hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+runa-bin.workspace = true
+runa-rt-core.workspace = true
+runa-rt-debug.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+runa-cc.workspace = true
+
+[lints]
+workspace = true

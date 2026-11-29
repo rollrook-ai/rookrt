@@ -1,10 +1,10 @@
 # Run state, version 1
 
-`runs/<run>/state.json` is a snapshot of a run after the input it last applied: what replaying its event log ([event-log.md](event-log.md)) against its rookbin gives back, kept so a hook does not replay the whole log each time. It is never ahead of the log; when it is behind, or missing, opening the run replays what it lacks. The Rust type is `RunState` in `crates/rookrt-core/src/state.rs`, which this page describes. It is the shape rookbin's "What runtime state refers to" sketches, with threads for subagents.
+`runs/<run>/state.json` is a snapshot of a run after the input it last applied: what replaying its event log ([event-log.md](event-log.md)) against its runa-bin gives back, kept so a hook does not replay the whole log each time. It is never ahead of the log; when it is behind, or missing, opening the run replays what it lacks. The Rust type is `RunState` in `crates/runa-rt-core/src/state.rs`, which this page describes. It is the shape runa-bin's "What runtime state refers to" sketches, with threads for subagents.
 
 ```json
 {
-  "format": "rookrt-state",
+  "format": "runa-rt-state",
   "version": 1,
   "run_id": "demo",
   "session_id": "s1",
@@ -44,11 +44,11 @@
 
 | Field | Is |
 |---|---|
-| `format`, `version` | `rookrt-state` and 1; a snapshot of another format or version is ignored and the log replayed |
+| `format`, `version` | `runa-rt-state` and 1; a snapshot of another format or version is ignored and the log replayed |
 | `run_id`, `session_id` | the run, and the session whose hooks drive it (`null` for a fork not yet given one) |
 | `playbook` | the name the agent is told the steps come from |
 | `project` | where `sh` runs, and what edited paths are made relative to |
-| `program_hash` | the rookbin's `source.hash`; a state is never resumed against another program |
+| `program_hash` | the runa-bin's `source.hash`; a state is never resumed against another program |
 | `mode` | `use`, or `debug`: only a run in debug mode stops at breakpoints or takes debugger changes |
 | `harness`, `model` | what the hooks said; `agent.harness` and `agent.model` read them, and `spawn` runs a job in turn on any harness but `claude` |
 | `status` | `running`, `waiting` (on the session's own agent), `paused` (by the debugger or a fork), `done` (nothing left until a handler fires), or `failed` with `error`; a failed run takes inputs but runs nothing |

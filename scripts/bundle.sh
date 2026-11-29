@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Build rook's bundles for a release: one tarball per platform holding the host tools, setup.sh and the
-# rookrt, rook-gdb and rookcc binaries, plus the installer the site serves as /install.sh.
+# runa-rt, runa-gdb and runa-cc binaries, plus the installer the site serves as /install.sh.
 #
 #   scripts/bundle.sh [out-dir]
 #
-# The version is this workspace's. rook-gdb and rookcc are built from checkouts beside this one (or
-# ROOK_GDB_DIR, ROOKCC_DIR). Linux binaries are static musl builds made with cargo-zigbuild, so zig and
+# The version is this workspace's. runa-gdb and runa-cc are built from checkouts beside this one (or
+# RUNA_GDB_DIR, RUNA_CC_DIR). Linux binaries are static musl builds made with cargo-zigbuild, so zig and
 # cargo-zigbuild must be installed (brew install zig; cargo install cargo-zigbuild) together with the
 # x86_64-unknown-linux-musl and aarch64-unknown-linux-musl targets.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="${1:-$root/target/bundles}"
-gdb_dir="${ROOK_GDB_DIR:-$root/../rook-gdb}"
-rookcc_dir="${ROOKCC_DIR:-$root/../rookcc}"
+gdb_dir="${RUNA_GDB_DIR:-$root/../runa-gdb}"
+runa_cc_dir="${RUNA_CC_DIR:-$root/../runa-cc}"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
 [ -n "$version" ] || { echo "bundle: no version in $root/Cargo.toml" >&2; exit 1; }
 
@@ -48,9 +48,9 @@ for entry in "${list_platforms[@]}"; do
   find "$stage" -name __pycache__ -prune -exec rm -rf {} +
   cp "$root/host/setup.sh" "$stage/setup.sh"
   echo "$version" > "$stage/VERSION"
-  cp "$(build "$root" rookrt "$target")" "$stage/dist/rookrt"
-  cp "$(build "$gdb_dir" rook-gdb "$target")" "$stage/dist/rook-gdb"
-  cp "$(build "$rookcc_dir" rookcc "$target")" "$stage/dist/rookcc"
+  cp "$(build "$root" runa-rt "$target")" "$stage/dist/runa-rt"
+  cp "$(build "$gdb_dir" runa-gdb "$target")" "$stage/dist/runa-gdb"
+  cp "$(build "$runa_cc_dir" runa-cc "$target")" "$stage/dist/runa-cc"
   tar -czf "$out/$name-$platform.tar.gz" -C "$out/stage-$platform" "$name"
   rm -rf "$out/stage-$platform"
 done
