@@ -628,6 +628,17 @@ elif sys.argv[1] == "debug-request":
     if request["command"] == "bogus":
         sys.stderr.write("rookrt: no such request: bogus\n")
         sys.exit(1)
+    if request["command"] == "agentAsk":
+        import time
+        while not os.path.exists(os.environ["FAKE_ROOKRT_ASK_RELEASE"]):
+            time.sleep(0.01)
+        if request["arguments"].get("question") == "crash":
+            sys.stderr.write("rookrt: the store failed\n")
+            sys.exit(1)
+        print(json.dumps({"response": {"seq": 1, "type": "response", "request_seq": request["seq"], "success": True,
+            "command": "agentAsk", "body": {"answer": "I was never told.", "fork": "fork-1", "harness": "claude"}},
+            "events": []}))
+        sys.exit(0)
     thread = request.get("arguments", {}).get("threadId", 1)
     print(json.dumps({"response": {"seq": 1, "type": "response", "request_seq": request["seq"], "success": True,
         "command": request["command"], "body": {"instruction": {"text": f"Step for {thread}.", "threadId": thread, "job": None}}},

@@ -791,6 +791,70 @@ class RookrtDebugTest(FakeRookrtTest):
         report = self.request({"seq": 5, "type": "request", "command": "bogus"})
         self.assertEqual((report["status"], report["reason"]), ("failed", "no such request: bogus"))
 
+    def ask(self, delivery_id: str, question: str) -> None:
+        self.desk.accept({
+            "id": delivery_id,
+            "agent_id": SESSION,
+            "text": "",
+            "sender": {"kind": "person", "id": "user"},
+            "created_at": "2026-11-29T00:00:00.000+00:00",
+            "kind": "caw",
+            "options": {"command": "request", "request": {
+                "seq": 7, "type": "request", "command": "agentAsk", "arguments": {"question": question},
+            }},
+        })
+
+    def process_until(self, delivery_id: str, status: str) -> dict[str, object]:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self.desk.process(accepts_prompts=True)
+            map_report = next((report for report in self.desk.unreported() if report["id"] == delivery_id), None)
+            if map_report is not None and map_report["status"] == status:
+                return map_report
+            time.sleep(0.02)
+        self.fail(f"{delivery_id} never became {status}")
+
+    def test_asking_a_copy_of_the_agent_waits_beside_the_link_and_types_nothing(self) -> None:
+        release = self.home / "release-ask"
+        with mock.patch.dict(os.environ, {"FAKE_ROOKRT_ASK_RELEASE": str(release)}):
+            self.ask("d-ask", "what do you not know?")
+            started_at = time.monotonic()
+            self.desk.process(accepts_prompts=True)
+            self.assertLess(time.monotonic() - started_at, 2)
+            [map_waiting] = self.desk.unreported()
+            self.assertEqual(
+                (map_waiting["status"], map_waiting["reason"]),
+                ("waiting", "asking a copy of the agent"),
+            )
+            self.desk.mark_reported("d-ask")
+            self.desk.process(accepts_prompts=True)
+            self.assertEqual(self.desk.unreported(), [])
+            release.touch()
+            map_report = self.process_until("d-ask", "delivered")
+        self.assertEqual(map_report["result"]["response"]["body"], {"answer": "I was never told.", "fork": "fork-1", "harness": "claude"})
+        self.assertEqual(self.typer.list_typed, [])
+        self.assertEqual(self.list_calls()[-1]["argv"][:3], ["debug-request", "--session", SESSION])
+
+    def test_an_ask_that_fails_or_outlives_its_rook_link_fails_with_why(self) -> None:
+        release = self.home / "release-ask"
+        release.touch()
+        with mock.patch.dict(os.environ, {"FAKE_ROOKRT_ASK_RELEASE": str(release)}):
+            self.ask("d-crash", "crash")
+            self.desk.process(accepts_prompts=True)
+            map_report = self.process_until("d-crash", "failed")
+        self.assertEqual(map_report["reason"], "the store failed")
+        self.ask("d-lost", "anything")
+        map_record = json.loads(self.desk._path("d-lost").read_text())
+        map_record["is_started"] = True
+        self.desk._save(map_record)
+        restarted = rook_link.DeliveryDesk(self.typer)
+        restarted.process(accepts_prompts=True)
+        map_report = next(report for report in restarted.unreported() if report["id"] == "d-lost")
+        self.assertEqual(
+            (map_report["status"], map_report["reason"]),
+            ("failed", "rook-link restarted while it asked a copy of the agent"),
+        )
+
     def test_a_session_rook_gdb_starts_runs_under_the_debugger(self) -> None:
         self.assertEqual(rook_link.DeliveryDesk.DESK_DEBUG_ENV, "ROOKRT_MODE")
 

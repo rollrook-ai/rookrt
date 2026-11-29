@@ -904,6 +904,24 @@ class RookRuntime:
         return cls.RUNTIME_MODE_DEBUG if is_debug else cls.RUNTIME_MODE_USE
 
     @classmethod
+    def command(cls, list_args: list[str]) -> list[str]:
+        """The command line of one rookrt command.
+
+        Args:
+            list_args: its arguments, after `rookrt`
+
+        Returns:
+            the runtime's executable, then the arguments
+
+        Raises:
+            RookClientError: if rookrt is not installed
+        """
+        binary = cls.binary()
+        if binary is None:
+            raise RookClientError("rookrt is not installed; run rook's setup.sh again")
+        return [str(binary), *list_args]
+
+    @classmethod
     def call(cls, list_args: list[str], stdin: str = "") -> str:
         """Run one rookrt command and return what it printed.
 
@@ -917,12 +935,10 @@ class RookRuntime:
         Raises:
             RookClientError: if rookrt is not installed, fails or takes too long
         """
-        binary = cls.binary()
-        if binary is None:
-            raise RookClientError("rookrt is not installed; run rook's setup.sh again")
+        list_command = cls.command(list_args)
         try:
             completed = subprocess.run(
-                [str(binary), *list_args],
+                list_command,
                 input=stdin,
                 capture_output=True,
                 text=True,
@@ -974,7 +990,20 @@ class RookRuntime:
         Raises:
             RookClientError: if rookrt refuses the request, with what it said
         """
-        output = cls.call(["debug-request", "--session", session_id, "--json", json.dumps(map_request)])
+        return cls.exchange_of(cls.call(cls.debug_request_arguments(session_id, map_request)))
+
+    @staticmethod
+    def debug_request_arguments(session_id: str, map_request: dict[str, object]) -> list[str]:
+        """The arguments of `rookrt debug-request` for one protocol request on the run a session drives."""
+        return ["debug-request", "--session", session_id, "--json", json.dumps(map_request)]
+
+    @staticmethod
+    def exchange_of(output: str) -> dict[str, object]:
+        """The exchange `rookrt debug-request` printed: the `response` and the `events` the request caused.
+
+        Raises:
+            ValueError: if what it printed is not JSON
+        """
         map_exchange = json.loads(output)
         return map_exchange if isinstance(map_exchange, dict) else {}
 

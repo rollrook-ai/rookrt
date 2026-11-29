@@ -15,6 +15,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -815,6 +816,79 @@ class RookSignIn:
             os.close(self._master_fd)
 
 
+class AgentAsking:
+    """One `agentAsk` protocol request under way on this machine: `rookrt debug-request` asking a copy of a
+    run's agent a question, which takes as long as the copy takes to answer, so it runs beside the link's
+    loop rather than in it. What rookrt prints goes to files, so a long answer never fills a pipe."""
+
+    """rookrt gives the copy 300 seconds; past this the request itself is stopped."""
+    ASKING_TIMEOUT_SECONDS = 330
+    ASKING_ERROR_TAIL_CHARS = 300
+
+    def __init__(self, session_id: str, map_request: dict[str, object]) -> None:
+        list_command = rook_client.RookRuntime.command(
+            rook_client.RookRuntime.debug_request_arguments(session_id, map_request),
+        )
+        self._stdout = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+        self._stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+        self._started_at = time.monotonic()
+        try:
+            self._process = subprocess.Popen(
+                list_command,
+                stdin=subprocess.DEVNULL,
+                stdout=self._stdout,
+                stderr=self._stderr,
+                start_new_session=True,
+            )
+        except OSError as err:
+            self.close()
+            raise RookLinkError(f"rookrt debug-request did not run: {err.strerror or err}") from err
+
+    @property
+    def is_running(self) -> bool:
+        """Whether rookrt is still asking."""
+        return self._process.poll() is None
+
+    @property
+    def is_overdue(self) -> bool:
+        """Whether it has run past the time the ask is given."""
+        return time.monotonic() - self._started_at > self.ASKING_TIMEOUT_SECONDS
+
+    def exchange(self) -> dict[str, object]:
+        """The exchange rookrt printed, once it has ended.
+
+        Returns:
+            the `response`, with the copy's answer in its body, and the `events`
+
+        Raises:
+            RookLinkError: if rookrt failed or printed what does not read, with what it said
+        """
+        self._stdout.seek(0)
+        self._stderr.seek(0)
+        output = self._stdout.read()
+        error = self._stderr.read().strip().removeprefix("rookrt: ")
+        if self._process.returncode != 0:
+            raise RookLinkError(error[-self.ASKING_ERROR_TAIL_CHARS:] or f"rookrt debug-request exited with status {self._process.returncode}")
+        try:
+            return rook_client.RookRuntime.exchange_of(output)
+        except ValueError as err:
+            raise RookLinkError(f"rookrt printed what is not an exchange: {output[-self.ASKING_ERROR_TAIL_CHARS:]}") from err
+
+    def cancel(self) -> None:
+        """Stop the request, and the copy it runs, if it still runs."""
+        if self.is_running:
+            try:
+                os.killpg(self._process.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            self._process.wait()
+
+    def close(self) -> None:
+        """Let go of the files rookrt printed into."""
+        self._stdout.close()
+        self._stderr.close()
+
+
 class FolderTrust:
     """The answer to the question a code agent asks the first time it starts in a directory, whether the
     user trusts the files there, given ahead for a session RollRook or Raven starts, which no one is at the
@@ -926,6 +1000,9 @@ class DeliveryDesk:
     agent in it."""
     DESK_DEBUG_REQUEST = "request"
     DESK_AGENT_THREAD = 1
+    """The protocol request that asks a copy of the run's agent, which runs beside the link until it answers."""
+    DESK_AGENT_ASK = "agentAsk"
+    DESK_ASKING_REASON = "asking a copy of the agent"
     DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
     DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
     DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
@@ -939,6 +1016,7 @@ class DeliveryDesk:
         self._map_typed_at: dict[str, float] = {}
         self._map_loads: dict[str, subprocess.Popen[str]] = {}
         self._map_signins: dict[str, RookSignIn] = {}
+        self._map_asks: dict[str, AgentAsking] = {}
         self.is_accounts_stale = False
 
     @property
@@ -1282,13 +1360,16 @@ class DeliveryDesk:
     def _debug_request(self, map_record: dict[str, object], session_id: str) -> None:
         """Carry out one rook-gdb protocol request on the session's run, reporting the exchange; a step the
         response hands the session's own agent (thread 1) is typed into its pane, while a subagent's waits
-        for its next turn."""
+        for its next turn. `agentAsk` runs beside the link instead, and types nothing."""
         map_request = (map_record["delivery"].get("options") or {}).get("request")
         if not isinstance(map_request, dict):
             self._finish(map_record, "failed", "a debugger request needs its request")
             return
         if rook_client.LegacyCawRun.is_active(session_id):
             self._finish(map_record, "failed", "the session's program runs under rook-caw, which takes only rook-gdb's old commands")
+            return
+        if map_request.get("command") == self.DESK_AGENT_ASK:
+            self._ask(map_record, session_id, map_request)
             return
         try:
             map_exchange = rook_client.RookRuntime.debug_request(session_id, map_request)
@@ -1311,6 +1392,41 @@ class DeliveryDesk:
                 map_exchange["typing_error"] = err.message
         map_record["result"] = map_exchange
         self._finish(map_record, "delivered", f"ran {map_request.get('command')}")
+
+    def _ask(self, map_record: dict[str, object], session_id: str, map_request: dict[str, object]) -> None:
+        """Move an `agentAsk` request on: start rookrt asking a copy of the run's agent, report it waiting
+        while the copy answers, then report the exchange as any other request's. One a restarted rook-link
+        no longer holds fails, as its answer is lost."""
+        delivery_id = str(map_record["delivery"]["id"])
+        asking = self._map_asks.get(delivery_id)
+        if asking is None:
+            if map_record.get("is_started"):
+                self._finish(map_record, "failed", "rook-link restarted while it asked a copy of the agent")
+                return
+            try:
+                asking = AgentAsking(session_id, map_request)
+            except rook_client.RookClientError as err:
+                self._finish(map_record, "failed", err.message)
+                return
+            self._map_asks[delivery_id] = asking
+            map_record["is_started"] = True
+            self._finish(map_record, self.DESK_OPEN, self.DESK_ASKING_REASON)
+            return
+        if asking.is_running and not asking.is_overdue:
+            return
+        del self._map_asks[delivery_id]
+        try:
+            if asking.is_running:
+                asking.cancel()
+                self._finish(map_record, "failed", f"the copy of the agent did not answer within {AgentAsking.ASKING_TIMEOUT_SECONDS} seconds")
+                return
+            map_record["result"] = asking.exchange()
+        except rook_client.RookClientError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        finally:
+            asking.close()
+        self._finish(map_record, "delivered", f"ran {self.DESK_AGENT_ASK}")
 
     @staticmethod
     def _debug_legacy(session_id: str, command: str, list_args: list[str]) -> dict[str, object]:
