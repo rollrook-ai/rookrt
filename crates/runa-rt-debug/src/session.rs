@@ -1024,6 +1024,7 @@ impl DebugSession {
             added,
             map_lines: listing.entry_lines(places()),
             map_files: listing.file_lines(places()),
+            entry: Machine::source_name(machine.program(), 0),
         }
     }
 

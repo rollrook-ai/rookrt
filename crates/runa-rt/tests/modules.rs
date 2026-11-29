@@ -76,6 +76,7 @@ fn the_protocol_breaks_in_another_file_and_names_the_file_of_every_place() {
     assert_eq!(body(&set_entry)["breakpoints"][0]["file"], "main.runa");
     let listed = request(&rt, "m1", "breakpoints", json!({}));
     assert_eq!(body(&listed)["breakpoints"].as_array().unwrap().len(), 2);
+    assert_eq!(body(&listed)["entry"], "main.runa");
     assert_eq!(
         body(&listed)["files"][DIAGNOSE_FILE][line.to_string()],
         "  do \"Diagnose {signal} above {threshold}.\""
@@ -95,6 +96,7 @@ fn the_protocol_breaks_in_another_file_and_names_the_file_of_every_place() {
         .unwrap()
         .clone();
     assert_eq!(stopped["body"]["file"], DIAGNOSE_FILE);
+    assert_eq!(stopped["body"]["entry"], "main.runa");
     assert_eq!(stopped["body"]["line"], line);
     assert_eq!(
         stopped["body"]["lineText"],
@@ -123,6 +125,7 @@ fn the_protocol_breaks_in_another_file_and_names_the_file_of_every_place() {
     assert_eq!(body(&threshold)["result"], "\"0.8\"");
     let inspect = request(&rt, "m1", "inspect", json!({}));
     assert_eq!(body(&inspect)["run"]["paused"]["file"], DIAGNOSE_FILE);
+    assert_eq!(body(&inspect)["run"]["entry"], "main.runa");
     assert_eq!(
         body(&inspect)["files"][DIAGNOSE_FILE][line.to_string()],
         "  do \"Diagnose {signal} above {threshold}.\""

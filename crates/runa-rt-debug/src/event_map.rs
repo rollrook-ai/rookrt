@@ -4,7 +4,7 @@ use crate::protocol::{
     StoppedBody, TerminatedBody, ThreadEventBody,
 };
 use runa_bin::RunaBin;
-use runa_rt_core::{AnswerValue, BreakTarget, Event, EventBody, Job, PauseReason};
+use runa_rt_core::{AnswerValue, BreakTarget, Event, EventBody, Job, Machine, PauseReason};
 use serde::Serialize;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -203,6 +203,7 @@ impl<'a> EventMapper<'a> {
             list_hit_breakpoint_ids: Vec::new(),
             line,
             file: event.file().map(str::to_string),
+            entry: Machine::source_name(self.program, 0),
             line_text: line
                 .and_then(|line| self.listing.line_in(event.file(), line))
                 .map(str::to_string),

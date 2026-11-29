@@ -857,6 +857,9 @@ pub struct BreakpointListBody {
     /// The text of each line a breakpoint is on, file by file, the entry's included.
     #[serde(rename = "files", default)]
     pub map_files: FileLineTexts,
+    /// The program's entry file, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 /// What `answer` gives.
@@ -890,6 +893,9 @@ pub struct StoppedBody {
     /// The file of the line, as the runa-bin's `sources` name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// The program's entry file, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// That line's text.
     pub line_text: Option<String>,
     /// The task or handler it stopped in.

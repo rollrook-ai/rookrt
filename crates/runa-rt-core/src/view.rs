@@ -17,6 +17,10 @@ pub struct Inspection {
     pub session_id: Option<String>,
     /// The cookbook.
     pub cookbook: String,
+    /// The program's entry file, as the runa-bin's `sources` name it: the file a place names no
+    /// file for when it is told to the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// Use or debug.
     pub mode: Mode,
     /// Where it stands.
@@ -103,6 +107,7 @@ impl Machine {
             run_id: self.state.run_id.clone(),
             session_id: self.state.session_id.clone(),
             cookbook: self.state.cookbook.clone(),
+            entry: Machine::source_name(&self.program, 0),
             mode: self.state.mode,
             status: self.state.status.clone(),
             seq: self.state.seq,
