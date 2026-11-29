@@ -2811,6 +2811,9 @@ class RookClient:
     CLIENT_PROMPT_HOOK = "UserPromptSubmit"
     CLIENT_TOOL_DONE_HOOK = "PostToolUse"
     CLIENT_SUBAGENT_STOP_HOOK = "SubagentStop"
+    """Set on a copy of an agent rookrt makes to answer a debugger's question (`agentAsk`): its hooks do nothing,
+    so the copy neither moves the run nor shows up as an agent of its own."""
+    CLIENT_AGENT_COPY_ENV = "ROOK_AGENT_COPY"
     """The harnesses whose hooks take context to add to the conversation, as rook tells an agent of its teams."""
     CLIENT_CONTEXT_HARNESSES = frozenset({"claude"})
     CLIENT_MESSAGE_SEPARATOR = "\n\n---\n\n"
@@ -2851,11 +2854,13 @@ class RookClient:
     def hook(cls, harness: str) -> int:
         """Take one hook payload from stdin, queue its events, and start a sender. At SessionStart, note the
         pane the session runs in; at Stop, hand the agent the messages held for it, which keeps it going.
-        Never fails the agent.
+        Never fails the agent, and does nothing for a copy of an agent made to answer a debugger's question.
 
         Returns:
             always 0
         """
+        if os.environ.get(cls.CLIENT_AGENT_COPY_ENV):
+            return 0
         try:
             map_payload = json.loads(sys.stdin.read() or "{}")
             if not isinstance(map_payload, dict) or not cls.reports_session(harness):

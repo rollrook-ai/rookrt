@@ -160,6 +160,15 @@ class EntrypointTest(RookHomeTest):
         path = rook_client.RookPaths.queue_file()
         self.assertFalse(path.exists() and path.read_text().strip())
 
+    def test_a_copy_made_to_answer_a_debugger_is_left_out(self) -> None:
+        payload = json.dumps({"session_id": SESSION, "hook_event_name": "SessionStart", "cwd": str(self.home)})
+        with mock.patch.dict(os.environ, {"ROOK_AGENT_COPY": "1", "CLAUDE_CODE_ENTRYPOINT": "cli"}), \
+                mock.patch.object(sys, "stdin", io.StringIO(payload)):
+            self.assertEqual(rook_client.RookClient.hook("claude"), 0)
+        path = rook_client.RookPaths.queue_file()
+        self.assertFalse(path.exists() and path.read_text().strip())
+        self.assertIsNone(rook_client.AgentPane.of(SESSION))
+
     def test_a_terminal_session_and_an_unknown_one_are_reported(self) -> None:
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "cli"}):
             self.assertTrue(rook_client.RookClient.reports_session("claude"))

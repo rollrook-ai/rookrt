@@ -599,6 +599,8 @@ cmd_upload() {
   # handed to a detached copy of this script.
   _agent="${1:-}"
   case "$_agent" in claude|codex) ;; *) exit 0 ;; esac
+  # A copy of an agent made to answer a debugger's question is not a session of its own.
+  [ -z "${ROOK_AGENT_COPY:-}" ] || exit 0
   [ -f "$ROOK_CONNECT_FILE" ] || exit 0
   mkdir -p "$ROOK_STATE_DIR" 2>/dev/null || exit 0
   _payload="$(mktemp "$ROOK_STATE_DIR/payload.XXXXXX")" || exit 0
