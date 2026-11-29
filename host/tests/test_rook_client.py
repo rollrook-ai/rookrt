@@ -232,10 +232,10 @@ class TranscriptLinesTest(unittest.TestCase):
         )
 
 
-class PlaybookEventsTest(unittest.TestCase):
-    def test_a_loaded_playbook_is_followed_and_its_skills_mounted(self) -> None:
+class CookbookEventsTest(unittest.TestCase):
+    def test_a_loaded_cookbook_is_followed_and_its_skills_mounted(self) -> None:
         map_resolved = {"id": "backend-review", "skills": [{"skill_id": "review"}, {"skill_id": "lint"}]}
-        list_events = rook_client.PlaybookEvents.of(SESSION, map_resolved)
+        list_events = rook_client.CookbookEvents.of(SESSION, map_resolved)
         self.assertEqual(
             [(event["verb"], event["object"]["id"]) for event in list_events],
             [("follows", "backend-review"), ("mounts", "review"), ("mounts", "lint")],
@@ -416,14 +416,14 @@ class AgentCommandsTest(QueueAndSendTest):
 
     def test_runa_gdb_carries_a_command_to_the_rook_and_shows_what_it_answers(self) -> None:
         self.start_agent("debugged", "idle", "2026-11-23T01:00:00.000+00:00")
-        self.report([{"actor": {"kind": "agent", "id": "debugged"}, "verb": "caw", "detail": {"playbook": "pb", "mode": "debug", "kind": "paused", "line": 3}}])
+        self.report([{"actor": {"kind": "agent", "id": "debugged"}, "verb": "caw", "detail": {"cookbook": "pb", "mode": "debug", "kind": "paused", "line": 3}}])
 
         def answer_as_the_rook() -> None:
             for _ in range(100):
                 list_open = self.server.default_space().deliveries.open_for_rook("studio")
                 if list_open:
                     self.server.default_space().deliveries.report("studio", list_open[0].id, "delivered", "ran inspect", None, {"state": {
-                        "playbook": "pb",
+                        "cookbook": "pb",
                         "mode": "debug",
                         "status": "paused",
                         "frames": [{"kind": "call", "label": "task t", "line": 3, "scope": {"n": "1"}}],
@@ -488,16 +488,16 @@ class AgentCommandsTest(QueueAndSendTest):
             self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src/api"]), 1)
         self.assertIn("offline", stderr.getvalue())
 
-    def test_a_new_session_is_proposed_with_values_for_its_playbooks_start_task(self) -> None:
+    def test_a_new_session_is_proposed_with_values_for_its_cookbooks_start_task(self) -> None:
         self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
-        self.server.default_space().catalog.create("playbook", {"id": "release", "name": "Release"})
-        output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src", "--playbook", "release", "--arg", "version=2.4"])
+        self.server.default_space().catalog.create("cookbook", {"id": "release", "name": "Release"})
+        output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src", "--cookbook", "release", "--arg", "version=2.4"])
         proposal = json.loads(output.splitlines()[0])["proposal"]
         self.assertEqual(proposal["args"], {"version": "2.4"})
         stderr = io.StringIO()
         with mock.patch.object(sys, "stderr", stderr):
             self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--arg", "version=2.4"]), 1)
-        self.assertIn("--playbook", stderr.getvalue())
+        self.assertIn("--cookbook", stderr.getvalue())
 
     def test_a_new_session_is_proposed_as_an_account_the_rook_reports(self) -> None:
         self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected", "detail": {"accounts": [
@@ -512,43 +512,43 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertIn("no claude account", stderr.getvalue())
         with mock.patch.object(sys, "stderr", stderr):
             self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--debug"]), 1)
-        self.assertIn("--playbook", stderr.getvalue())
+        self.assertIn("--cookbook", stderr.getvalue())
 
-    def test_a_playbook_is_proposed_for_a_running_agent_and_sent_directly_by_a_person(self) -> None:
+    def test_a_cookbook_is_proposed_for_a_running_agent_and_sent_directly_by_a_person(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
         stderr = io.StringIO()
         with mock.patch.object(sys, "stderr", stderr):
-            self.assertEqual(rook_client.main(["propose", "playbook", "busy", "review"]), 1)
-        self.assertIn("no such playbook", stderr.getvalue())
-        self.server.default_space().catalog.create("playbook", {"id": "review", "name": "Review", "skills": []})
-        output = self.run_client(["propose", "playbook", "busy", "review", "review", "the", "diff"])
+            self.assertEqual(rook_client.main(["propose", "cookbook", "busy", "review"]), 1)
+        self.assertIn("no such cookbook", stderr.getvalue())
+        self.server.default_space().catalog.create("cookbook", {"id": "review", "name": "Review", "skills": []})
+        output = self.run_client(["propose", "cookbook", "busy", "review", "review", "the", "diff"])
         proposal = json.loads(output.splitlines()[0])["proposal"]
-        self.assertEqual((proposal["action"], proposal["playbook"], proposal["text"]), ("playbook", "review", "review the diff"))
+        self.assertEqual((proposal["action"], proposal["cookbook"], proposal["text"]), ("cookbook", "review", "review the diff"))
         self.assertEqual(self.server.default_space().deliveries.list_recent(agent_id="busy", limit=10), [])
-        self.run_client(["playbook", "busy", "review", "--as-person"])
+        self.run_client(["cookbook", "busy", "review", "--as-person"])
         list_sent = self.server.default_space().deliveries.list_recent(agent_id="busy", limit=10)
-        self.assertEqual([(delivery.kind, delivery.map_options) for delivery in list_sent], [("playbook", {"playbook": "review"})])
+        self.assertEqual([(delivery.kind, delivery.map_options) for delivery in list_sent], [("cookbook", {"cookbook": "review"})])
 
-    def test_an_edit_to_a_playbook_is_proposed_only_when_the_program_still_parses(self) -> None:
+    def test_an_edit_to_a_cookbook_is_proposed_only_when_the_program_still_parses(self) -> None:
         source = 'rule "be brief"\ntask go\n  do "Go."\nstart go\n'
-        self.server.default_space().catalog.create("playbook", {"id": "review", "name": "Review", "source": source})
+        self.server.default_space().catalog.create("cookbook", {"id": "review", "name": "Review", "source": source})
         output = self.run_client([
-            "propose", "edit-playbook", "review", "--lines", "3",
+            "propose", "edit-cookbook", "review", "--lines", "3",
             "--text", '  do "Read the diff."\n  do "Go."', "--summary", "read first",
         ])
         proposal = json.loads(output.splitlines()[0])["proposal"]
-        self.assertEqual((proposal["action"], proposal["playbook"], proposal["agent_title"], proposal["text"]), ("edit_playbook", "review", "Review", "read first"))
+        self.assertEqual((proposal["action"], proposal["cookbook"], proposal["agent_title"], proposal["text"]), ("edit_cookbook", "review", "Review", "read first"))
         self.assertEqual(proposal["payload"], {
             "start_line": 3,
             "end_line": 3,
             "original": '  do "Go."\n',
             "replacement": '  do "Read the diff."\n  do "Go."\n',
         })
-        self.assertEqual(self.server.default_space().playbooks.get("review").source, source)
+        self.assertEqual(self.server.default_space().cookbooks.get("review").source, source)
         stderr = io.StringIO()
         with mock.patch.object(sys, "stderr", stderr):
-            self.assertEqual(rook_client.main(["propose", "edit-playbook", "review", "--lines", "3", "--text", "  dance"]), 1)
-            self.assertEqual(rook_client.main(["propose", "edit-playbook", "review", "--lines", "4-9", "--text", "x"]), 1)
+            self.assertEqual(rook_client.main(["propose", "edit-cookbook", "review", "--lines", "3", "--text", "  dance"]), 1)
+            self.assertEqual(rook_client.main(["propose", "edit-cookbook", "review", "--lines", "4-9", "--text", "x"]), 1)
         self.assertIn("would not parse", stderr.getvalue())
         self.assertIn("lines 1 to 4", stderr.getvalue())
 
@@ -620,9 +620,9 @@ elif sys.argv[1:3] == ["run", "start"]:
 elif sys.argv[1:3] == ["run", "params"]:
     print(json.dumps({"task": "release", "params": ["version", "notes"]}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "Stop":
-    print(json.dumps({"decision": "block", "reason": "[playbook pb, line 2] Step one.", "systemMessage": "playbook warning: w"}))
+    print(json.dumps({"decision": "block", "reason": "[cookbook pb, line 2] Step one.", "systemMessage": "cookbook warning: w"}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "Standing rules of playbook pb:\n- be brief"}}))
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "Standing rules of cookbook pb:\n- be brief"}}))
 elif sys.argv[1] == "debug-request":
     request = json.loads(sys.argv[sys.argv.index("--json") + 1])
     if request["command"] == "bogus":
@@ -644,7 +644,7 @@ elif sys.argv[1] == "debug-request":
         "command": request["command"], "body": {"instruction": {"text": f"Step for {thread}.", "threadId": thread, "job": None}}},
         "events": [{"type": "event", "event": "continued", "body": {"threadId": thread}}]}))
 elif sys.argv[1] == "debug":
-    print(json.dumps({"state": {"playbook": "pb", "threads": []}, "instruction": "Go on."}))
+    print(json.dumps({"state": {"cookbook": "pb", "threads": []}, "instruction": "Go on."}))
 """
 
 
@@ -669,36 +669,36 @@ class FakeRunaRtTest(RookHomeTest):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
 
-class PlaybookRunTest(FakeRunaRtTest):
-    """The session's hooks going to the runa-rt run its pane's playbook drives."""
+class CookbookRunTest(FakeRunaRtTest):
+    """The session's hooks going to the runa-rt run its pane's cookbook drives."""
 
     def setUp(self) -> None:
         super().setUp()
         with mock.patch.dict(os.environ, {"TMUX": "/tmp/t.sock,1,0", "TMUX_PANE": "%1"}):
             rook_client.AgentPane.record(SESSION, "claude", str(self.home))
         rook_client.AgentStateMemo.is_new(SESSION, "idle")
-        self.write_playbook("pb")
-        self.pane_playbook = "pb"
+        self.write_cookbook("pb")
+        self.pane_cookbook = "pb"
         patcher = mock.patch.object(
-            rook_client.PlaybookRun,
-            "playbook_of_pane",
-            side_effect=lambda socket, pane: self.pane_playbook,
+            rook_client.CookbookRun,
+            "cookbook_of_pane",
+            side_effect=lambda socket, pane: self.pane_cookbook,
         )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.pane_args = ""
         patcher = mock.patch.object(
-            rook_client.PlaybookRun,
+            rook_client.CookbookRun,
             "args_of_pane",
             side_effect=lambda socket, pane: self.pane_args,
         )
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def write_playbook(self, playbook_id: str) -> None:
-        resolved = rook_client.PlaybookRun.playbooks_dir() / f"{playbook_id}.json"
+    def write_cookbook(self, cookbook_id: str) -> None:
+        resolved = rook_client.CookbookRun.cookbooks_dir() / f"{cookbook_id}.json"
         resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved.write_text(json.dumps({"id": playbook_id, "source": "...", "runa_bin": {"format": "runa-bin", "id": playbook_id}}))
+        resolved.write_text(json.dumps({"id": cookbook_id, "source": "...", "runa_bin": {"format": "runa-bin", "id": cookbook_id}}))
 
     def hook(self, map_payload: dict[str, object]) -> str:
         stdout = io.StringIO()
@@ -715,12 +715,12 @@ class PlaybookRunTest(FakeRunaRtTest):
         output = json.loads(self.hook({"hook_event_name": "Stop"}))
         self.assertEqual(output["decision"], "block")
         self.assertIn("Step one.", output["reason"])
-        self.assertEqual(output["systemMessage"], "playbook warning: w")
+        self.assertEqual(output["systemMessage"], "cookbook warning: w")
         list_calls = self.list_calls()
         self.assertEqual([call["argv"][:2] for call in list_calls], [["run", "start"], ["hook", "claude"], ["hook", "claude"]])
         start = list_calls[0]["argv"]
         self.assertEqual(start[start.index("--mode") + 1], "use")
-        self.assertEqual(start[start.index("--playbook") + 1], "pb")
+        self.assertEqual(start[start.index("--cookbook") + 1], "pb")
         program = Path(start[start.index("--program") + 1])
         self.assertEqual(json.loads(program.read_text()), {"format": "runa-bin", "id": "pb"})
         self.assertEqual(json.loads(list_calls[2]["stdin"])["hook_event_name"], "Stop")
@@ -731,21 +731,21 @@ class PlaybookRunTest(FakeRunaRtTest):
         self.assertIn("the api is up", output["reason"])
         self.assertIn("Step one.", output["reason"])
 
-    def test_a_new_playbook_in_the_pane_starts_a_new_run_in_the_same_mode(self) -> None:
+    def test_a_new_cookbook_in_the_pane_starts_a_new_run_in_the_same_mode(self) -> None:
         with mock.patch.dict(os.environ, {"RUNA_RT_MODE": "debug"}):
             self.hook({"hook_event_name": "Stop"})
-        self.write_playbook("other")
-        self.pane_playbook = "other"
+        self.write_cookbook("other")
+        self.pane_cookbook = "other"
         self.hook({"hook_event_name": "Stop"})
         list_starts = [call["argv"] for call in self.list_calls() if call["argv"][:2] == ["run", "start"]]
         self.assertEqual(len(list_starts), 2)
         self.assertEqual([start[start.index("--mode") + 1] for start in list_starts], ["debug", "debug"])
-        self.assertEqual(list_starts[1][list_starts[1].index("--playbook") + 1], "other")
+        self.assertEqual(list_starts[1][list_starts[1].index("--cookbook") + 1], "other")
 
-    def test_a_pane_without_a_playbook_or_a_program_drives_no_run(self) -> None:
-        self.pane_playbook = ""
+    def test_a_pane_without_a_cookbook_or_a_program_drives_no_run(self) -> None:
+        self.pane_cookbook = ""
         self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
-        self.pane_playbook = "missing"
+        self.pane_cookbook = "missing"
         self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
         self.assertEqual(self.list_calls(), [])
 
@@ -753,8 +753,8 @@ class PlaybookRunTest(FakeRunaRtTest):
         self.hook({"hook_event_name": "Stop"})
         [start] = [call["argv"] for call in self.list_calls() if call["argv"][:2] == ["run", "start"]]
         self.assertNotIn("--args", start)
-        self.write_playbook("other")
-        self.pane_playbook = "other"
+        self.write_cookbook("other")
+        self.pane_cookbook = "other"
         self.pane_args = json.dumps({"version": "2.4"})
         self.hook({"hook_event_name": "Stop"})
         start = [call["argv"] for call in self.list_calls() if call["argv"][:2] == ["run", "start"]][-1]
@@ -765,18 +765,18 @@ class PlaybookRunTest(FakeRunaRtTest):
             self.assertEqual(self.hook({"hook_event_name": "Stop"}), "")
             output = json.loads(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))
         self.assertIn("task release takes version; give it a value", output["systemMessage"])
-        self.assertIn("Pick the playbook again", output["systemMessage"])
-        self.assertIsNone(rook_client.PlaybookRun.noted(SESSION))
+        self.assertIn("Pick the cookbook again", output["systemMessage"])
+        self.assertIsNone(rook_client.CookbookRun.noted(SESSION))
 
     def test_the_picker_asks_a_line_for_each_start_parameter(self) -> None:
         stderr = io.StringIO()
         with mock.patch.object(sys, "stdin", io.StringIO("2.4\nit's done\n")), mock.patch.object(sys, "stderr", stderr):
-            self.assertEqual(rook_client.PlaybookRun.ask_arguments("pb"), {"version": "2.4", "notes": "it's done"})
+            self.assertEqual(rook_client.CookbookRun.ask_arguments("pb"), {"version": "2.4", "notes": "it's done"})
         self.assertIn("version: ", stderr.getvalue())
         with mock.patch.object(sys, "stdin", io.StringIO("2.4\n")), mock.patch.object(sys, "stderr", stderr):
             with self.assertRaises(rook_client.RookClientError):
-                rook_client.PlaybookRun.ask_arguments("pb")
-        self.assertEqual(rook_client.PlaybookRun.ask_arguments("missing"), {})
+                rook_client.CookbookRun.ask_arguments("pb")
+        self.assertEqual(rook_client.CookbookRun.ask_arguments("missing"), {})
 
     def test_arg_specs_give_text_values_by_name(self) -> None:
         self.assertEqual(

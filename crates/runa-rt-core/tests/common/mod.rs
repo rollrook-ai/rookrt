@@ -59,7 +59,7 @@ impl Driver {
         let options = RunOptions {
             run_id: "r1".to_string(),
             session_id: Some(SESSION.to_string()),
-            playbook: "pb".to_string(),
+            cookbook: "pb".to_string(),
             project: "/project".to_string(),
             mode: Mode::Use,
             harness: None,
@@ -97,7 +97,7 @@ impl Driver {
         let options = RunOptions {
             run_id: "r1".to_string(),
             session_id: Some(SESSION.to_string()),
-            playbook: "pb".to_string(),
+            cookbook: "pb".to_string(),
             project: "/project".to_string(),
             mode,
             harness: harness.map(str::to_string),
@@ -285,7 +285,7 @@ pub fn started(source: &str, harness: Option<&str>) -> Machine {
     let options = RunOptions {
         run_id: "r1".to_string(),
         session_id: Some(SESSION.to_string()),
-        playbook: "pb".to_string(),
+        cookbook: "pb".to_string(),
         project: "/project".to_string(),
         mode: Mode::Use,
         harness: harness.map(str::to_string),

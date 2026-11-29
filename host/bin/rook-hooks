@@ -16,7 +16,7 @@
 
 set -u
 
-ROOK_OWNED_MARKER='rook-(agent|music|session|playbook|client)|rookrt hook'
+ROOK_OWNED_MARKER='rook-(agent|music|session|cookbook|client)|rookrt hook'
 ROOK_CONNECT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json"
 CLAUDE_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 CODEX_HOOKS="${CODEX_HOME:-$HOME/.codex}/hooks.json"
@@ -129,7 +129,7 @@ JSON
 }
 
 # ─── events ───────────────────────────────────────────────────────────
-# What each agent session is doing, and what it does to skills, playbooks
+# What each agent session is doing, and what it does to skills, cookbooks
 # and memory, reported to roost as events (docs/resources.md). Like the
 # upload hooks they only go in once a server is connected. The hook only
 # queues its events on disk and starts a sender, so it never waits on the
@@ -167,29 +167,29 @@ rook_codex_event_hooks() {
 JSON
 }
 
-# ─── playbooks ────────────────────────────────────────────────────────
-# SessionStart is where a new session is offered a playbook and told what
+# ─── cookbooks ────────────────────────────────────────────────────────
+# SessionStart is where a new session is offered a cookbook and told what
 # it loaded; UserPromptSubmit is what carries that over to a session whose
-# playbook was switched while it was running. Both only make sense once a
+# cookbook was switched while it was running. Both only make sense once a
 # server is connected, so they go in alongside the upload hooks.
 #
 # Neither is a tool hook, deliberately: SessionStart may put a picker on
 # screen and wait for an answer, and nothing that can block belongs on a
 # path that runs on every tool call.
-rook_claude_playbook_hooks() {
+rook_claude_cookbook_hooks() {
   cat <<'JSON'
 {
-  "SessionStart":     [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-playbook session-start claude" } ] } ],
-  "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-playbook context claude" } ] } ]
+  "SessionStart":     [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-cookbook session-start claude" } ] } ],
+  "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-cookbook context claude" } ] } ]
 }
 JSON
 }
 
-rook_codex_playbook_hooks() {
+rook_codex_cookbook_hooks() {
   cat <<'JSON'
 {
-  "SessionStart":     [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-playbook session-start codex" } ] } ],
-  "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-playbook context codex" } ] } ]
+  "SessionStart":     [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-cookbook session-start codex" } ] } ],
+  "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-cookbook context codex" } ] } ]
 }
 JSON
 }
@@ -224,13 +224,13 @@ rook_hook_set() {
     claude)
       _bar="$(rook_claude_hooks)"
       _up="$(rook_claude_upload_hooks)"
-      _pb="$(rook_claude_playbook_hooks)"
+      _pb="$(rook_claude_cookbook_hooks)"
       _ev="$(rook_claude_event_hooks)"
       ;;
     codex)
       _bar="$(rook_codex_hooks)"
       _up="$(rook_codex_upload_hooks)"
-      _pb="$(rook_codex_playbook_hooks)"
+      _pb="$(rook_codex_cookbook_hooks)"
       _ev="$(rook_codex_event_hooks)"
       ;;
     *) return 1 ;;

@@ -1060,12 +1060,12 @@ class DeliveryDesk:
     DESK_SIGNIN_KINDS = frozenset({"signin", "signin_code", "signin_cancel", "signout", "account_default"})
     """Named in a session a launch starts, which the session reports as it starts."""
     DESK_LAUNCH_ENV = "ROOK_LAUNCH"
-    """Named in a session runa-gdb starts, whose playbook's program runs under the debugger."""
+    """Named in a session runa-gdb starts, whose cookbook's program runs under the debugger."""
     DESK_DEBUG_ENV = "RUNA_RT_MODE"
     """Set to `0` in a session runa-gdb starts with `--no-stop-on-entry`, whose program runs straight on instead
     of stopping before its first statement."""
     DESK_STOP_ON_ENTRY_ENV = "RUNA_RT_STOP_ON_ENTRY"
-    """Holds, as JSON, the values a session's launch gives the parameters of its playbook's start task."""
+    """Holds, as JSON, the values a session's launch gives the parameters of its cookbook's start task."""
     DESK_ARGS_ENV = "RUNA_RT_ARGS"
     """A runa-gdb protocol request, which runa-rt answers with an exchange, and the thread of the session's own
     agent in it."""
@@ -1074,12 +1074,12 @@ class DeliveryDesk:
     """The protocol request that asks a copy of the run's agent, which runs beside the link until it answers."""
     DESK_AGENT_ASK = "agentAsk"
     DESK_ASKING_REASON = "asking a copy of the agent"
-    DESK_PLAYBOOK_TOOL = ".local/bin/rook-playbook"
+    DESK_COOKBOOK_TOOL = ".local/bin/rook-cookbook"
     DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
     DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
     """What ends a harness's options, so a first prompt that starts with a dash is read as text."""
     DESK_END_OF_OPTIONS = "--"
-    """How much of a failed playbook load's error the server is told."""
+    """How much of a failed cookbook load's error the server is told."""
     DESK_ERROR_TAIL_CHARS = 300
 
     def __init__(self, typer: PaneTyper) -> None:
@@ -1237,7 +1237,7 @@ class DeliveryDesk:
         if kind == "approve":
             self._approve(map_record, agent_pane)
             return
-        if kind == "playbook" and not self._load_playbook(map_record, agent_pane):
+        if kind == "cookbook" and not self._load_cookbook(map_record, agent_pane):
             return
         state = rook_client.AgentStateMemo.current(session_id)
         if state is None:
@@ -1322,8 +1322,8 @@ class DeliveryDesk:
         self._map_typed_at[agent_pane.session_id] = time.time()
         self._finish(map_record, "delivered", "interrupted the agent with Escape and typed it in")
 
-    def _load_playbook(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> bool:
-        """Load a playbook into the agent's project in place of the one its pane follows, as the picker does,
+    def _load_cookbook(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> bool:
+        """Load a cookbook into the agent's project in place of the one its pane follows, as the picker does,
         in the background, the agent told on its next turn.
 
         Returns:
@@ -1331,7 +1331,7 @@ class DeliveryDesk:
         """
         map_delivery = map_record["delivery"]
         delivery_id = str(map_delivery["id"])
-        playbook_id = str((map_delivery.get("options") or {}).get("playbook") or "")
+        cookbook_id = str((map_delivery.get("options") or {}).get("cookbook") or "")
         if not map_record.get("is_loaded"):
             process = self._map_loads.get(delivery_id)
             if process is None:
@@ -1345,9 +1345,9 @@ class DeliveryDesk:
                     map_environment["TMUX"] = f"{agent_pane.tmux_socket},0,0"
                 self._map_loads[delivery_id] = subprocess.Popen(
                     [
-                        str(Path.home() / self.DESK_PLAYBOOK_TOOL),
+                        str(Path.home() / self.DESK_COOKBOOK_TOOL),
                         "install",
-                        playbook_id,
+                        cookbook_id,
                         "--agent",
                         agent_pane.harness,
                         "--project",
@@ -1362,7 +1362,7 @@ class DeliveryDesk:
                     text=True,
                     env=map_environment,
                 )
-                map_record["reason"] = f"loading playbook {playbook_id}"
+                map_record["reason"] = f"loading cookbook {cookbook_id}"
                 map_record["is_reported"] = False
                 self._save(map_record)
                 return False
@@ -1372,12 +1372,12 @@ class DeliveryDesk:
             _, error = process.communicate()
             error = (error or "").strip()
             if process.returncode != 0:
-                self._finish(map_record, "failed", f"could not load playbook {playbook_id}: {error[-self.DESK_ERROR_TAIL_CHARS:]}")
+                self._finish(map_record, "failed", f"could not load cookbook {cookbook_id}: {error[-self.DESK_ERROR_TAIL_CHARS:]}")
                 return False
             map_record["is_loaded"] = True
             self._save(map_record)
         if not str(map_delivery.get("text") or "").strip():
-            self._finish(map_record, "delivered", f"loaded playbook {playbook_id}; the agent is told on its next turn")
+            self._finish(map_record, "delivered", f"loaded cookbook {cookbook_id}; the agent is told on its next turn")
             return False
         return True
 
@@ -1505,7 +1505,7 @@ class DeliveryDesk:
         caw = rook_client.LegacyCawRun.module()
         run = caw.CawRun.load(session_id)
         if run is None:
-            raise RookLinkError("the session runs no playbook program on this rook")
+            raise RookLinkError("the session runs no cookbook program on this rook")
         result = caw.CawDebugger.run_command(run, command, list_args)
         run.save()
         return result
@@ -1566,7 +1566,7 @@ class DeliveryDesk:
             command = f"{self.DESK_ARGS_ENV}={shlex.quote(json.dumps(map_args))} {command}"
         if folder_assignment:
             command = f"{folder_assignment} {command}"
-        if launch_id and (map_options.get("playbook") or map_options.get("skills")):
+        if launch_id and (map_options.get("cookbook") or map_options.get("skills")):
             command = f"{self._install_command(launch_id, harness, map_options)}; {command}"
         if folder_assignment:
             hooks = shlex.quote(str(Path.home() / self.DESK_HOOKS_TOOL))
@@ -1585,11 +1585,11 @@ class DeliveryDesk:
 
     @classmethod
     def _install_command(cls, launch_id: str, harness: str, map_options: dict[str, object]) -> str:
-        """The shell command that installs a launch's playbook and skills into the directory its session
+        """The shell command that installs a launch's cookbook and skills into the directory its session
         starts in, bound to the session's pane, before the session starts."""
-        install_id = str(map_options.get("playbook") or launch_id)
+        install_id = str(map_options.get("cookbook") or launch_id)
         return " ".join([
-            shlex.quote(str(Path.home() / cls.DESK_PLAYBOOK_TOOL)),
+            shlex.quote(str(Path.home() / cls.DESK_COOKBOOK_TOOL)),
             "install",
             shlex.quote(install_id),
             "--launch",
@@ -1720,7 +1720,7 @@ class RunLogForwarder:
 
     @classmethod
     def cursor_file(cls) -> Path:
-        """How far each run's log was sent, and the run's session, playbook and mode."""
+        """How far each run's log was sent, and the run's session, cookbook and mode."""
         return rook_client.RookPaths.state_dir() / "runa-rt-forwarded.json"
 
     @classmethod
@@ -1778,7 +1778,7 @@ class RunLogForwarder:
                     map_options = map_input.get("options") or {}
                     map_cursor.update({
                         "session": map_options.get("session_id"),
-                        "playbook": map_options.get("playbook"),
+                        "cookbook": map_options.get("cookbook"),
                         "mode": map_options.get("mode"),
                     })
                 if map_event.get("kind") in cls.MAP_FORWARD_STATUS:
@@ -1796,7 +1796,7 @@ class RunLogForwarder:
 
         Args:
             map_event: the line
-            map_cursor: the run's session, playbook, mode and status so far
+            map_cursor: the run's session, cookbook, mode and status so far
             run_id: the run
 
         Returns:
@@ -1808,7 +1808,7 @@ class RunLogForwarder:
         map_input = map_event.get("input") if isinstance(map_event.get("input"), dict) else {}
         map_detail: dict[str, object] = {
             "run": run_id,
-            "playbook": map_cursor.get("playbook") or "",
+            "cookbook": map_cursor.get("cookbook") or "",
             "mode": map_cursor.get("mode") or "use",
             "seq": map_event.get("seq"),
             "kind": map_event.get("kind"),
@@ -2063,7 +2063,7 @@ class RookLink:
         try:
             RunLogForwarder.forward()
         except OSError as err:
-            rook_client.EventQueue.log(f"could not read the playbook runs' logs: {err}")
+            rook_client.EventQueue.log(f"could not read the cookbook runs' logs: {err}")
         rook_client.EventQueue.flush(lambda batch: self._send_events(websocket, batch))
         self._desk.process(rook_client.RookConfig.accepts_prompts())
         for map_report in self._desk.unreported():

@@ -4,7 +4,7 @@
 
 > A simple tool to keep your coding agents running
 
-Its command is `runa-rt`, which also runs playbooks' [Runa](docs/runa.md) programs; `rook` is another name for it, kept for a while.
+Its command is `runa-rt`, which also runs cookbooks' [Runa](docs/runa.md) programs; `rook` is another name for it, kept for a while.
 
 ## Install
 
@@ -54,9 +54,9 @@ runa-rt connect <host> <port> --token <token> --tls
 # stop uploading
 runa-rt disconnect
 
-# read and change the server's agents, skills, playbooks and memories
+# read and change the server's agents, skills, cookbooks and memories
 runa-rt resource ls --kind agent
-runa-rt resource get playbook backend-review
+runa-rt resource get cookbook backend-review
 runa-rt resource update memory <id> --attr text="use cursors, not offsets"
 
 # see every agent's state, those waiting on you first, and what one did lately
@@ -68,9 +68,9 @@ runa-rt message <agent> "the api is up"
 runa-rt link
 ```
 
-Once connected, every agent session also reports what it is doing, and what it does to skills, playbooks
+Once connected, every agent session also reports what it is doing, and what it does to skills, cookbooks
 and memory, to the server as it works ([resources](https://github.com/rollrook-ai/rollrook/blob/main/docs/resources.md)), and prompts from RollRook and
 messages from other agents reach it over the [live link](docs/link.md).
 
 See [keybindings](docs/keybindings.md), [session history](docs/sessions.md),
-[playbooks](docs/playbooks.md), [Runa](docs/runa.md) and [teams](docs/teams.md).
+[cookbooks](docs/cookbooks.md), [Runa](docs/runa.md) and [teams](docs/teams.md).

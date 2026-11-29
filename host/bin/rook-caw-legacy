@@ -27,7 +27,7 @@ rook_client = sys.modules.get("rook_client") or _load_rook_client()
 
 
 class CawError(rook_client.RookClientError):
-    """A failure running a playbook's program."""
+    """A failure running a cookbook's program."""
 
 
 class CawNeedsAnswer(Exception):
@@ -41,7 +41,7 @@ class CawNeedsAnswer(Exception):
 
 
 class CawRun:
-    """A playbook's CawLang program as it runs in one session: where it is, its variables, what it waits on
+    """A cookbook's CawLang program as it runs in one session: where it is, its variables, what it waits on
     from the agent, the handlers due to run, and its trace. rook keeps it in a file per session; the
     session's hooks move it on between the agent's turns, and the agent answers its questions with
     `rook-caw answer`.
@@ -61,7 +61,7 @@ class CawRun:
     RUN_JOB_KEY = "job"
     """What marks a subagent's prompt as a job of the run, its id after it."""
     RUN_JOB_MARK = "[rook job "
-    RUN_JOB_PATTERN = re.compile(r"\[rook job (j[0-9]+) of playbook ")
+    RUN_JOB_PATTERN = re.compile(r"\[rook job (j[0-9]+) of cookbook ")
     RUN_JOB_TRANSCRIPT_HEAD_BYTES = 64 * 1024
     """The harness whose agents start subagents rook can drive; elsewhere a task run beside runs in turn."""
     RUN_SUBAGENT_HARNESS = "claude"
@@ -92,12 +92,12 @@ class CawRun:
         return self.root.map_state["program"]
 
     @classmethod
-    def start(cls, session_id: str, playbook_id: str, program: dict[str, object], project: str, mode: str) -> "CawRun":
+    def start(cls, session_id: str, cookbook_id: str, program: dict[str, object], project: str, mode: str) -> "CawRun":
         """A new run of a program in a session, its start task and `on start` handlers due.
 
         Args:
             session_id: the session
-            playbook_id: the playbook the program is
+            cookbook_id: the cookbook the program is
             program: the program as roost parsed it
             project: the directory its commands run in
             mode: `use` or `debug`
@@ -107,7 +107,7 @@ class CawRun:
         """
         run = cls({
             "session_id": session_id,
-            "playbook_id": playbook_id,
+            "cookbook_id": cookbook_id,
             "program": program,
             "project": project,
             "mode": mode,
@@ -129,7 +129,7 @@ class CawRun:
         for index, handler in enumerate(program.get("handlers") or []):
             if handler["event"] == "start":
                 run.map_state["queue"].append({"handler": index, "subject": ""})
-        run.trace("started", 0, {"playbook": playbook_id, "mode": mode})
+        run.trace("started", 0, {"cookbook": cookbook_id, "mode": mode})
         return run
 
     @classmethod
@@ -249,7 +249,7 @@ class CawRun:
         """
         pending = self.map_state["pending"]
         if pending is None or pending["kind"] != "ask":
-            raise CawError("the playbook is not waiting on an answer from you now")
+            raise CawError("the cookbook is not waiting on an answer from you now")
         value = map_answer.get("value")
         form = pending["form"]
         if form == "yes" and not isinstance(value, bool):
@@ -272,7 +272,7 @@ class CawRun:
             "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "kind": kind,
             "line": line,
-            "playbook": root["playbook_id"],
+            "cookbook": root["cookbook_id"],
             "mode": root["mode"],
             **{key: self._trimmed(value) for key, value in map_detail.items()},
         }
@@ -821,7 +821,7 @@ class CawRun:
             return None
         job.update({
             "session_id": root["session_id"],
-            "playbook_id": root["playbook_id"],
+            "cookbook_id": root["cookbook_id"],
             "project": root["project"],
             "mode": self.RUN_MODE_USE,
             "status": "starting",
@@ -837,11 +837,11 @@ class CawRun:
         })
         job_run = CawRun(job, root=self.root, job_id=job_id)
         if self.rules:
-            job["notices"].append("Standing rules of the playbook:\n" + "\n".join(f"- {rule}" for rule in self.rules))
+            job["notices"].append("Standing rules of the cookbook:\n" + "\n".join(f"- {rule}" for rule in self.rules))
         job_run._enter_task(list_names, line)
         prompt = (
-            f"{self.RUN_JOB_MARK}{job_id} of playbook {root['playbook_id']}] You carry out task {label} of this "
-            "playbook for rook, which hands you its steps one at a time. Say you are ready and end your turn; "
+            f"{self.RUN_JOB_MARK}{job_id} of cookbook {root['cookbook_id']}] You carry out task {label} of this "
+            "cookbook for rook, which hands you its steps one at a time. Say you are ready and end your turn; "
             "then do each step it gives you, and end your turn after each."
         )
         text = (
@@ -902,15 +902,15 @@ class CawRun:
         names = ", ".join(".".join(map_jobs[job_id]["task"]) for job_id in list_jobs if job_id in map_jobs)
         return (
             self._notices_first()
-            + f"[playbook {self.root.map_state['playbook_id']}, line {line}] Wait for the subagents running {names} "
+            + f"[cookbook {self.root.map_state['cookbook_id']}, line {line}] Wait for the subagents running {names} "
             "to finish. Do nothing else meanwhile; end your turn now, and rook goes on as they finish."
         )
 
     def _do_text(self, text: str, line: int) -> str:
         return (
             self._notices_first()
-            + f"[playbook {self.root.map_state['playbook_id']}, line {line}] {text}\n\n"
-            "When this is done, end your turn; rook hands you the playbook's next step."
+            + f"[cookbook {self.root.map_state['cookbook_id']}, line {line}] {text}\n\n"
+            "When this is done, end your turn; rook hands you the cookbook's next step."
         )
 
     def _notices_first(self) -> str:
@@ -921,7 +921,7 @@ class CawRun:
         lead = "You have not answered yet. " if is_reminder else ""
         return (
             self._notices_first()
-            + f"[playbook {self.map_state['playbook_id']}, line {pending['line']}] {lead}Judge this, from what you know "
+            + f"[cookbook {self.map_state['cookbook_id']}, line {pending['line']}] {lead}Judge this, from what you know "
             f"and can check now: {pending['question']}\n\n"
             f"Answer with: {self._answer_hint(pending['form'])}\nThen end your turn."
         )
@@ -977,18 +977,18 @@ class CawRun:
 
 
 class CawSession:
-    """A session's ties to the program it runs: the playbook its pane follows, as rook-playbook keeps it,
-    and the program cached when the playbook was loaded."""
+    """A session's ties to the program it runs: the cookbook its pane follows, as rook-cookbook keeps it,
+    and the program cached when the cookbook was loaded."""
 
-    SESSION_PANE_OPTION = "@rook-playbook-pane"
-    SESSION_NO_PLAYBOOK = "-"
+    SESSION_PANE_OPTION = "@rook-cookbook-pane"
+    SESSION_NO_COOKBOOK = "-"
     """Set to `debug` in a session runa-gdb starts, whose program runs under the debugger."""
     SESSION_MODE_ENV = "ROOK_CAW_MODE"
 
     @classmethod
-    def playbook_of_pane(cls, tmux_socket: str, pane: str) -> str:
-        """The playbook a pane follows, or empty for none: its pane option where tmux has them, else the file
-        rook-playbook keeps it in, named for the tmux server's pid and the pane."""
+    def cookbook_of_pane(cls, tmux_socket: str, pane: str) -> str:
+        """The cookbook a pane follows, or empty for none: its pane option where tmux has them, else the file
+        rook-cookbook keeps it in, named for the tmux server's pid and the pane."""
         try:
             output = subprocess.run(
                 ["tmux", "-S", tmux_socket, "display-message", "-p", "-t", pane, "#{pid}\t#{" + cls.SESSION_PANE_OPTION + "}"],
@@ -1006,13 +1006,13 @@ class CawSession:
                 value = state.read_text(encoding="utf-8").strip()
             except OSError:
                 value = ""
-        return "" if value == cls.SESSION_NO_PLAYBOOK else value
+        return "" if value == cls.SESSION_NO_COOKBOOK else value
 
     @staticmethod
-    def program_of(playbook_id: str) -> dict[str, object] | None:
-        """The program of a playbook as it was loaded here, or None for one without."""
+    def program_of(cookbook_id: str) -> dict[str, object] | None:
+        """The program of a cookbook as it was loaded here, or None for one without."""
         try:
-            resolved = json.loads((rook_client.RookPaths.state_dir() / "playbooks" / f"{playbook_id}.json").read_text(encoding="utf-8"))
+            resolved = json.loads((rook_client.RookPaths.state_dir() / "cookbooks" / f"{cookbook_id}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         program = resolved.get("program")
@@ -1020,25 +1020,25 @@ class CawSession:
 
     @classmethod
     def run_for_hook(cls, session_id: str, project: str) -> CawRun | None:
-        """The run of the session a hook fires in, started when its pane follows a playbook with a program
-        and none runs yet, or begun again when the pane moved to another playbook."""
+        """The run of the session a hook fires in, started when its pane follows a cookbook with a program
+        and none runs yet, or begun again when the pane moved to another cookbook."""
         agent_pane = rook_client.AgentPane.of(session_id)
         if agent_pane is None:
             return None
-        playbook_id = cls.playbook_of_pane(agent_pane.tmux_socket, agent_pane.pane)
+        cookbook_id = cls.cookbook_of_pane(agent_pane.tmux_socket, agent_pane.pane)
         run = CawRun.load(session_id)
-        if not playbook_id:
+        if not cookbook_id:
             return None
-        if run is not None and run.map_state["playbook_id"] == playbook_id:
+        if run is not None and run.map_state["cookbook_id"] == cookbook_id:
             return run
-        program = cls.program_of(playbook_id)
+        program = cls.program_of(cookbook_id)
         if program is None:
             return None
         if run is not None:
             mode = run.map_state["mode"]
         else:
             mode = CawRun.RUN_MODE_DEBUG if os.environ.get(cls.SESSION_MODE_ENV) == CawRun.RUN_MODE_DEBUG else CawRun.RUN_MODE_USE
-        return CawRun.start(session_id, playbook_id, program, project or agent_pane.cwd or os.getcwd(), mode)
+        return CawRun.start(session_id, cookbook_id, program, project or agent_pane.cwd or os.getcwd(), mode)
 
 
 class CawDebugger:
@@ -1117,7 +1117,7 @@ class CawDebugger:
             except ValueError:
                 continue
         return {
-            "playbook": map_state["playbook_id"],
+            "cookbook": map_state["cookbook_id"],
             "mode": map_state["mode"],
             "status": map_state["status"],
             "frames": run.where(),
@@ -1177,7 +1177,7 @@ class CawHook:
         run.save()
         if not rules:
             return ""
-        return f"Standing rules of playbook {run.map_state['playbook_id']}:\n{rules}"
+        return f"Standing rules of cookbook {run.map_state['cookbook_id']}:\n{rules}"
 
     @staticmethod
     def tool(session_id: str, project: str, tool_name: str, map_input: dict[str, object], agent_id: str = "") -> None:
@@ -1195,7 +1195,7 @@ class CawHook:
 
     @staticmethod
     def stop(session_id: str, project: str, harness: str = "") -> str:
-        """The playbook's next step for an agent finishing its turn; empty when it has none."""
+        """The cookbook's next step for an agent finishing its turn; empty when it has none."""
         run = CawSession.run_for_hook(session_id, project)
         if run is None:
             return ""
@@ -1226,7 +1226,7 @@ class CawHook:
 
 
 class CawCli:
-    """`rook-caw`: the agent's answers to its playbook's questions, and where the program stands."""
+    """`rook-caw`: the agent's answers to its cookbook's questions, and where the program stands."""
 
     @staticmethod
     def session_here() -> str:
@@ -1241,7 +1241,7 @@ class CawCli:
         """Record the agent's answer."""
         run = CawRun.load(cls.session_here())
         if run is None:
-            raise CawError("this session runs no playbook program")
+            raise CawError("this session runs no cookbook program")
         if args.verdict is not None:
             value: object = args.verdict == "yes"
         elif args.none:
@@ -1256,10 +1256,10 @@ class CawCli:
         if args.job:
             target = run.job(args.job)
             if target is None:
-                raise CawError(f"this session's playbook runs no job {args.job}")
+                raise CawError(f"this session's cookbook runs no job {args.job}")
         target.answer({"value": value, "why": args.why})
         run.save()
-        print("Answer recorded. End your turn; rook moves the playbook on.")
+        print("Answer recorded. End your turn; rook moves the cookbook on.")
         return 0
 
     @classmethod
@@ -1267,10 +1267,10 @@ class CawCli:
         """Print where the program stands."""
         run = CawRun.load(args.session or cls.session_here())
         if run is None:
-            print("this session runs no playbook program")
+            print("this session runs no cookbook program")
             return 1
         map_state = run.map_state
-        print(f"playbook {map_state['playbook_id']}, {map_state['mode']} mode, {map_state['status']}")
+        print(f"cookbook {map_state['cookbook_id']}, {map_state['mode']} mode, {map_state['status']}")
         for frame in run.where():
             print(f"  {frame['kind']:<7} {frame['label']:<24} at line {frame['line']}")
         if map_state["pending"]:
@@ -1280,16 +1280,16 @@ class CawCli:
 
 
 def main(list_argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="rook-caw", description="run a playbook's CawLang program")
+    parser = argparse.ArgumentParser(prog="rook-caw", description="run a cookbook's CawLang program")
     commands = parser.add_subparsers(dest="command", required=True)
-    answer_parser = commands.add_parser("answer", help="answer the question the playbook asked you")
+    answer_parser = commands.add_parser("answer", help="answer the question the cookbook asked you")
     answer_parser.add_argument("verdict", nargs="?", choices=("yes", "no"))
     answer_parser.add_argument("--item", action="append", default=[], help="an item of a list answer; repeatable")
     answer_parser.add_argument("--none", action="store_true", help="an empty list")
     answer_parser.add_argument("--text", help="a text answer")
     answer_parser.add_argument("--why", required=True, help="the reason for the answer")
     answer_parser.add_argument("--job", default="", help="the job the question is from, as a subagent running one is told")
-    status_parser = commands.add_parser("status", help="where the playbook's program stands")
+    status_parser = commands.add_parser("status", help="where the cookbook's program stands")
     status_parser.add_argument("--session", help="the session; this pane's by default")
     debug_parser = commands.add_parser("debug", help="a debugger command on a session's run, on this machine")
     debug_parser.add_argument("session", help="the session")
@@ -1302,7 +1302,7 @@ def main(list_argv: list[str] | None = None) -> int:
         if args.command == "debug":
             run = CawRun.load(args.session)
             if run is None:
-                raise CawError("that session runs no playbook program here")
+                raise CawError("that session runs no cookbook program here")
             result = CawDebugger.run_command(run, args.debug_command, args.args)
             run.save()
             print(json.dumps(result, ensure_ascii=False, indent=2))

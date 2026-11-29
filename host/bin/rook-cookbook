@@ -1,16 +1,16 @@
 #!/bin/sh
-# [rook] rook-playbook — load a server-side playbook into this project.
+# [rook] rook-cookbook — load a server-side cookbook into this project.
 #
-#   rook-playbook list                     playbooks the server holds
-#   rook-playbook install <id> [options]   fetch its skills and bind them here
-#   rook-playbook uninstall [options]      remove what a previous install left
-#   rook-playbook current                  which playbook this pane is on
-#   rook-playbook resolve <id>             print what the server resolved
+#   rook-cookbook list                     cookbooks the server holds
+#   rook-cookbook install <id> [options]   fetch its skills and bind them here
+#   rook-cookbook uninstall [options]      remove what a previous install left
+#   rook-cookbook current                  which cookbook this pane is on
+#   rook-cookbook resolve <id>             print what the server resolved
 #
-# A playbook lives on the server as an index; the skill files themselves are
+# A cookbook lives on the server as an index; the skill files themselves are
 # fetched straight from their git repositories, pinned to the commit the server
 # resolved. Fetched trees are cached by commit, so switching back and forth
-# between playbooks costs nothing after the first time.
+# between cookbooks costs nothing after the first time.
 #
 # Skills are installed per project, into the directory the agent in question
 # actually reads — those differ, and there is no single directory all of them
@@ -21,21 +21,21 @@ set -u
 ROOK_CONNECT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json"
 ROOK_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rook"
 ROOK_CACHE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rook/skills"
-ROOK_RESOLVED_DIR="$ROOK_STATE_DIR/playbooks"
+ROOK_RESOLVED_DIR="$ROOK_STATE_DIR/cookbooks"
 ROOK_INSTALLED_DIR="$ROOK_STATE_DIR/installed"
 ROOK_PANE_STATE_DIR="$ROOK_STATE_DIR/pane-options"
 ROOK_PICK_ROWS=18
-ROOK_LOG="$ROOK_STATE_DIR/playbook.log"
-ROOK_PANE_OPT='@rook-playbook-pane'
-ROOK_INJECTED_OPT='@rook-playbook-injected'
-ROOK_ARGS_OPT='@rook-playbook-args'
+ROOK_LOG="$ROOK_STATE_DIR/cookbook.log"
+ROOK_PANE_OPT='@rook-cookbook-pane'
+ROOK_INJECTED_OPT='@rook-cookbook-injected'
+ROOK_ARGS_OPT='@rook-cookbook-args'
 ROOK_AGENTS='claude codex gemini'
 ROOK_HTTP_TIMEOUT=60
 ROOK_GIT_TIMEOUT=120
 ROOK_LOG_MAX_LINES=2000
 ROOK_PICK_WAIT_SECONDS=30
 ROOK_PICK_NONE='-'
-ROOK_SELF="$HOME/.local/bin/rook-playbook"
+ROOK_SELF="$HOME/.local/bin/rook-cookbook"
 
 # The log is opened by redirection in several places, and a redirection
 # that cannot be opened makes the command it is attached to fail without
@@ -51,15 +51,15 @@ fi
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  rook-playbook list
-  rook-playbook install <playbook-id> [--agent <a>] [--project <dir>] [--pane <%n>] [--launch <id>]
-  rook-playbook uninstall [--agent <a>] [--project <dir>] [--pane <%n>]
-  rook-playbook current [--pane <%n>]
-  rook-playbook resolve <playbook-id>
-  rook-playbook pick [--pane <%n>] [--agent <a>] [--project <dir>] [--done <file>]
-  rook-playbook pick-here <pane-id> <dir>   raise the picker over a pane
-  rook-playbook session-start <agent>   hook entry point; payload on stdin
-  rook-playbook context <agent>         hook entry point; payload on stdin
+  rook-cookbook list
+  rook-cookbook install <cookbook-id> [--agent <a>] [--project <dir>] [--pane <%n>] [--launch <id>]
+  rook-cookbook uninstall [--agent <a>] [--project <dir>] [--pane <%n>]
+  rook-cookbook current [--pane <%n>]
+  rook-cookbook resolve <cookbook-id>
+  rook-cookbook pick [--pane <%n>] [--agent <a>] [--project <dir>] [--done <file>]
+  rook-cookbook pick-here <pane-id> <dir>   raise the picker over a pane
+  rook-cookbook session-start <agent>   hook entry point; payload on stdin
+  rook-cookbook context <agent>         hook entry point; payload on stdin
 EOF
   exit 1
 }
@@ -85,12 +85,12 @@ log() {
 }
 
 die() {
-  printf 'rook-playbook: %s\n' "$*" >&2
+  printf 'rook-cookbook: %s\n' "$*" >&2
   exit 1
 }
 
 # ─── JSON ─────────────────────────────────────────────────────────────
-# A resolved playbook is a nested document, so unlike the single scalars
+# A resolved cookbook is a nested document, so unlike the single scalars
 # rook-session reads, this genuinely needs a JSON parser. jq is preferred
 # and python3 is the fallback; there is no third option, and saying so is
 # better than a grep that silently mangles a skill list.
@@ -194,7 +194,7 @@ api_get() {
 
 # ─── fetching one skill at one commit ─────────────────────────────────
 # Cached by commit and path, so a tree is fetched once however many
-# playbooks pin it.
+# cookbooks pin it.
 #
 # Three attempts, narrowest first: a blobless partial fetch of the exact
 # commit is cheapest, but it needs a server that supports both filtering
@@ -378,19 +378,19 @@ cmd_install() {
   _in_project="$(project_root_of "$_in_project")"
   [ -n "$_in_agents" ] || _in_agents="$ROOK_AGENTS"
 
-  _in_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-playbook.XXXXXX")" || die "no temp dir"
+  _in_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-cookbook.XXXXXX")" || die "no temp dir"
   trap 'rm -rf "$_in_work"' EXIT HUP INT TERM
 
-  # A launch installs its playbook with the further skills it names, as the server resolves them together.
-  _in_resolve="/v1/playbooks/$_in_id/resolve"
+  # A launch installs its cookbook with the further skills it names, as the server resolves them together.
+  _in_resolve="/v1/cookbooks/$_in_id/resolve"
   [ -z "$_in_launch" ] || _in_resolve="/v1/launches/$_in_launch/resolve"
   if ! api_get "$_in_resolve" "$_in_work/resolved.json"; then
-    die "server would not resolve playbook '$_in_id' (http $ROOK_STATUS)"
+    die "server would not resolve cookbook '$_in_id' (http $ROOK_STATUS)"
   fi
   json_rows "$_in_work/resolved.json" skills \
     repo_url skill_path commit ref name skill_id > "$_in_work/skills.tsv"
 
-  # Cached so the hook that injects this playbook never needs the network.
+  # Cached so the hook that injects this cookbook never needs the network.
   mkdir -p "$ROOK_RESOLVED_DIR" "$ROOK_INSTALLED_DIR" "$ROOK_CACHE_DIR"
   cp "$_in_work/resolved.json" "$ROOK_RESOLVED_DIR/$_in_id.json"
   chmod 600 "$ROOK_RESOLVED_DIR/$_in_id.json" 2>/dev/null || true
@@ -440,11 +440,11 @@ cmd_install() {
     done < "$_in_work/ready.tsv"
   done
 
-  bind_pane "$_in_pane" "$_in_id" || die "cannot record playbook '$_in_id' on pane $_in_pane"
+  bind_pane "$_in_pane" "$_in_id" || die "cannot record cookbook '$_in_id' on pane $_in_pane"
   log "installed $_in_id into $_in_project ($_in_fetched skills, $_in_failed failed)"
   trim_log
   if [ "$_in_quiet" -eq 0 ]; then
-    printf 'Loaded playbook %s: %s skill(s) into %s\n' \
+    printf 'Loaded cookbook %s: %s skill(s) into %s\n' \
       "$_in_id" "$_in_fetched" "$_in_project"
     [ "$_in_failed" -eq 0 ] || printf '%s skill(s) could not be fetched.\n' "$_in_failed" >&2
   fi
@@ -550,9 +550,9 @@ open_picker() {
   fi
 }
 
-# ─── which playbook a pane is on ──────────────────────────────────────
+# ─── which cookbook a pane is on ──────────────────────────────────────
 bind_pane() {
-  # bind_pane <pane> <playbook-id>; fails when the pane cannot keep it
+  # bind_pane <pane> <cookbook-id>; fails when the pane cannot keep it
   _bp_pane="${1:-${TMUX_PANE:-}}"
   [ -n "$_bp_pane" ] || return 0
   pane_unset "$_bp_pane" "$ROOK_ARGS_OPT"
@@ -585,11 +585,11 @@ cmd_current() {
 cmd_list() {
   json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
   load_connection || die "not connected; run: rook login"
-  _li_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-playbook.XXXXXX")" || die "no temp dir"
+  _li_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-cookbook.XXXXXX")" || die "no temp dir"
   trap 'rm -rf "$_li_work"' EXIT HUP INT TERM
-  api_get "/v1/playbooks" "$_li_work/playbooks.json" ||
-    die "server would not list playbooks (http $ROOK_STATUS)"
-  json_rows "$_li_work/playbooks.json" playbooks id name description
+  api_get "/v1/cookbooks" "$_li_work/cookbooks.json" ||
+    die "server would not list cookbooks (http $ROOK_STATUS)"
+  json_rows "$_li_work/cookbooks.json" cookbooks id name description
   exit 0
 }
 
@@ -597,10 +597,10 @@ cmd_resolve() {
   [ $# -ge 1 ] || usage
   json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
   load_connection || die "not connected; run: rook login"
-  _re_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-playbook.XXXXXX")" || die "no temp dir"
+  _re_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-cookbook.XXXXXX")" || die "no temp dir"
   trap 'rm -rf "$_re_work"' EXIT HUP INT TERM
-  api_get "/v1/playbooks/$1/resolve" "$_re_work/resolved.json" ||
-    die "server would not resolve playbook '$1' (http $ROOK_STATUS)"
+  api_get "/v1/cookbooks/$1/resolve" "$_re_work/resolved.json" ||
+    die "server would not resolve cookbook '$1' (http $ROOK_STATUS)"
   cat "$_re_work/resolved.json"
   exit 0
 }
@@ -613,7 +613,7 @@ trim_log() {
   mv "$ROOK_LOG.trim" "$ROOK_LOG" 2>/dev/null || true
 }
 
-# ─── the standing instructions a loaded playbook contributes ──────────
+# ─── the standing instructions a loaded cookbook contributes ──────────
 # Built from the copy of the server's resolution that install cached, so
 # injecting costs nothing and works with the server unreachable.
 #
@@ -622,7 +622,7 @@ trim_log() {
 # directory after start-up is not something any of them promises, so the
 # text says what was loaded and where rather than relying on discovery.
 emit_context() {
-  # emit_context <event> <playbook-id> <agent> <project>
+  # emit_context <event> <cookbook-id> <agent> <project>
   _ec_event="$1"; _ec_id="$2"; _ec_agent="$3"; _ec_project="$4"
   _ec_file="$ROOK_RESOLVED_DIR/$_ec_id.json"
   [ -f "$_ec_file" ] || return 1
@@ -630,7 +630,7 @@ emit_context() {
   _ec_name="$(json_scalar "$_ec_file" name)"
   _ec_prompt="$(json_scalar "$_ec_file" prompt)"
 
-  _ec_text="Playbook \"${_ec_name:-$_ec_id}\" is loaded for this session."
+  _ec_text="Cookbook \"${_ec_name:-$_ec_id}\" is loaded for this session."
   [ -n "$_ec_prompt" ] && _ec_text="$_ec_text
 
 $_ec_prompt"
@@ -690,7 +690,7 @@ cmd_pick() {
   [ -n "$_pk_project" ] || _pk_project="$PWD"
 
   if ! json_tool >/dev/null; then
-    printf 'rook-playbook needs jq or python3.\n'
+    printf 'rook-cookbook needs jq or python3.\n'
     pick_pause
     exit 0
   fi
@@ -700,21 +700,21 @@ cmd_pick() {
     exit 0
   fi
   _pk_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-pick.XXXXXX")" || exit 0
-  if ! api_get "/v1/playbooks" "$_pk_work/playbooks.json"; then
-    printf 'Server would not list playbooks (http %s).\n' "$ROOK_STATUS"
+  if ! api_get "/v1/cookbooks" "$_pk_work/cookbooks.json"; then
+    printf 'Server would not list cookbooks (http %s).\n' "$ROOK_STATUS"
     rm -rf "$_pk_work"
     pick_pause
     exit 0
   fi
-  json_rows "$_pk_work/playbooks.json" playbooks id name description > "$_pk_work/rows.tsv"
+  json_rows "$_pk_work/cookbooks.json" cookbooks id name description > "$_pk_work/rows.tsv"
   if [ ! -s "$_pk_work/rows.tsv" ]; then
-    printf 'No playbooks on the server yet.\n'
+    printf 'No cookbooks on the server yet.\n'
     rm -rf "$_pk_work"
     pick_pause
     exit 0
   fi
 
-  printf '\n  Playbook for this %s session in %s\n\n' "${_pk_agent:-agent}" "$_pk_project"
+  printf '\n  Cookbook for this %s session in %s\n\n' "${_pk_agent:-agent}" "$_pk_project"
   _pk_n=0
   while IFS='	' read -r _pk_id _pk_name _pk_desc; do
     _pk_n=$((_pk_n + 1))
@@ -750,12 +750,12 @@ cmd_pick() {
   exit 0
 }
 
-# A playbook whose program starts a task that takes parameters is given
+# A cookbook whose program starts a task that takes parameters is given
 # their values here, one line each, kept on the pane for rook-client to
 # start the run with. Kept even when empty, so values a launch put in the
-# agent's environment for another playbook are not taken for this one.
+# agent's environment for another cookbook are not taken for this one.
 ask_args() {
-  # ask_args <pane> <playbook-id>
+  # ask_args <pane> <cookbook-id>
   _aa_client="$HOME/.local/bin/rook-client"
   [ -x "$_aa_client" ] || return 0
   if _aa_json="$("$_aa_client" event args "$2")"; then
@@ -772,15 +772,15 @@ pick_pause() {
   read -r _ || true
 }
 
-# ─── tell roost which playbook a session follows ──────────────────────
-# Reported when the agent is told about the playbook, which is when the
+# ─── tell roost which cookbook a session follows ──────────────────────
+# Reported when the agent is told about the cookbook, which is when the
 # session's id is at hand in the hook's payload; rook-client queues the
 # events and sends them in the background.
-report_playbook() {
-  # report_playbook <payload-file> <playbook-id>
+report_cookbook() {
+  # report_cookbook <payload-file> <cookbook-id>
   _rp_session="$(json_scalar "$1" session_id)"
   [ -n "$_rp_session" ] || return 0
-  "$HOME/.local/bin/rook-client" event playbook "$_rp_session" "$ROOK_RESOLVED_DIR/$2.json" \
+  "$HOME/.local/bin/rook-client" event cookbook "$_rp_session" "$ROOK_RESOLVED_DIR/$2.json" \
     >/dev/null 2>&1 || true
 }
 
@@ -799,7 +799,7 @@ cmd_session_start() {
   trap 'rm -f "$_ss_payload"' EXIT HUP INT TERM
   cat > "$_ss_payload" 2>/dev/null || true
   _ss_pane="${TMUX_PANE:-}"
-  # Outside tmux there is no pane to bind a playbook to, and no client to
+  # Outside tmux there is no pane to bind a cookbook to, and no client to
   # show a picker on; saying nothing is the whole of the right behaviour.
   [ -n "$_ss_pane" ] || exit 0
   [ -f "$ROOK_CONNECT_FILE" ] || exit 0
@@ -816,7 +816,7 @@ cmd_session_start() {
     ''|"$ROOK_PICK_NONE") exit 0 ;;
   esac
   emit_context SessionStart "$_ss_current" "$_ss_agent" "$_ss_project" || exit 0
-  report_playbook "$_ss_payload" "$_ss_current"
+  report_cookbook "$_ss_payload" "$_ss_current"
   pane_set "$_ss_pane" "$ROOK_INJECTED_OPT" "$_ss_current" || true
   exit 0
 }
@@ -826,7 +826,7 @@ cmd_session_start() {
 # its caller, so the answer is waited for rather than returned: the picker
 # records it in the pane option and drops a file when it is finished,
 # either way. With no client attached the popup cannot be drawn at all,
-# and the session simply starts without a playbook.
+# and the session simply starts without a cookbook.
 ask_pane() {
   # ask_pane <pane> <agent> <project>
   _ap_pane="$1"; _ap_agent="$2"; _ap_project="$3"
@@ -834,7 +834,7 @@ ask_pane() {
   _ap_done="$(mktemp "${TMPDIR:-/tmp}/rook-pick-done.XXXXXX")" || return 0
   rm -f "$_ap_done"
   if ! open_picker "$_ap_pane" "$ROOK_SELF pick --pane $_ap_pane --agent $_ap_agent --project '$_ap_project' --done $_ap_done"; then
-    log "could not show the playbook picker on $_ap_pane"
+    log "could not show the cookbook picker on $_ap_pane"
     rm -f "$_ap_done"
     return 0
   fi
@@ -861,14 +861,14 @@ cmd_context() {
     ''|"$ROOK_PICK_NONE") exit 0 ;;
   esac
   _cx_injected="$(pane_get "$_cx_pane" "$ROOK_INJECTED_OPT")"
-  # Already told this session about this playbook; repeating it every turn
+  # Already told this session about this cookbook; repeating it every turn
   # would spend context on something it has not forgotten.
   [ "$_cx_current" = "$_cx_injected" ] && exit 0
   _cx_project="$(json_scalar "$_cx_payload" cwd)"
   [ -n "$_cx_project" ] || _cx_project="$PWD"
   _cx_project="$(project_root_of "$_cx_project")"
   emit_context UserPromptSubmit "$_cx_current" "$_cx_agent" "$_cx_project" || exit 0
-  report_playbook "$_cx_payload" "$_cx_current"
+  report_cookbook "$_cx_payload" "$_cx_current"
   pane_set "$_cx_pane" "$ROOK_INJECTED_OPT" "$_cx_current" || true
   exit 0
 }

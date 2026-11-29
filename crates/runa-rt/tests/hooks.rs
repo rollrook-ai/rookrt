@@ -62,7 +62,7 @@ fn rules_come_with_a_prompt_and_the_steps_with_each_stop() {
     ]);
     assert_eq!(
         answered.stdout,
-        "Answer recorded. End your turn; rook moves the playbook on.\n"
+        "Answer recorded. End your turn; rook moves the cookbook on.\n"
     );
     assert_has(&rt.stop("claude", "s1"), "Reproduce #7.");
     assert_has(&rt.stop("claude", "s1"), "Did #7 reproduce?");
@@ -76,7 +76,7 @@ fn rules_come_with_a_prompt_and_the_steps_with_each_stop() {
     assert_has(&rt.stop("claude", "s1"), "Note the versions for #7.");
     assert_eq!(rt.stop("claude", "s1"), None);
     let status = rt.ok(&["status", "--session", "s1"]).stdout;
-    assert!(status.starts_with(&format!("run {run}, playbook pb, use mode, done")));
+    assert!(status.starts_with(&format!("run {run}, cookbook pb, use mode, done")));
     let replay = rt.json(&["replay", "--run", &run]);
     assert_eq!(replay["matches_snapshot"], true);
     let kinds = rt.kinds(&run);
@@ -91,13 +91,13 @@ fn a_subagent_running_a_job_is_kept_going_with_its_steps() {
     let rt = Rt::new("subagent");
     rt.start(SHIP, "s2", &[]);
     let step = rt.stop("claude", "s2");
-    assert_has(&step, "[rook job j1 of playbook pb]");
+    assert_has(&step, "[rook job j1 of cookbook pb]");
     let transcript = rt.path("agent-j1.jsonl");
     write(
         &transcript,
         &format!(
             "{}\n",
-            json!({"type": "user", "message": {"content": "[rook job j1 of playbook pb] You carry out task ship.check"}})
+            json!({"type": "user", "message": {"content": "[rook job j1 of cookbook pb] You carry out task ship.check"}})
         ),
     );
     let subagent_stop = |message: &str| {
@@ -118,7 +118,7 @@ fn a_subagent_running_a_job_is_kept_going_with_its_steps() {
     let reason = output["reason"].as_str().unwrap();
     assert!(reason.contains("Is the build clean?"));
     assert!(reason.contains("runa-rt answer --job j1"));
-    assert!(reason.contains("Standing rules of the playbook:\n- be brief"));
+    assert!(reason.contains("Standing rules of the cookbook:\n- be brief"));
     assert_has(&rt.stop("claude", "s2"), "Write the changelog.");
     assert_has(
         &rt.stop("claude", "s2"),
@@ -216,7 +216,7 @@ fn tool_calls_set_off_handlers_whose_commands_run_in_the_project() {
         .unwrap();
     assert_eq!(
         output,
-        json!({"systemMessage": "playbook warning: cargo ran: cargo test"})
+        json!({"systemMessage": "cookbook warning: cargo ran: cargo test"})
     );
 }
 
@@ -406,7 +406,7 @@ fn an_agent_answers_from_its_pane_without_naming_its_session() {
     assert!(!elsewhere.is_ok);
     assert!(elsewhere.stderr.contains("no session runs in this pane"));
     rt.list_env = vec![("RUNA_RT_SESSION".to_string(), "s10".to_string())];
-    assert!(rt.ok(&["status"]).stdout.contains("playbook pb"));
+    assert!(rt.ok(&["status"]).stdout.contains("cookbook pb"));
 }
 
 const WARN: &str =
@@ -421,7 +421,7 @@ fn codex_is_shown_warnings_as_claude_code_is() {
         .unwrap();
     assert_eq!(
         output["systemMessage"],
-        "playbook warning: the slow tests were skipped"
+        "cookbook warning: the slow tests were skipped"
     );
     assert!(output["reason"].as_str().unwrap().contains("Ship it."));
 }

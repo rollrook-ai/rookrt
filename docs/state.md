@@ -8,7 +8,7 @@
   "version": 1,
   "run_id": "demo",
   "session_id": "s1",
-  "playbook": "release",
+  "cookbook": "release",
   "project": "/src/app",
   "program_hash": "sha256:c4eb…",
   "mode": "use",
@@ -46,7 +46,7 @@
 |---|---|
 | `format`, `version` | `runa-rt-state` and 1; a snapshot of another format or version is ignored and the log replayed |
 | `run_id`, `session_id` | the run, and the session whose hooks drive it (`null` for a fork not yet given one) |
-| `playbook` | the name the agent is told the steps come from |
+| `cookbook` | the name the agent is told the steps come from |
 | `project` | where `sh` runs, and what edited paths are made relative to |
 | `program_hash` | the runa-bin's `source.hash`; a state is never resumed against another program |
 | `mode` | `use`, or `debug`: only a run in debug mode stops at breakpoints or takes debugger changes |

@@ -406,8 +406,8 @@ impl Machine {
                 String::new()
             } else {
                 format!(
-                    "Standing rules of playbook {}:\n{rules}",
-                    self.state.playbook
+                    "Standing rules of cookbook {}:\n{rules}",
+                    self.state.cookbook
                 )
             }
         };

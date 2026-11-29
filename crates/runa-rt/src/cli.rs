@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-/// The Runa runtime: runs a playbook's compiled program between a code agent's turns, driven
+/// The Runa runtime: runs a cookbook's compiled program between a code agent's turns, driven
 /// by the agent's hooks, and keeps every run as an append-only event log.
 #[derive(Debug, Parser)]
 #[command(name = "runa-rt", version)]
@@ -31,7 +31,7 @@ pub enum Command {
         /// The hook event; else the payload's `hook_event_name`.
         event: Option<String>,
     },
-    /// Answer the question the playbook asked.
+    /// Answer the question the cookbook asked.
     Answer(AnswerArgs),
     /// Show where a run stands.
     Status {
@@ -127,9 +127,9 @@ pub struct StartArgs {
     /// The session the run is in.
     #[arg(long)]
     pub session: String,
-    /// The playbook the program is; the program's file name by default.
+    /// The cookbook the program is; the program's file name by default.
     #[arg(long)]
-    pub playbook: Option<String>,
+    pub cookbook: Option<String>,
     /// The directory its commands run in; the current one by default.
     #[arg(long)]
     pub project: Option<PathBuf>,

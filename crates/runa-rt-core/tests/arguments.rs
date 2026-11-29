@@ -141,7 +141,7 @@ fn a_log_written_before_there_were_arguments_still_reads() {
     let options: runa_rt_core::RunOptions = serde_json::from_value(serde_json::json!({
         "run_id": "r1",
         "session_id": "s-1",
-        "playbook": "pb",
+        "cookbook": "pb",
         "project": "/project",
         "mode": "use",
         "harness": null,

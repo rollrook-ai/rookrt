@@ -11,7 +11,7 @@ impl Machine {
     /// What marks a subagent's prompt as a job of the run, its id after it.
     pub const MACHINE_JOB_MARK: &'static str = "[rook job ";
     /// What follows a job's id in its mark.
-    pub const MACHINE_JOB_MARK_END: &'static str = " of playbook ";
+    pub const MACHINE_JOB_MARK_END: &'static str = " of cookbook ";
 
     /// What to hand a thread's agent for what the thread waits on, the notices it has not heard
     /// first; empty when it waits on nothing.
@@ -30,14 +30,14 @@ impl Machine {
         } else {
             format!("{notices}\n\n")
         };
-        let playbook = &self.state.playbook;
+        let cookbook = &self.state.cookbook;
         match pending {
             Pending::Step {
                 text,
                 line,
                 job: None,
             } => format!(
-                "{lead}[playbook {playbook}, line {line}] {text}\n\nWhen this is done, end your turn; rook hands you the playbook's next step."
+                "{lead}[cookbook {cookbook}, line {line}] {text}\n\nWhen this is done, end your turn; rook hands you the cookbook's next step."
             ),
             Pending::Step {
                 line,
@@ -51,12 +51,12 @@ impl Machine {
                     .map(|entry| entry.name.clone())
                     .unwrap_or_default();
                 let prompt = format!(
-                    "{}{job_id}{}{playbook}] You carry out task {name} of this playbook for rook, which hands you its steps one at a time. Say you are ready and end your turn; then do each step it gives you, and end your turn after each.",
+                    "{}{job_id}{}{cookbook}] You carry out task {name} of this cookbook for rook, which hands you its steps one at a time. Say you are ready and end your turn; then do each step it gives you, and end your turn after each.",
                     Machine::MACHINE_JOB_MARK,
                     Machine::MACHINE_JOB_MARK_END
                 );
                 format!(
-                    "{lead}[playbook {playbook}, line {line}] Start a subagent in the background (the Agent tool, run_in_background) for task {name}, with exactly this prompt:\n\n{prompt}\n\nDo not wait for it or do its work; once it is started, end your turn."
+                    "{lead}[cookbook {cookbook}, line {line}] Start a subagent in the background (the Agent tool, run_in_background) for task {name}, with exactly this prompt:\n\n{prompt}\n\nDo not wait for it or do its work; once it is started, end your turn."
                 )
             }
             Pending::Ask {
@@ -71,7 +71,7 @@ impl Machine {
                     ""
                 };
                 format!(
-                    "{lead}[playbook {playbook}, line {line}] {again}{}, from what you know and can check now: {question}\n\nAnswer with: {}\nThen end your turn.",
+                    "{lead}[cookbook {cookbook}, line {line}] {again}{}, from what you know and can check now: {question}\n\nAnswer with: {}\nThen end your turn.",
                     Machine::question_lead(form),
                     self.answer_hint(form, job.as_deref())
                 )
@@ -84,7 +84,7 @@ impl Machine {
                     .collect::<Vec<String>>()
                     .join(", ");
                 format!(
-                    "{lead}[playbook {playbook}, line {line}] Wait for the subagents running {names} to finish. Do nothing else meanwhile; end your turn now, and rook goes on as they finish."
+                    "{lead}[cookbook {cookbook}, line {line}] Wait for the subagents running {names} to finish. Do nothing else meanwhile; end your turn now, and rook goes on as they finish."
                 )
             }
         }

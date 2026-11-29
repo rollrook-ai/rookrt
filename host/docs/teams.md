@@ -30,4 +30,4 @@ Every message belongs to a thread; an answer names the thread it answers with `-
 
 ## Launches
 
-A session RollRook or Raven starts through roost can carry a launch: a playbook and further skills to install first, a role, and the teams to join with their duties. rook-link installs them with `rook-playbook install --launch` and starts the harness with `ROOK_LAUNCH` set; the session's first hook sends its start to roost at once, which puts it in its teams, and then tells it of them.
+A session RollRook or Raven starts through roost can carry a launch: a cookbook and further skills to install first, a role, and the teams to join with their duties. rook-link installs them with `rook-cookbook install --launch` and starts the harness with `ROOK_LAUNCH` set; the session's first hook sends its start to roost at once, which puts it in its teams, and then tells it of them.

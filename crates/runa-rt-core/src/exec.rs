@@ -589,7 +589,7 @@ impl Machine {
         let list_rules = self.program_rules();
         if !list_rules.is_empty() {
             new_thread.list_notices.push(format!(
-                "Standing rules of the playbook:\n{}",
+                "Standing rules of the cookbook:\n{}",
                 Machine::bullets(&list_rules)
             ));
         }

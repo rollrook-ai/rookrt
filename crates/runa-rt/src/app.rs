@@ -82,7 +82,7 @@ impl App {
     pub const APP_PANES_DIR: &'static str = "panes";
     /// What `runa-rt answer` says once it has recorded an answer.
     pub const APP_ANSWERED: &'static str =
-        "Answer recorded. End your turn; rook moves the playbook on.";
+        "Answer recorded. End your turn; rook moves the cookbook on.";
 
     /// The app over the state directory a command line names, or the default one.
     pub fn new(state_dir: Option<PathBuf>) -> App {
@@ -219,7 +219,7 @@ impl App {
                 source,
             })?,
         };
-        let playbook = args.playbook.unwrap_or_else(|| {
+        let cookbook = args.cookbook.unwrap_or_else(|| {
             args.program
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
@@ -232,7 +232,7 @@ impl App {
         let options = RunOptions {
             run_id: run_id.clone(),
             session_id: Some(args.session.clone()),
-            playbook,
+            cookbook,
             project: project.to_string_lossy().into_owned(),
             mode,
             harness: args.harness.map(|harness| harness.name().to_string()),
@@ -306,8 +306,8 @@ impl App {
             .and_then(|value| value["status"].as_str().map(str::to_string))
             .unwrap_or_default();
         let mut text = format!(
-            "run {run_id}, playbook {}, {mode} mode, {status}\n",
-            inspection.playbook
+            "run {run_id}, cookbook {}, {mode} mode, {status}\n",
+            inspection.cookbook
         );
         for thread in &inspection.list_threads {
             if let Some(job) = &thread.job {
@@ -569,7 +569,7 @@ impl App {
             (Some(run_id), _) => Ok(run_id.clone()),
             (None, Some(session_id)) => self.store.run_of_session(session_id)?.ok_or_else(|| {
                 CliError::Usage(format!(
-                    "session {session_id} runs no playbook program here"
+                    "session {session_id} runs no cookbook program here"
                 ))
             }),
             (None, None) => {

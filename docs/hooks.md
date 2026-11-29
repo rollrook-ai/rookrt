@@ -10,11 +10,11 @@ Before the event's own input, a hook whose harness, or whose payload's `model`, 
 
 | Event | Input | What the run does | Prints |
 |---|---|---|---|
-| `SessionStart` (any `source`, `compact` included) | `context`, session start | tells the agent the rules in force: the program's, then each running task's, outermost first | `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "Standing rules of playbook P:\n- …"}}`, or nothing when there are none |
+| `SessionStart` (any `source`, `compact` included) | `context`, session start | tells the agent the rules in force: the program's, then each running task's, outermost first | `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "Standing rules of cookbook P:\n- …"}}`, or nothing when there are none |
 | `UserPromptSubmit` | `context` with `prompt` | queues the `on prompt` handlers whose text the prompt contains, lets `on idle` fire again, and tells the rules the first time this session, else what changed in them since | the same, with `"hookEventName": "UserPromptSubmit"`; nothing when there is nothing new |
 | `PostToolUse` | `tool` | queues `on edit` handlers for an `Edit`, `Write`, `MultiEdit` or `NotebookEdit` whose `file_path` (or `notebook_path`, `path`), made relative to the project, matches; `on command` handlers for a `Bash` whose `command` matches. A handler is queued once for each path or command that sets it off, in order, unless it already waits with that same subject; queued handlers run one after another, each to its end, before the task's next instruction. A call from a subagent (`agent_id`) queues them in that subagent's job | nothing |
-| `Stop` | `turn_ended`, with the tokens the turn used | takes the step the agent was on as done, or the answer it gave; runs everything that needs no agent, the handlers due first; hands over the next step, question or wait. An unanswered question is asked again, three times, then its task ends on an error | `{"decision": "block", "reason": "<the step>"}`, plus `"systemMessage": "playbook warning: …"` for each `warn` since; nothing when the program has nothing for the agent |
-| `SubagentStop` | `subagent_turn_ended` | the first time, finds the job in the subagent's prompt (`[rook job jN of playbook P]`, in the first 64 KiB of `agent_transcript_path`) and attaches it; then moves the job's thread on as `Stop` does the session's. A job that ends having returned nothing takes the subagent's `last_assistant_message` as its result | as `Stop`, for the subagent |
+| `Stop` | `turn_ended`, with the tokens the turn used | takes the step the agent was on as done, or the answer it gave; runs everything that needs no agent, the handlers due first; hands over the next step, question or wait. An unanswered question is asked again, three times, then its task ends on an error | `{"decision": "block", "reason": "<the step>"}`, plus `"systemMessage": "cookbook warning: …"` for each `warn` since; nothing when the program has nothing for the agent |
+| `SubagentStop` | `subagent_turn_ended` | the first time, finds the job in the subagent's prompt (`[rook job jN of cookbook P]`, in the first 64 KiB of `agent_transcript_path`) and attaches it; then moves the job's thread on as `Stop` does the session's. A job that ends having returned nothing takes the subagent's `last_assistant_message` as its result | as `Stop`, for the subagent |
 | anything else | | nothing | nothing |
 
 ## Codex
@@ -30,16 +30,16 @@ Before the event's own input, a hook whose harness, or whose payload's `model`, 
 
 Steps, questions and waits are rook-caw's texts, word for word, but for the answer command:
 
-    [playbook P, line L] <step>
+    [cookbook P, line L] <step>
 
-    When this is done, end your turn; rook hands you the playbook's next step.
+    When this is done, end your turn; rook hands you the cookbook's next step.
 
-    [playbook P, line L] Judge this, from what you know and can check now: <question>
+    [cookbook P, line L] Judge this, from what you know and can check now: <question>
 
     Answer with: runa-rt answer yes --why "<your reason>"  (or: runa-rt answer no --why "<your reason>")
     Then end your turn.
 
-with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list, opening "List these" in place of "Judge this", and `--text "<your answer>" --why` for text, opening "Answer this"; the command is the running runa-rt's full path when the hook runs as runa-rt (`Machine::answer_command`), so an agent whose shell lacks it on its PATH still reaches it; a subagent's carry `--job jN`, and a run in no session (a fork not given one) `--run R`. `runa-rt answer` finds the session itself: `--session` or `--run` when given, else `RUNA_RT_SESSION`, else the session the hooks last saw in the caller's tmux pane (`TMUX` and `TMUX_PANE`; every hook of a run and `run start` note it under `panes/` in the state directory), else `ROOK_AGENT_ID`. `status`, `events`, `debug` and the other commands that take a run find it the same way. Rule notices ("Task T begins; until it ends, also keep to: …", "Task T has ended; these rules no longer apply: …") come before the step they go with. `runa-rt answer` prints `Answer recorded. End your turn; rook moves the playbook on.`, or exits 1 with why on stderr (`this question wants yes or no: …`, `the playbook is not waiting on an answer from you now`).
+with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list, opening "List these" in place of "Judge this", and `--text "<your answer>" --why` for text, opening "Answer this"; the command is the running runa-rt's full path when the hook runs as runa-rt (`Machine::answer_command`), so an agent whose shell lacks it on its PATH still reaches it; a subagent's carry `--job jN`, and a run in no session (a fork not given one) `--run R`. `runa-rt answer` finds the session itself: `--session` or `--run` when given, else `RUNA_RT_SESSION`, else the session the hooks last saw in the caller's tmux pane (`TMUX` and `TMUX_PANE`; every hook of a run and `run start` note it under `panes/` in the state directory), else `ROOK_AGENT_ID`. `status`, `events`, `debug` and the other commands that take a run find it the same way. Rule notices ("Task T begins; until it ends, also keep to: …", "Task T has ended; these rules no longer apply: …") come before the step they go with. `runa-rt answer` prints `Answer recorded. End your turn; rook moves the cookbook on.`, or exits 1 with why on stderr (`this question wants yes or no: …`, `the cookbook is not waiting on an answer from you now`).
 
 ## What differs from rook-caw
 
@@ -47,7 +47,7 @@ with `--item "<first>" --item "<second>" ... --why` (or `--none`) for a list, op
 |---|---|---|
 | A queued handler ran only once the stack was empty, after the running task had ended | A handler runs before the next instruction once its event is queued, then the task goes on | The language docs: "A handler that fires while a task is running runs before the task's next step" |
 | The start task ran before the `on start` handlers | `on start` handlers run first, then the start task | The execution model: "the `on start` handlers run, then the `start` task" |
-| A run began on the first hook whose tmux pane followed a playbook, and began again when the pane moved to another | `runa-rt run start` begins one, and makes it the session's; hooks never read tmux | The runtime core knows nothing of tmux; rook-client reads the pane's playbook and calls `run start` for it, and again when the pane takes another |
+| A run began on the first hook whose tmux pane followed a cookbook, and began again when the pane moved to another | `runa-rt run start` begins one, and makes it the session's; hooks never read tmux | The runtime core knows nothing of tmux; rook-client reads the pane's cookbook and calls `run start` for it, and again when the pane takes another |
 | `rook-caw answer` found the session from the agent's pane | So does `runa-rt answer`, from the pane the hooks saw the session in, and `--session` or `--run` still choose another | Agents keep a short command; the pane is read from the environment the hook and the agent share, not from tmux |
 | A defer read its variables as they were when it ran | A defer reads the values they had when `defer` ran, and `error` as it runs | runa-bin's `capture`, as the language notes decide (Go's semantics: each `for` round's defer keeps its own item) |
 | A `{name}` that did not resolve was left in the text | runa-cc refuses it; at run time an unset slot is a runtime error that ends the frame through its defers | References are checked at compile time |

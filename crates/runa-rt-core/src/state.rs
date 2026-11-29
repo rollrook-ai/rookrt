@@ -18,8 +18,8 @@ pub struct RunState {
     /// The session the run is in; `None` for a run no session drives, as a fork before it is given
     /// one.
     pub session_id: Option<String>,
-    /// The playbook the program is.
-    pub playbook: String,
+    /// The cookbook the program is.
+    pub cookbook: String,
     /// The directory the program's commands run in, and edits are relative to.
     pub project: String,
     /// The `source.hash` of the runa-bin the run runs; a state is not resumed against another.
@@ -337,8 +337,8 @@ pub struct RunOptions {
     pub run_id: String,
     /// The session the run is in.
     pub session_id: Option<String>,
-    /// The playbook the program is.
-    pub playbook: String,
+    /// The cookbook the program is.
+    pub cookbook: String,
     /// The directory its commands run in.
     pub project: String,
     /// Use or debug.
@@ -433,7 +433,7 @@ impl RunState {
             version: RunState::STATE_VERSION,
             run_id: options.run_id.clone(),
             session_id: options.session_id.clone(),
-            playbook: options.playbook.clone(),
+            cookbook: options.cookbook.clone(),
             project: options.project.clone(),
             program_hash: program_hash.to_string(),
             mode: options.mode,

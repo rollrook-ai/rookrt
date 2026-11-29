@@ -1,4 +1,4 @@
-//! runa-rt, the Runa runtime's command line: it starts runs of a playbook's compiled program,
+//! runa-rt, the Runa runtime's command line: it starts runs of a cookbook's compiled program,
 //! moves them on from a code agent's hooks, takes the agent's answers, and shows, forks, compares
 //! and debugs runs, all from the event log each run keeps.
 

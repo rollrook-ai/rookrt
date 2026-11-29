@@ -1,6 +1,6 @@
 [package]
 name = "runa-rt"
-description = "The Runa runtime: runs a playbook's runa-bin from a code agent's hooks"
+description = "The Runa runtime: runs a cookbook's runa-bin from a code agent's hooks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

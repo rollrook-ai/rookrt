@@ -105,11 +105,11 @@ impl AgentAsk {
     pub const ASK_CLAUDE_FALLBACKS: [&'static str; 2] =
         [".local/bin/claude", ".claude/local/claude"];
     /// What the copy is told it is for, after its own system prompt.
-    pub const ASK_SYSTEM_PROMPT: &'static str = "The author of the playbook this session follows \
-        is debugging the playbook's run, which is paused, typically at a breakpoint. You are a copy \
+    pub const ASK_SYSTEM_PROMPT: &'static str = "The author of the cookbook this session follows \
+        is debugging the cookbook's run, which is paused, typically at a breakpoint. You are a copy \
         of the session, made at this point only to answer the author's questions; the session \
         itself goes on without you. Answer from what you know at this point, and say plainly what \
-        you do not know or were never told. Do not carry on with the playbook, run commands or \
+        you do not know or were never told. Do not carry on with the cookbook, run commands or \
         change files.";
     const ASK_POLL: Duration = Duration::from_millis(50);
 

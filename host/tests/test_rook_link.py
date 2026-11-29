@@ -266,13 +266,13 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertEqual(self.typer.list_pressed, [])
         self.assertEqual(self.typer.list_typed, ["check the logs"])
 
-    def fake_playbook_tool(self, exit_code: int) -> Path:
-        """A rook-playbook that records its arguments and the tmux server it was pointed at."""
-        tool = self.home / ".local" / "bin" / "rook-playbook"
+    def fake_cookbook_tool(self, exit_code: int) -> Path:
+        """A rook-cookbook that records its arguments and the tmux server it was pointed at."""
+        tool = self.home / ".local" / "bin" / "rook-cookbook"
         tool.parent.mkdir(parents=True, exist_ok=True)
-        record = self.home / "playbook-call.txt"
+        record = self.home / "cookbook-call.txt"
         tool.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "$TMUX" "$@" > "{record}"\necho "no such playbook" >&2\nexit {exit_code}\n',
+            f'#!/bin/sh\nprintf "%s\\n" "$TMUX" "$@" > "{record}"\necho "no such cookbook" >&2\nexit {exit_code}\n',
             encoding="utf-8",
         )
         tool.chmod(0o755)
@@ -289,15 +289,15 @@ class DeliveryDeskTest(AgentInPaneTest):
             if outcome["status"] != "waiting":
                 return outcome
             time.sleep(0.05)
-        self.fail("the playbook never finished loading")
+        self.fail("the cookbook never finished loading")
 
-    def test_a_playbook_loads_into_the_agents_pane_then_types_what_it_carries(self) -> None:
-        record = self.fake_playbook_tool(0)
+    def test_a_cookbook_loads_into_the_agents_pane_then_types_what_it_carries(self) -> None:
+        record = self.fake_cookbook_tool(0)
         self.start_session()
-        self.desk.accept(self.delivery("d-1", "", kind="playbook", options={"playbook": "review"}))
-        self.desk.accept(self.delivery("d-22", "review the diff again", kind="playbook", options={"playbook": "review"}))
+        self.desk.accept(self.delivery("d-1", "", kind="cookbook", options={"cookbook": "review"}))
+        self.desk.accept(self.delivery("d-22", "review the diff again", kind="cookbook", options={"cookbook": "review"}))
         self.desk.process(accepts_prompts=True)
-        self.assertIn("loading playbook review", self.outcome("d-1")["reason"])
+        self.assertIn("loading cookbook review", self.outcome("d-1")["reason"])
         self.assertEqual(self.process_until_finished("d-1")["status"], "delivered")
         self.assertEqual(
             record.read_text(encoding="utf-8").split("\n")[:11],
@@ -306,13 +306,13 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertEqual(self.process_until_finished("d-22")["status"], "delivered")
         self.assertEqual(self.typer.list_typed, ["review the diff again"])
 
-    def test_a_playbook_that_cannot_load_fails_with_its_reason_and_types_nothing(self) -> None:
-        self.fake_playbook_tool(1)
+    def test_a_cookbook_that_cannot_load_fails_with_its_reason_and_types_nothing(self) -> None:
+        self.fake_cookbook_tool(1)
         self.start_session()
-        self.desk.accept(self.delivery("d-1", "go on", kind="playbook", options={"playbook": "nope"}))
+        self.desk.accept(self.delivery("d-1", "go on", kind="cookbook", options={"cookbook": "nope"}))
         outcome = self.process_until_finished("d-1")
         self.assertEqual(outcome["status"], "failed")
-        self.assertIn("no such playbook", outcome["reason"])
+        self.assertIn("no such cookbook", outcome["reason"])
         self.assertEqual(self.typer.list_typed, [])
 
     def test_an_approval_answers_only_a_waiting_claude_code(self) -> None:
@@ -410,20 +410,20 @@ class DeliveryDeskTest(AgentInPaneTest):
             f'model = "gpt-5"\n\n[projects."{directory}"]\ntrust_level = "trusted"\n',
         )
 
-    def test_a_launch_names_itself_and_installs_its_playbook_first(self) -> None:
+    def test_a_launch_names_itself_and_installs_its_cookbook_first(self) -> None:
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
         self.desk.accept(self.delivery(
             "d-1",
             "",
             kind="spawn",
-            options={"cwd": directory, "harness": "claude", "launch": "l-1", "playbook": "review"},
+            options={"cwd": directory, "harness": "claude", "launch": "l-1", "cookbook": "review"},
         ))
         self.desk.process(accepts_prompts=True)
         [(opened_in, command)] = self.typer.list_opened
         self.assertEqual(opened_in, directory)
         install, _, start = command.partition("; ")
-        self.assertIn("rook-playbook install review --launch l-1 --agent claude --project .", install)
+        self.assertIn("rook-cookbook install review --launch l-1 --agent claude --project .", install)
         self.assertEqual(start, "ROOK_LAUNCH=l-1 claude")
 
     def test_a_session_under_the_debugger_runs_straight_on_only_when_asked(self) -> None:
@@ -783,7 +783,7 @@ class RunaRtDebugTest(FakeRunaRtTest):
     def test_going_on_types_the_next_step_and_reports_the_run(self) -> None:
         report = self.debug("continue", [])
         self.assertEqual(report["status"], "delivered")
-        self.assertEqual(report["result"]["state"]["playbook"], "pb")
+        self.assertEqual(report["result"]["state"]["cookbook"], "pb")
         self.assertNotIn("instruction", report["result"])
         self.assertEqual(self.typer.list_typed, ["Go on."])
         self.assertEqual(self.list_calls()[-1]["argv"], ["debug", "--session", SESSION, "continue"])
@@ -903,7 +903,7 @@ class RunLogForwarderTest(RookHomeTest):
         span = {"span": {"start": {"line": 3, "column": 6}, "end": {"line": 3, "column": 20}}}
         self.list_lines = [
             {"seq": 1, "at_ms": 1795685881000, "thread": 0, "kind": "input",
-             "input": {"type": "start", "options": {"session_id": SESSION, "playbook": "pb", "mode": "debug"}}},
+             "input": {"type": "start", "options": {"session_id": SESSION, "cookbook": "pb", "mode": "debug"}}},
             {"seq": 2, "at_ms": 1795685881000, "thread": 0, "location": span, "kind": "told", "what": "question",
              "text": "Ready?", "prompt": "x" * 5000},
             {"seq": 3, "at_ms": 1795685882000, "thread": 0, "location": span, "kind": "answered", "question": "Ready?",

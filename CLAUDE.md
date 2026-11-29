@@ -1,6 +1,6 @@
 # runa-rt
 
-The Runa runtime (the Rust crates under `crates/`) and rook's host side (`host/`: the `runa-rt` command, rook-client, rook-link, rook-hooks, rook-playbook, rook-session, rook-agent and `host/setup.sh`, which installs them all). roost, the server rook talks to, lives in rollrook-ai/rollrook; its `server/API.md` is the contract.
+The Runa runtime (the Rust crates under `crates/`) and rook's host side (`host/`: the `runa-rt` command, rook-client, rook-link, rook-hooks, rook-cookbook, rook-session, rook-agent and `host/setup.sh`, which installs them all). roost, the server rook talks to, lives in rollrook-ai/rollrook; its `server/API.md` is the contract.
 
 ## Everyday commands
 

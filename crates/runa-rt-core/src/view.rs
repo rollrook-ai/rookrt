@@ -15,8 +15,8 @@ pub struct Inspection {
     pub run_id: String,
     /// The session it is in.
     pub session_id: Option<String>,
-    /// The playbook.
-    pub playbook: String,
+    /// The cookbook.
+    pub cookbook: String,
     /// Use or debug.
     pub mode: Mode,
     /// Where it stands.
@@ -99,7 +99,7 @@ impl Machine {
         Inspection {
             run_id: self.state.run_id.clone(),
             session_id: self.state.session_id.clone(),
-            playbook: self.state.playbook.clone(),
+            cookbook: self.state.cookbook.clone(),
             mode: self.state.mode,
             status: self.state.status.clone(),
             seq: self.state.seq,

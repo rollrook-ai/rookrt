@@ -11,10 +11,10 @@ fn do_hands_one_step_per_turn_with_its_line_and_variables_filled() {
     let mut run = Driver::new(
         "let repo = \"web\"\ntask t\n  let v = \"2.4\"\n  do \"Tag {repo} as {v}.\"\n  do \"Push.\"\nstart t\n",
     );
-    let step = assert_step(run.stop(), "[playbook pb, line 4] Tag web as 2.4.");
+    let step = assert_step(run.stop(), "[cookbook pb, line 4] Tag web as 2.4.");
     assert!(
         step.ends_with(
-            "When this is done, end your turn; rook hands you the playbook's next step."
+            "When this is done, end your turn; rook hands you the cookbook's next step."
         )
     );
     assert_eq!(run.machine.state().status, RunStatus::Waiting);
@@ -270,7 +270,7 @@ fn a_task_brings_its_rules_for_as_long_as_it_runs() {
     );
     assert_eq!(run.stop(), None);
     let context = run.session_start().unwrap();
-    assert_eq!(context, "Standing rules of playbook pb:\n- top");
+    assert_eq!(context, "Standing rules of cookbook pb:\n- top");
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn rules_come_once_with_the_first_prompt_and_again_as_the_session_starts_over() 
     );
     assert_eq!(
         run.prompt("go").unwrap(),
-        "Standing rules of playbook pb:\n- be brief, model claude-test"
+        "Standing rules of cookbook pb:\n- be brief, model claude-test"
     );
     assert_eq!(run.prompt("again"), None);
     assert!(run.session_start().unwrap().contains("- be brief"));
@@ -459,7 +459,7 @@ const SHIP: &str = "rule \"be brief\"\ntask ship\n  task check\n    rule \"run t
 fn an_async_task_runs_in_a_subagent_and_wait_takes_its_return() {
     let mut run = Driver::on("claude", SHIP);
     let step = assert_step(run.stop(), "Start a subagent in the background");
-    assert!(step.contains("[rook job j1 of playbook pb]"));
+    assert!(step.contains("[rook job j1 of cookbook pb]"));
     assert_eq!(
         runa_rt_core::Machine::job_in_prompt(&step),
         Some("j1".to_string())
@@ -472,7 +472,7 @@ fn an_async_task_runs_in_a_subagent_and_wait_takes_its_return() {
     assert_eq!(run.stop(), None);
     assert_eq!(run.subagent("agent-7", None, "ready").text, None);
     let first = run.subagent("agent-7", Some("j1"), "ready").text.unwrap();
-    assert!(first.contains("Standing rules of the playbook:\n- be brief"));
+    assert!(first.contains("Standing rules of the cookbook:\n- be brief"));
     assert!(first.contains("- run the slow tests too"));
     assert!(first.contains("runa-rt answer --job j1 yes"));
     run.answer_job(Some("j1"), AnswerValue::Yes(true)).unwrap();

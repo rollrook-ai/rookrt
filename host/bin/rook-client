@@ -675,22 +675,22 @@ class HookEventMapper:
         return completed.stdout.strip() if completed.returncode == 0 else ""
 
 
-class PlaybookEvents:
-    """The events of a playbook loaded into an agent session: the agent follows it and mounts its skills."""
+class CookbookEvents:
+    """The events of a cookbook loaded into an agent session: the agent follows it and mounts its skills."""
 
     @staticmethod
     def of(session_id: str, map_resolved: dict[str, object]) -> list[dict[str, object]]:
-        """The events for a playbook as roost resolved it for installing.
+        """The events for a cookbook as roost resolved it for installing.
 
         Args:
             session_id: the agent session it was loaded into
-            map_resolved: the playbook's resolution, as `rook-playbook install` keeps it
+            map_resolved: the cookbook's resolution, as `rook-cookbook install` keeps it
 
         Returns:
             the events: one `follows`, then a `mounts` for each skill it installed
         """
-        playbook_id = str(map_resolved.get("id") or "")
-        if not session_id or not playbook_id:
+        cookbook_id = str(map_resolved.get("id") or "")
+        if not session_id or not cookbook_id:
             return []
         actor = {"kind": "agent", "id": session_id}
         at = HookEventMapper.now()
@@ -698,7 +698,7 @@ class PlaybookEvents:
             "actor": actor,
             "verb": "follows",
             "at": at,
-            "object": {"kind": "playbook", "id": playbook_id},
+            "object": {"kind": "cookbook", "id": cookbook_id},
         }]
         list_skills = map_resolved.get("skills")
         for skill in list_skills if isinstance(list_skills, list) else []:
@@ -904,8 +904,8 @@ class AgentPane:
 
 
 class RookRuntime:
-    """runa-rt, the Runa runtime, which runs a playbook's compiled program (its runa-bin) between the
-    agent's turns: rook starts a run of it for each session whose pane follows a playbook, passes it the
+    """runa-rt, the Runa runtime, which runs a cookbook's compiled program (its runa-bin) between the
+    agent's turns: rook starts a run of it for each session whose pane follows a cookbook, passes it the
     session's hooks, and debugs it for runa-gdb. Each run keeps its own event log under runa-rt's state
     directory, which rook-link forwards to roost."""
 
@@ -923,7 +923,7 @@ class RookRuntime:
     """How long one call may take: a hook runs the program's `sh` commands, whose own timeout is runa-rt's."""
     RUNTIME_TIMEOUT_SECONDS = 600
     RUNTIME_HARNESSES = frozenset({"claude", "codex"})
-    """Holds, as JSON, the values a session's launch gives the parameters of its playbook's start task."""
+    """Holds, as JSON, the values a session's launch gives the parameters of its cookbook's start task."""
     RUNTIME_ARGS_ENV = "RUNA_RT_ARGS"
 
     @staticmethod
@@ -1092,19 +1092,19 @@ class RookRuntime:
         return map_exchange if isinstance(map_exchange, dict) else {}
 
 
-class PlaybookRun:
-    """The runa-rt run a session's pane drives: started from the playbook the pane follows, as rook-playbook
+class CookbookRun:
+    """The runa-rt run a session's pane drives: started from the cookbook the pane follows, as rook-cookbook
     keeps it, with the program roost compiled for it, and started again when the pane takes another. Each
     session's run is noted in rook's state, one file a session."""
 
-    PANE_OPTION = "@rook-playbook-pane"
-    """The values the picker was given for the start task's parameters of the playbook the pane took, as
-    JSON; rook-playbook clears it whenever the pane takes a playbook."""
-    PANE_ARGS_OPTION = "@rook-playbook-args"
-    PANE_NO_PLAYBOOK = "-"
+    PANE_OPTION = "@rook-cookbook-pane"
+    """The values the picker was given for the start task's parameters of the cookbook the pane took, as
+    JSON; rook-cookbook clears it whenever the pane takes a cookbook."""
+    PANE_ARGS_OPTION = "@rook-cookbook-args"
+    PANE_NO_COOKBOOK = "-"
     PANE_TMUX_TIMEOUT_SECONDS = 5
     RUN_PROGRAM_SUFFIX = ".runabin"
-    """A local runa-cc, used only when roost sent a playbook without its compiled program."""
+    """A local runa-cc, used only when roost sent a cookbook without its compiled program."""
     RUN_COMPILER = "runa-cc"
     RUN_COMPILE_TIMEOUT_SECONDS = 30
 
@@ -1114,25 +1114,25 @@ class PlaybookRun:
         return RookPaths.state_dir() / "runa-rt-runs"
 
     @classmethod
-    def playbooks_dir(cls) -> Path:
-        """Where rook-playbook keeps the playbooks it loaded, as roost resolved them."""
-        return RookPaths.state_dir() / "playbooks"
+    def cookbooks_dir(cls) -> Path:
+        """Where rook-cookbook keeps the cookbooks it loaded, as roost resolved them."""
+        return RookPaths.state_dir() / "cookbooks"
 
     @classmethod
-    def playbook_of_pane(cls, tmux_socket: str, pane: str) -> str:
-        """The playbook a pane follows, or empty for none."""
+    def cookbook_of_pane(cls, tmux_socket: str, pane: str) -> str:
+        """The cookbook a pane follows, or empty for none."""
         value = cls._pane_option(tmux_socket, pane, cls.PANE_OPTION)
-        return "" if value == cls.PANE_NO_PLAYBOOK else value
+        return "" if value == cls.PANE_NO_COOKBOOK else value
 
     @classmethod
     def args_of_pane(cls, tmux_socket: str, pane: str) -> str:
-        """The run's arguments the picker was given for the pane's playbook, as JSON; empty when it was given
-        none, as for a playbook a launch installed, whose arguments come in the environment."""
+        """The run's arguments the picker was given for the pane's cookbook, as JSON; empty when it was given
+        none, as for a cookbook a launch installed, whose arguments come in the environment."""
         return cls._pane_option(tmux_socket, pane, cls.PANE_ARGS_OPTION)
 
     @classmethod
     def _pane_option(cls, tmux_socket: str, pane: str, option: str) -> str:
-        """A pane option rook-playbook keeps, where tmux has them, else in a file named for the tmux server's
+        """A pane option rook-cookbook keeps, where tmux has them, else in a file named for the tmux server's
         pid, the pane and the option."""
         try:
             output = subprocess.run(
@@ -1155,7 +1155,7 @@ class PlaybookRun:
 
     @classmethod
     def noted(cls, session_id: str) -> dict[str, object] | None:
-        """The run noted for a session: its `playbook`, `run` and `mode`; None when none is."""
+        """The run noted for a session: its `cookbook`, `run` and `mode`; None when none is."""
         try:
             map_noted = json.loads((cls.runs_dir() / RookPaths.key_of(session_id)).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1164,8 +1164,8 @@ class PlaybookRun:
 
     @classmethod
     def drive(cls, session_id: str, project: str, harness: str, model: str = "") -> bool:
-        """Make sure a run drives the session when its pane follows a playbook with a program, starting one
-        when none does yet or the pane took another playbook since.
+        """Make sure a run drives the session when its pane follows a cookbook with a program, starting one
+        when none does yet or the pane took another cookbook since.
 
         Args:
             session_id: the session a hook fires in
@@ -1182,13 +1182,13 @@ class PlaybookRun:
         agent_pane = AgentPane.of(session_id)
         if agent_pane is None or harness not in RookRuntime.RUNTIME_HARNESSES:
             return False
-        playbook_id = cls.playbook_of_pane(agent_pane.tmux_socket, agent_pane.pane)
-        if not playbook_id:
+        cookbook_id = cls.cookbook_of_pane(agent_pane.tmux_socket, agent_pane.pane)
+        if not cookbook_id:
             return False
         map_noted = cls.noted(session_id)
-        if map_noted is not None and map_noted.get("playbook") == playbook_id:
+        if map_noted is not None and map_noted.get("cookbook") == cookbook_id:
             return True
-        program = cls.program_file(playbook_id)
+        program = cls.program_file(cookbook_id)
         if program is None:
             return False
         mode = str(map_noted.get("mode")) if map_noted else RookRuntime.mode_here()
@@ -1199,8 +1199,8 @@ class PlaybookRun:
             str(program),
             "--session",
             session_id,
-            "--playbook",
-            playbook_id,
+            "--cookbook",
+            cookbook_id,
             "--project",
             project or agent_pane.cwd or os.getcwd(),
             "--mode",
@@ -1217,33 +1217,33 @@ class PlaybookRun:
         directory = cls.runs_dir()
         directory.mkdir(parents=True, exist_ok=True)
         (directory / RookPaths.key_of(session_id)).write_text(
-            json.dumps({"playbook": playbook_id, "run": map_started.get("run"), "mode": mode}),
+            json.dumps({"cookbook": cookbook_id, "run": map_started.get("run"), "mode": mode}),
             encoding="utf-8",
         )
         return True
 
     @classmethod
-    def ask_arguments(cls, playbook_id: str) -> dict[str, str]:
-        """Ask the person at the picker for a value for each parameter of the task the playbook's program
+    def ask_arguments(cls, cookbook_id: str) -> dict[str, str]:
+        """Ask the person at the picker for a value for each parameter of the task the cookbook's program
         starts, one line of text each, on the terminal the picker runs in.
 
         Args:
-            playbook_id: the playbook just loaded
+            cookbook_id: the cookbook just loaded
 
         Returns:
-            each parameter's value, by name; empty for a playbook without a program or whose start task
+            each parameter's value, by name; empty for a cookbook without a program or whose start task
             takes none
 
         Raises:
             RookClientError: if the program cannot be had or read
         """
-        program = cls.program_file(playbook_id)
+        program = cls.program_file(cookbook_id)
         if program is None:
             return {}
         map_args: dict[str, str] = {}
         list_params = RookRuntime.parameters_of(program)
         if list_params:
-            sys.stderr.write(f"\n  {playbook_id} starts with {len(list_params)} value(s) to give:\n")
+            sys.stderr.write(f"\n  {cookbook_id} starts with {len(list_params)} value(s) to give:\n")
         for name in list_params:
             sys.stderr.write(f"    {name}: ")
             sys.stderr.flush()
@@ -1254,15 +1254,15 @@ class PlaybookRun:
         return map_args
 
     @classmethod
-    def program_file(cls, playbook_id: str) -> Path | None:
-        """The compiled program of a playbook as it was loaded here, written beside it from the `runa_bin` roost
+    def program_file(cls, cookbook_id: str) -> Path | None:
+        """The compiled program of a cookbook as it was loaded here, written beside it from the `runa_bin` roost
         resolved it with, or compiled from its source by a local runa-cc for a roost that sent none; None
-        for a playbook without a program.
+        for a cookbook without a program.
 
         Raises:
-            RookClientError: if the playbook has a source but no program could be had for it
+            RookClientError: if the cookbook has a source but no program could be had for it
         """
-        resolved_path = cls.playbooks_dir() / f"{playbook_id}.json"
+        resolved_path = cls.cookbooks_dir() / f"{cookbook_id}.json"
         program_path = resolved_path.with_suffix(cls.RUN_PROGRAM_SUFFIX)
         try:
             resolved_stamp = resolved_path.stat().st_mtime
@@ -1279,14 +1279,14 @@ class PlaybookRun:
         if isinstance(map_runa_bin, dict):
             text = json.dumps(map_runa_bin, ensure_ascii=False)
         elif source.strip():
-            text = cls._compile(playbook_id, source)
+            text = cls._compile(cookbook_id, source)
         else:
             return None
         program_path.write_text(text, encoding="utf-8")
         return program_path
 
     @classmethod
-    def _compile(cls, playbook_id: str, source: str) -> str:
+    def _compile(cls, cookbook_id: str, source: str) -> str:
         compiler = shutil.which(cls.RUN_COMPILER) or str(Path.home() / ".local" / "bin" / cls.RUN_COMPILER)
         try:
             completed = subprocess.run(
@@ -1299,10 +1299,10 @@ class PlaybookRun:
             )
         except (OSError, subprocess.SubprocessError) as err:
             raise RookClientError(
-                f"roost sent playbook {playbook_id} without its compiled program and no runa-cc is here; update roost"
+                f"roost sent cookbook {cookbook_id} without its compiled program and no runa-cc is here; update roost"
             ) from err
         if completed.returncode != 0:
-            raise RookClientError(f"playbook {playbook_id} does not compile: {completed.stderr.strip()[-500:]}")
+            raise RookClientError(f"cookbook {cookbook_id} does not compile: {completed.stderr.strip()[-500:]}")
         return completed.stdout
 
 
@@ -1318,15 +1318,15 @@ class LegacyCawRun:
         return RookPaths.state_dir() / "caw" / f"{RookPaths.key_of(session_id)}.json"
 
     @classmethod
-    def is_active(cls, session_id: str, playbook_id: str | None = None) -> bool:
-        """Whether rook-caw still runs the session's program, for the playbook its pane follows when given."""
+    def is_active(cls, session_id: str, cookbook_id: str | None = None) -> bool:
+        """Whether rook-caw still runs the session's program, for the cookbook its pane follows when given."""
         try:
             map_state = json.loads(cls.path_of(session_id).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
         if not isinstance(map_state, dict) or map_state.get("status") not in cls.LEGACY_ACTIVE:
             return False
-        return playbook_id is None or map_state.get("playbook_id") == playbook_id
+        return cookbook_id is None or map_state.get("cookbook_id") == cookbook_id
 
     @classmethod
     def module(cls) -> object:
@@ -1886,13 +1886,13 @@ class ProposeCommands:
         message_parser = commands.add_parser("message", help="propose text to send an agent")
         message_parser.add_argument("agent", help="the agent's id")
         message_parser.add_argument("text", nargs="+")
-        playbook_parser = commands.add_parser(
-            "playbook",
-            help="propose loading a playbook into an agent's project in place of the one it follows",
+        cookbook_parser = commands.add_parser(
+            "cookbook",
+            help="propose loading a cookbook into an agent's project in place of the one it follows",
         )
-        playbook_parser.add_argument("agent", help="the agent's id")
-        playbook_parser.add_argument("playbook", help="the playbook's id")
-        playbook_parser.add_argument("text", nargs="*", help="what to tell the agent once it is loaded")
+        cookbook_parser.add_argument("agent", help="the agent's id")
+        cookbook_parser.add_argument("cookbook", help="the cookbook's id")
+        cookbook_parser.add_argument("text", nargs="*", help="what to tell the agent once it is loaded")
         interrupt_parser = commands.add_parser("interrupt", help="propose stopping what an agent is doing")
         interrupt_parser.add_argument("agent")
         approve_parser = commands.add_parser("approve", help="propose answering an agent's approval prompt")
@@ -1902,7 +1902,7 @@ class ProposeCommands:
         spawn_parser.add_argument("rook", help="the rook's name")
         spawn_parser.add_argument("--cwd", required=True, help="the directory on the rook, an absolute path")
         spawn_parser.add_argument("--harness", choices=ProposeCommands.PROPOSE_HARNESSES, default="claude")
-        spawn_parser.add_argument("--playbook", help="a playbook to install into the directory first")
+        spawn_parser.add_argument("--cookbook", help="a cookbook to install into the directory first")
         spawn_parser.add_argument("--skill", action="append", default=[], help="a further skill to install; repeatable")
         spawn_parser.add_argument("--role", default="", help="who the new agent is to its teammates")
         spawn_parser.add_argument(
@@ -1914,13 +1914,13 @@ class ProposeCommands:
         spawn_parser.add_argument(
             "--debug",
             action="store_true",
-            help="start it under runa-gdb, its playbook's program stopping at breakpoints; needs --playbook",
+            help="start it under runa-gdb, its cookbook's program stopping at breakpoints; needs --cookbook",
         )
         spawn_parser.add_argument(
             "--arg",
             action="append",
             default=[],
-            help="NAME=VALUE: a value, as text, for a parameter of the task its playbook starts; repeatable",
+            help="NAME=VALUE: a value, as text, for a parameter of the task its cookbook starts; repeatable",
         )
         spawn_parser.add_argument(
             "--team",
@@ -1957,10 +1957,10 @@ class ProposeCommands:
         install_parser.add_argument("host", help="the host's alias, as rook-client host list names it")
         install_parser.add_argument("--name", default="", help="the name its rook goes by on roost; the host's alias by default")
         edit_parser = commands.add_parser(
-            "edit-playbook",
-            help="propose replacing lines of a playbook's Runa program, which RollRook saves once the user takes it",
+            "edit-cookbook",
+            help="propose replacing lines of a cookbook's Runa program, which RollRook saves once the user takes it",
         )
-        edit_parser.add_argument("playbook", help="the playbook's id")
+        edit_parser.add_argument("cookbook", help="the cookbook's id")
         edit_parser.add_argument("--lines", required=True, help="the lines replaced, from 1: N or N-M")
         edit_parser.add_argument("--text", default=None, help="what replaces them; read from standard input without it")
         edit_parser.add_argument("--summary", default="", help="the change in one line, for the user")
@@ -1981,7 +1981,7 @@ class ProposeCommands:
             "create-team": "create_team",
             "workdir": "add_workdir",
             "install-rook": "install_rook",
-            "edit-playbook": "edit_playbook",
+            "edit-cookbook": "edit_cookbook",
         }.get(
             args.action,
             args.action,
@@ -2041,8 +2041,8 @@ class ProposeCommands:
                 "agent_title": f"rook {name} on {alias}",
                 "text": "",
             })
-        elif args.action == "edit-playbook":
-            proposal.update(cls._playbook_edit(connection, args))
+        elif args.action == "edit-cookbook":
+            proposal.update(cls._cookbook_edit(connection, args))
         elif args.action == "spawn":
             args.rook = cls._rook_name(connection, args.rook)
             rook = connection.request("GET", f"/v1/resources/rook/{urllib.parse.quote(args.rook, safe='')}")
@@ -2061,13 +2061,13 @@ class ProposeCommands:
             if args.model:
                 proposal["model"] = args.model
             if args.debug:
-                if not args.playbook:
-                    raise RookClientError("--debug debugs a playbook's program; name it with --playbook")
+                if not args.cookbook:
+                    raise RookClientError("--debug debugs a cookbook's program; name it with --cookbook")
                 proposal["debug"] = True
             map_args = RookRuntime.arguments_of(args.arg)
             if map_args:
-                if not args.playbook:
-                    raise RookClientError("--arg gives values to a playbook's start task; name it with --playbook")
+                if not args.cookbook:
+                    raise RookClientError("--arg gives values to a cookbook's start task; name it with --cookbook")
                 proposal["args"] = map_args
             proposal.update({
                 "rook": args.rook,
@@ -2079,10 +2079,10 @@ class ProposeCommands:
                 "skills": args.skill,
                 "teams": [cls._team_join(connection, spec) for spec in args.team],
             })
-            if args.playbook:
-                if not cls._exists(connection, "playbook", args.playbook):
-                    raise RookClientError(f"no such playbook: {args.playbook}")
-                proposal["playbook"] = args.playbook
+            if args.cookbook:
+                if not cls._exists(connection, "cookbook", args.cookbook):
+                    raise RookClientError(f"no such cookbook: {args.cookbook}")
+                proposal["cookbook"] = args.cookbook
             for skill_id in args.skill:
                 if not cls._exists(connection, "skill", skill_id):
                     raise RookClientError(f"no such skill: {skill_id}")
@@ -2097,14 +2097,14 @@ class ProposeCommands:
             proposal.update({
                 "agent": args.agent,
                 "agent_title": str(map_attributes.get("title") or agent.get("name") or args.agent),
-                "text": " ".join(args.text) if args.action in ("message", "playbook") else "",
+                "text": " ".join(args.text) if args.action in ("message", "cookbook") else "",
             })
             if args.action == "approve":
                 proposal["choice"] = args.choice
-            if args.action == "playbook":
-                if not cls._exists(connection, "playbook", args.playbook):
-                    raise RookClientError(f"no such playbook: {args.playbook}")
-                proposal["playbook"] = args.playbook
+            if args.action == "cookbook":
+                if not cls._exists(connection, "cookbook", args.cookbook):
+                    raise RookClientError(f"no such cookbook: {args.cookbook}")
+                proposal["cookbook"] = args.cookbook
         line = json.dumps({"proposal": proposal}, ensure_ascii=False)
         cls._keep(line)
         sys.stdout.write(line)
@@ -2112,18 +2112,18 @@ class ProposeCommands:
         return 0
 
     @classmethod
-    def _playbook_edit(cls, connection: Connection, args: argparse.Namespace) -> dict[str, object]:
-        """The fields of a proposed edit to a playbook's program, checked against the program as roost holds
+    def _cookbook_edit(cls, connection: Connection, args: argparse.Namespace) -> dict[str, object]:
+        """The fields of a proposed edit to a cookbook's program, checked against the program as roost holds
         it and parsed whole by roost, so the user is only ever offered a program that runs.
 
         Raises:
-            RookClientError: if the playbook has no program, the lines are not in it, or the result does not
+            RookClientError: if the cookbook has no program, the lines are not in it, or the result does not
                 parse
         """
-        playbook = connection.request("GET", f"/v1/playbooks/{urllib.parse.quote(args.playbook, safe='')}")
-        source = str(playbook.get("source") or "")
+        cookbook = connection.request("GET", f"/v1/cookbooks/{urllib.parse.quote(args.cookbook, safe='')}")
+        source = str(cookbook.get("source") or "")
         if not source.strip():
-            raise RookClientError(f"playbook {args.playbook} is written as steps, not a program")
+            raise RookClientError(f"cookbook {args.cookbook} is written as steps, not a program")
         match = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+))?\s*", args.lines)
         if not match:
             raise RookClientError(f"--lines takes N or N-M: {args.lines!r}")
@@ -2138,15 +2138,15 @@ class ProposeCommands:
         original = "".join(list_lines[start_line - 1:end_line])
         edited = "".join(list_lines[:start_line - 1]) + replacement + "".join(list_lines[end_line:])
         try:
-            connection.request("POST", "/v1/playbooks/check", {"source": edited})
+            connection.request("POST", "/v1/cookbooks/check", {"source": edited})
         except RookClientError as err:
             raise RookClientError(
                 f"the program would not parse once lines {start_line}-{end_line} are replaced "
                 f"(lines counted in the edited program): {err}"
             ) from err
         return {
-            "playbook": args.playbook,
-            "agent_title": str(playbook.get("name") or args.playbook),
+            "cookbook": args.cookbook,
+            "agent_title": str(cookbook.get("name") or args.cookbook),
             "text": args.summary,
             "payload": {
                 "start_line": start_line,
@@ -2261,8 +2261,8 @@ class HostCommands:
                 list_parts = [f"  workdir {map_workdir.get('name')}: {map_workdir.get('path')}, {map_workdir.get('harness')}"]
                 if map_workdir.get("is_parent"):
                     list_parts.append("a parent: start each agent in a new directory of its own, " + str(map_workdir.get("path")).rstrip("/") + "/<MMDD-name>, which its rook creates")
-                if map_workdir.get("playbook"):
-                    list_parts.append(f"playbook {map_workdir['playbook']}")
+                if map_workdir.get("cookbook"):
+                    list_parts.append(f"cookbook {map_workdir['cookbook']}")
                 if map_workdir.get("skills"):
                     list_parts.append("skills " + " ".join(map_workdir["skills"]))
                 if map_workdir.get("role"):
@@ -2341,7 +2341,7 @@ class MessageCommands:
 
 class GdbCommands:
     """`rook-client gdb`, the fallback for a machine without runa-gdb (rollrook-ai/runa-gdb, which setup installs):
-    debug the Runa program a session's playbook runs, from anywhere roost reaches, with runa-gdb's old
+    debug the Runa program a session's cookbook runs, from anywhere roost reaches, with runa-gdb's old
     commands. It
     starts a session under the debugger on a rook, and carries each command to the session's rook through
     roost, waiting for what it shows: where the run is, its variables, what it waits on, its breakpoints
@@ -2373,7 +2373,7 @@ class GdbCommands:
         """Add the debugger's arguments to a parser."""
         commands = parser.add_subparsers(dest="gdb_command", required=True)
         start_parser = commands.add_parser("start", help="start a session under the debugger on a rook")
-        start_parser.add_argument("playbook", help="the playbook whose program to debug")
+        start_parser.add_argument("cookbook", help="the cookbook whose program to debug")
         start_parser.add_argument("--rook", required=True, help="the rook to start it on")
         start_parser.add_argument("--cwd", required=True, help="the directory there, an absolute path")
         start_parser.add_argument("--harness", choices=("claude", "codex"), default="claude")
@@ -2381,7 +2381,7 @@ class GdbCommands:
             "--arg",
             action="append",
             default=[],
-            help="NAME=VALUE: a value, as text, for a parameter of the task the playbook starts; repeatable",
+            help="NAME=VALUE: a value, as text, for a parameter of the task the cookbook starts; repeatable",
         )
         start_parser.add_argument("prompt", nargs="*", help="the session's first prompt")
         for name in GdbCommands.GDB_COMMANDS:
@@ -2403,7 +2403,7 @@ class GdbCommands:
             RookClientError: if roost or the rook refuses it, or it is not carried out in time
         """
         if args.gdb_command == "start":
-            map_options: dict[str, object] = {"cwd": args.cwd, "harness": args.harness, "playbook": args.playbook, "debug": True}
+            map_options: dict[str, object] = {"cwd": args.cwd, "harness": args.harness, "cookbook": args.cookbook, "debug": True}
             map_args = RookRuntime.arguments_of(args.arg)
             if map_args:
                 map_options["args"] = map_args
@@ -2456,7 +2456,7 @@ class GdbCommands:
         if isinstance(state.get("threads"), list):
             cls._print_run(state)
             return
-        print(f"playbook {state.get('playbook')}, {state.get('mode')} mode, {state.get('status')}")
+        print(f"cookbook {state.get('cookbook')}, {state.get('mode')} mode, {state.get('status')}")
         for frame in state.get("frames") or []:
             print(f"  {frame.get('kind'):<7} {frame.get('label') or '':<24} line {frame.get('line')}")
             for name, value in (frame.get("scope") or {}).items():
@@ -2485,7 +2485,7 @@ class GdbCommands:
         breakpoints and the latest events."""
         map_status = state.get("status") or {}
         status = map_status.get("status") if isinstance(map_status, dict) else map_status
-        print(f"run {state.get('run_id')}, playbook {state.get('playbook')}, {state.get('mode')} mode, {status}")
+        print(f"run {state.get('run_id')}, cookbook {state.get('cookbook')}, {state.get('mode')} mode, {status}")
         for thread in state.get("threads") or []:
             if thread.get("job"):
                 print(f"  job {thread['job']}:")
@@ -2517,23 +2517,23 @@ class GdbCommands:
             print(f"    #{event.get('seq')} line {line} {event.get('kind')}: {str(summary)[:120]}{extra}")
 
 
-class PlaybookCommands:
-    """`rook playbook`: load a playbook into another agent's project in place of the one it follows, as the
+class CookbookCommands:
+    """`rook cookbook`: load a cookbook into another agent's project in place of the one it follows, as the
     agent in this pane, or as a person outside one; the agent is told on its next turn, or at once by text
-    typed to it once the playbook is loaded."""
+    typed to it once the cookbook is loaded."""
 
     @staticmethod
     def build_parser(parser: argparse.ArgumentParser) -> None:
-        """Add the playbook arguments to a parser."""
+        """Add the cookbook arguments to a parser."""
         parser.add_argument("agent", help="the agent's id, its session id")
-        parser.add_argument("playbook", help="the playbook's id")
+        parser.add_argument("cookbook", help="the cookbook's id")
         parser.add_argument("text", nargs="*", help="what to tell the agent once it is loaded")
         parser.add_argument("--as-person", action="store_true", help="send as a person even inside an agent's pane")
         parser.add_argument("--as-agent", help="the agent sending it; the one in this pane, or ROOK_AGENT_ID, by default")
 
     @staticmethod
     def run(args: argparse.Namespace, connection: Connection) -> int:
-        """Send the playbook and print the delivery's id.
+        """Send the cookbook and print the delivery's id.
 
         Returns:
             the process exit status
@@ -2543,9 +2543,9 @@ class PlaybookCommands:
         """
         map_body: dict[str, object] = {
             "to": args.agent,
-            "kind": "playbook",
+            "kind": "cookbook",
             "text": " ".join(args.text),
-            "options": {"playbook": args.playbook},
+            "options": {"cookbook": args.cookbook},
         }
         session_id = None if args.as_person else (args.as_agent or AgentPane.session_here())
         if session_id:
@@ -3768,7 +3768,7 @@ class RookClient:
             if hook == cls.CLIENT_STOP_HOOK and mapper.session_id:
                 list_reasons += [message["text"] for message in Mailbox.take(mapper.session_id)]
             list_warnings: list[str] = []
-            list_reasons += cls._run_playbook(mapper, map_payload, list_contexts, list_warnings)
+            list_reasons += cls._run_cookbook(mapper, map_payload, list_contexts, list_warnings)
             map_output: dict[str, object] = {}
             if list_reasons:
                 map_output = {"decision": "block", "reason": cls.CLIENT_MESSAGE_SEPARATOR.join(list_reasons)}
@@ -3798,14 +3798,14 @@ class RookClient:
         return 0
 
     @classmethod
-    def _run_playbook(
+    def _run_cookbook(
         cls,
         mapper: HookEventMapper,
         map_payload: dict[str, object],
         list_contexts: list[str],
         list_warnings: list[str],
     ) -> list[str]:
-        """Move on the program the session's playbook runs, if it runs one, under runa-rt: its rules as a turn
+        """Move on the program the session's cookbook runs, if it runs one, under runa-rt: its rules as a turn
         starts, the handlers a tool call sets off, and its next step as the agent finishes a turn. A run
         rook-caw started before rook moved to runa-rt finishes under rook-caw.
 
@@ -3826,21 +3826,21 @@ class RookClient:
         try:
             if LegacyCawRun.is_active(session_id):
                 agent_pane = AgentPane.of(session_id)
-                playbook_id = PlaybookRun.playbook_of_pane(agent_pane.tmux_socket, agent_pane.pane) if agent_pane else ""
-                if LegacyCawRun.is_active(session_id, playbook_id):
-                    return cls._run_legacy_playbook(mapper, map_payload, list_contexts)
-            if not PlaybookRun.drive(session_id, project, mapper.harness, str(map_payload.get("model") or "")):
+                cookbook_id = CookbookRun.cookbook_of_pane(agent_pane.tmux_socket, agent_pane.pane) if agent_pane else ""
+                if LegacyCawRun.is_active(session_id, cookbook_id):
+                    return cls._run_legacy_cookbook(mapper, map_payload, list_contexts)
+            if not CookbookRun.drive(session_id, project, mapper.harness, str(map_payload.get("model") or "")):
                 return []
             map_output = RookRuntime.hook(mapper.harness, hook, map_payload)
         except RookClientError as err:
-            EventQueue.log(f"playbook program of {session_id} stopped on {type(err).__name__}: {err.message}")
-            if hook in (cls.CLIENT_START_HOOK, cls.CLIENT_PROMPT_HOOK) and PlaybookRun.noted(session_id) is None:
+            EventQueue.log(f"cookbook program of {session_id} stopped on {type(err).__name__}: {err.message}")
+            if hook in (cls.CLIENT_START_HOOK, cls.CLIENT_PROMPT_HOOK) and CookbookRun.noted(session_id) is None:
                 list_warnings.append(
-                    f"The playbook's program did not start: {err.message}. Pick the playbook again to give its values."
+                    f"The cookbook's program did not start: {err.message}. Pick the cookbook again to give its values."
                 )
             return []
         except (OSError, ValueError) as err:
-            EventQueue.log(f"playbook program of {session_id} stopped on {type(err).__name__}: {getattr(err, 'message', err)}")
+            EventQueue.log(f"cookbook program of {session_id} stopped on {type(err).__name__}: {getattr(err, 'message', err)}")
             return []
         map_specific = map_output.get("hookSpecificOutput")
         if isinstance(map_specific, dict) and map_specific.get("additionalContext"):
@@ -3852,7 +3852,7 @@ class RookClient:
         return []
 
     @classmethod
-    def _run_legacy_playbook(
+    def _run_legacy_cookbook(
         cls,
         mapper: HookEventMapper,
         map_payload: dict[str, object],
@@ -3936,18 +3936,18 @@ class RookClient:
         return context or ""
 
     @classmethod
-    def report_playbook(cls, session_id: str, resolved_path: str) -> int:
-        """Queue the events of a playbook just loaded into a session, and start a sender.
+    def report_cookbook(cls, session_id: str, resolved_path: str) -> int:
+        """Queue the events of a cookbook just loaded into a session, and start a sender.
 
         Returns:
-            0, or 1 when the playbook's resolution cannot be read
+            0, or 1 when the cookbook's resolution cannot be read
         """
         try:
             map_resolved = json.loads(Path(resolved_path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as err:
-            EventQueue.log(f"cannot read the playbook at {resolved_path}: {err}")
+            EventQueue.log(f"cannot read the cookbook at {resolved_path}: {err}")
             return 1
-        list_events = PlaybookEvents.of(session_id, map_resolved if isinstance(map_resolved, dict) else {})
+        list_events = CookbookEvents.of(session_id, map_resolved if isinstance(map_resolved, dict) else {})
         if list_events:
             EventQueue.append(list_events)
             if RookPaths.connect_file().exists() and not RookLinkProcess.is_running():
@@ -4012,37 +4012,37 @@ def main(list_argv: list[str] | None = None) -> int:
     reports_parser.add_argument("harness", choices=("claude", "codex"))
     reports_parser.add_argument("--transcript", help="judge by the transcript rather than this process's start")
     event_commands.add_parser("flush")
-    playbook_parser = event_commands.add_parser("playbook")
-    playbook_parser.add_argument("session_id")
-    playbook_parser.add_argument("resolved_path")
+    cookbook_parser = event_commands.add_parser("cookbook")
+    cookbook_parser.add_argument("session_id")
+    cookbook_parser.add_argument("resolved_path")
     args_parser = event_commands.add_parser(
         "args",
-        help="ask for the values of a loaded playbook's start parameters and print them as JSON",
+        help="ask for the values of a loaded cookbook's start parameters and print them as JSON",
     )
-    args_parser.add_argument("playbook_id")
+    args_parser.add_argument("cookbook_id")
     ResourceCommands.build_parser(commands.add_parser("resource"))
     MessageCommands.build_parser(commands.add_parser("message"))
-    PlaybookCommands.build_parser(commands.add_parser("playbook"))
+    CookbookCommands.build_parser(commands.add_parser("cookbook"))
     AgentCommands.build_parser(commands.add_parser("agent"))
     ProposeCommands.build_parser(commands.add_parser("propose"))
     TeamCommands.build_parser(commands.add_parser("team"))
     MeCommands.build_parser(commands.add_parser("me"))
     InboxCommands.build_parser(commands.add_parser("inbox"))
     HostCommands.build_parser(commands.add_parser("host"))
-    GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's playbook runs"))
+    GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's cookbook runs"))
     UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook when it is newer"))
     LoginCommands.build_parser(commands.add_parser("login", help="sign this machine in to roost"))
     args = parser.parse_args(list_argv)
     if args.command == "event":
         if args.event_command == "hook":
             return RookClient.hook(args.harness)
-        if args.event_command == "playbook":
-            return RookClient.report_playbook(args.session_id, args.resolved_path)
+        if args.event_command == "cookbook":
+            return RookClient.report_cookbook(args.session_id, args.resolved_path)
         if args.event_command == "reports":
             return 0 if RookClient.reports_session(args.harness, args.transcript) else 1
         if args.event_command == "args":
             try:
-                print(json.dumps(PlaybookRun.ask_arguments(args.playbook_id)))
+                print(json.dumps(CookbookRun.ask_arguments(args.cookbook_id)))
             except RookClientError as err:
                 sys.stderr.write(f"rook: {err.message}\n")
                 return 1
@@ -4065,8 +4065,8 @@ def main(list_argv: list[str] | None = None) -> int:
     try:
         if args.command == "message":
             return MessageCommands.run(args, connection)
-        if args.command == "playbook":
-            return PlaybookCommands.run(args, connection)
+        if args.command == "cookbook":
+            return CookbookCommands.run(args, connection)
         if args.command == "agent":
             return AgentCommands.run(args, connection)
         if args.command == "propose":

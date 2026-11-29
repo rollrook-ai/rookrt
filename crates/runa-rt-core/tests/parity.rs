@@ -42,7 +42,7 @@ fn test_a_task_loops_branches_and_asks_as_it_goes() {
     assert!(kinds.contains(&"finished".to_string()));
     assert_eq!(
         run.session_start().unwrap(),
-        "Standing rules of playbook pb:\n- be brief, and leave \\cite{} empty"
+        "Standing rules of cookbook pb:\n- be brief, and leave \\cite{} empty"
     );
 }
 
@@ -87,7 +87,7 @@ fn test_a_task_brings_its_rules_and_its_inner_tasks_for_as_long_as_it_runs() {
     );
     assert_eq!(
         run.session_start().unwrap(),
-        "Standing rules of playbook pb:\n- top"
+        "Standing rules of cookbook pb:\n- top"
     );
 }
 
@@ -131,7 +131,7 @@ const SHIP: &str = "rule \"be brief\"\ntask ship\n  task check\n    rule \"run t
 fn test_an_async_task_runs_in_a_subagent_rook_drives_and_wait_takes_its_return() {
     let mut run = Driver::on("claude", SHIP);
     let step = assert_step(run.stop(), "Start a subagent in the background");
-    assert!(step.contains("[rook job j1 of playbook pb]"));
+    assert!(step.contains("[rook job j1 of cookbook pb]"));
     assert_step(run.stop(), "Write the changelog.");
     assert_step(
         run.stop(),
@@ -139,7 +139,7 @@ fn test_an_async_task_runs_in_a_subagent_rook_drives_and_wait_takes_its_return()
     );
     assert_eq!(run.stop(), None);
     let first = run.subagent("agent-7", Some("j1"), "ready").text.unwrap();
-    assert!(first.contains("Standing rules of the playbook:\n- be brief"));
+    assert!(first.contains("Standing rules of the cookbook:\n- be brief"));
     assert!(first.contains("- run the slow tests too"));
     assert!(first.contains("runa-rt answer --job j1 yes"));
     run.answer_job(Some("j1"), AnswerValue::Yes(true)).unwrap();

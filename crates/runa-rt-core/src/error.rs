@@ -16,7 +16,7 @@ pub enum RunError {
         found: String,
     },
     /// No question is waiting on an answer.
-    #[error("the playbook is not waiting on an answer from you now")]
+    #[error("the cookbook is not waiting on an answer from you now")]
     NotWaitingOnAnswer,
     /// The answer is not of the form the question takes.
     #[error("this question wants {wanted}: {hint}")]

@@ -9,7 +9,7 @@ from pathlib import Path
 from host.tests import test_rook_client
 from host.tests.test_rook_client import HOST_ROOT, NEEDS_ROOST, RookHomeTest
 
-PLAYBOOK_TOOL = HOST_ROOT / "bin" / "rook-playbook"
+COOKBOOK_TOOL = HOST_ROOT / "bin" / "rook-cookbook"
 REAL_TMUX = shutil.which("tmux")
 SHIM = """#!/bin/sh
 case "$1" in
@@ -45,8 +45,8 @@ exit 0
 
 @unittest.skipIf(REAL_TMUX is None, "needs tmux")
 @NEEDS_ROOST
-class PlaybookPaneTest(RookHomeTest):
-    """A playbook bound to a pane and told to its agent, on a tmux with pane options and on one without,
+class CookbookPaneTest(RookHomeTest):
+    """A cookbook bound to a pane and told to its agent, on a tmux with pane options and on one without,
     as tmux before 3.0 is: an isolated tmux server, its old self played by a shim that refuses them."""
 
     TEST_TOKEN = test_rook_client.QueueAndSendTest.TEST_TOKEN
@@ -54,7 +54,7 @@ class PlaybookPaneTest(RookHomeTest):
     def setUp(self) -> None:
         super().setUp()
         server = test_rook_client.QueueAndSendTest.start_server(self)
-        server.default_space().catalog.create("playbook", {"id": "review", "name": "Review", "prompt": "Check every diff twice.", "skills": []})
+        server.default_space().catalog.create("cookbook", {"id": "review", "name": "Review", "prompt": "Check every diff twice.", "skills": []})
         test_rook_client.QueueAndSendTest.connect(self, server.server_address[1])
         self.socket_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="rk"))
         self.addCleanup(shutil.rmtree, self.socket_dir, True)
@@ -91,12 +91,12 @@ class PlaybookPaneTest(RookHomeTest):
             check=False,
         ).stdout
 
-    def playbook(self, list_arguments: list[str], stdin: str = "", pane: str | None = None) -> subprocess.CompletedProcess[str]:
+    def cookbook(self, list_arguments: list[str], stdin: str = "", pane: str | None = None) -> subprocess.CompletedProcess[str]:
         map_environment = dict(self.map_environment)
         if pane:
             map_environment["TMUX_PANE"] = pane
         return subprocess.run(
-            ["sh", str(PLAYBOOK_TOOL), *list_arguments],
+            ["sh", str(COOKBOOK_TOOL), *list_arguments],
             input=stdin,
             env=map_environment,
             capture_output=True,
@@ -106,16 +106,16 @@ class PlaybookPaneTest(RookHomeTest):
         )
 
     def install_and_tell(self) -> None:
-        installed = self.playbook(["install", "review", "--agent", "claude", "--project", str(self.project), "--pane", self.pane, "--quiet"])
+        installed = self.cookbook(["install", "review", "--agent", "claude", "--project", str(self.project), "--pane", self.pane, "--quiet"])
         self.assertEqual(installed.returncode, 0, installed.stderr)
-        self.assertEqual(self.playbook(["current", "--pane", self.pane]).stdout.strip(), "review")
+        self.assertEqual(self.cookbook(["current", "--pane", self.pane]).stdout.strip(), "review")
         payload = json.dumps({"session_id": "s-1", "cwd": str(self.project)})
-        told = self.playbook(["context", "claude"], stdin=payload, pane=self.pane)
+        told = self.cookbook(["context", "claude"], stdin=payload, pane=self.pane)
         map_context = json.loads(told.stdout)["hookSpecificOutput"]
         self.assertIn("Check every diff twice.", map_context["additionalContext"])
-        self.assertEqual(self.playbook(["context", "claude"], stdin=payload, pane=self.pane).stdout, "")
+        self.assertEqual(self.cookbook(["context", "claude"], stdin=payload, pane=self.pane).stdout, "")
 
-    def test_a_tmux_with_pane_options_keeps_the_playbook_on_the_pane(self) -> None:
+    def test_a_tmux_with_pane_options_keeps_the_cookbook_on_the_pane(self) -> None:
         self.install_and_tell()
         self.assertIn("review", self.tmux(["show-options", "-p", "-t", self.pane]))
         self.assertFalse((self.home / "state" / "rook" / "pane-options").exists())
@@ -127,33 +127,33 @@ class PlaybookPaneTest(RookHomeTest):
         server_pid = self.tmux(["display-message", "-p", "-t", self.pane, "#{pid}"]).strip()
         pane_number = self.pane.lstrip("%")
         self.assertEqual(list_files, [
-            f"{server_pid}-{pane_number}.rook-playbook-injected",
-            f"{server_pid}-{pane_number}.rook-playbook-pane",
+            f"{server_pid}-{pane_number}.rook-cookbook-injected",
+            f"{server_pid}-{pane_number}.rook-cookbook-pane",
         ])
-        self.playbook(["uninstall", "--agent", "claude", "--project", str(self.project), "--pane", self.pane])
-        self.assertEqual(self.playbook(["current", "--pane", self.pane]).stdout.strip(), "")
+        self.cookbook(["uninstall", "--agent", "claude", "--project", str(self.project), "--pane", self.pane])
+        self.assertEqual(self.cookbook(["current", "--pane", self.pane]).stdout.strip(), "")
 
-    def test_the_picker_keeps_the_values_it_asked_for_on_the_pane_until_another_playbook(self) -> None:
+    def test_the_picker_keeps_the_values_it_asked_for_on_the_pane_until_another_cookbook(self) -> None:
         client = self.home / ".local" / "bin" / "rook-client"
         client.parent.mkdir(parents=True, exist_ok=True)
         client.write_text(FAKE_CLIENT)
         client.chmod(0o755)
-        picked = self.playbook(["pick", "--pane", self.pane, "--agent", "claude", "--project", str(self.project)], stdin="1\n2.4\n")
+        picked = self.cookbook(["pick", "--pane", self.pane, "--agent", "claude", "--project", str(self.project)], stdin="1\n2.4\n")
         self.assertEqual(picked.returncode, 0, picked.stderr)
-        self.assertEqual(self.playbook(["current", "--pane", self.pane]).stdout.strip(), "review")
-        list_options = self.tmux(["show-options", "-p", "-v", "-t", self.pane, "@rook-playbook-args"]).strip()
+        self.assertEqual(self.cookbook(["current", "--pane", self.pane]).stdout.strip(), "review")
+        list_options = self.tmux(["show-options", "-p", "-v", "-t", self.pane, "@rook-cookbook-args"]).strip()
         self.assertEqual(json.loads(list_options), {"version": "2.4"})
-        installed = self.playbook(["install", "review", "--project", str(self.project), "--pane", self.pane, "--quiet"])
+        installed = self.cookbook(["install", "review", "--project", str(self.project), "--pane", self.pane, "--quiet"])
         self.assertEqual(installed.returncode, 0, installed.stderr)
-        self.assertEqual(self.tmux(["show-options", "-p", "-v", "-t", self.pane, "@rook-playbook-args"]).strip(), "")
+        self.assertEqual(self.tmux(["show-options", "-p", "-v", "-t", self.pane, "@rook-cookbook-args"]).strip(), "")
 
     def test_an_install_the_pane_cannot_keep_fails_rather_than_pass_for_loaded(self) -> None:
         self.map_environment["ROOK_TEST_OLD_TMUX"] = "1"
         (self.home / "state" / "rook").mkdir(parents=True, exist_ok=True)
         (self.home / "state" / "rook" / "pane-options").write_text("not a directory")
-        installed = self.playbook(["install", "review", "--agent", "claude", "--project", str(self.project), "--pane", self.pane, "--quiet"])
+        installed = self.cookbook(["install", "review", "--agent", "claude", "--project", str(self.project), "--pane", self.pane, "--quiet"])
         self.assertNotEqual(installed.returncode, 0)
-        self.assertIn("cannot record playbook", installed.stderr)
+        self.assertIn("cannot record cookbook", installed.stderr)
 
 
 if __name__ == "__main__":

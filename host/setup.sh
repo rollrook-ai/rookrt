@@ -210,7 +210,7 @@ bind -T tab_mode x kill-window
 # Clear a tab stuck showing an agent state — an agent SIGKILLed with its
 # pane left open never runs SessionEnd, and no tmux hook fires either.
 bind -T tab_mode c run-shell -b "$HOME/.local/bin/rook-agent clear #{window_id}"
-# Swap this pane's playbook while an agent is running in it. The agent is
+# Swap this pane's cookbook while an agent is running in it. The agent is
 # told on its next turn, by the UserPromptSubmit hook. display-popup needs
 # tmux 3.2, and a client attached to draw on — which is the case whenever
 # you are there to press the key.
@@ -219,8 +219,8 @@ bind -T tab_mode c run-shell -b "$HOME/.local/bin/rook-agent clear #{window_id}"
 # instead of this pane and its directory. run-shell does expand them, and
 # -b keeps the server from blocking while the popup is up.
 if-shell "tmux -V | awk '{if($2+0 >= 3.2) exit 0; else exit 1}'" \
-  "bind -T tab_mode p run-shell -b \"$HOME/.local/bin/rook-playbook pick-here '#{pane_id}' '#{pane_current_path}'\"" \
-  "bind -T tab_mode p display-message 'playbooks need tmux 3.2 or newer'"
+  "bind -T tab_mode p run-shell -b \"$HOME/.local/bin/rook-cookbook pick-here '#{pane_id}' '#{pane_current_path}'\"" \
+  "bind -T tab_mode p display-message 'cookbooks need tmux 3.2 or newer'"
 bind -T tab_mode Left previous-window
 bind -T tab_mode Right next-window
 bind -T tab_mode h previous-window
@@ -463,9 +463,9 @@ if _rook_install_or_fail bin/rook-link "$HOME/.local/bin/rook-link" "rook-link";
   info "Installed rook-link"
 fi
 
-if _rook_install_or_fail bin/rook-playbook "$HOME/.local/bin/rook-playbook" "rook-playbook"; then
-  chmod +x "$HOME/.local/bin/rook-playbook"
-  info "Installed rook-playbook"
+if _rook_install_or_fail bin/rook-cookbook "$HOME/.local/bin/rook-cookbook" "rook-cookbook"; then
+  chmod +x "$HOME/.local/bin/rook-cookbook"
+  info "Installed rook-cookbook"
 fi
 
 # The skill that tells Claude Code how to work with its teammates, which rook names to it as a session starts.
@@ -547,7 +547,7 @@ if rook_binary_install runa-rt "$RUNA_RT_REPO" "$RUNA_RT_DEST" "${RUNA_RT_BIN:-}
 elif [ -x "$RUNA_RT_DEST" ]; then
   warn "Could not fetch a newer Runa runtime; keeping $RUNA_RT_DEST ($("$RUNA_RT_DEST" --version 2>/dev/null))"
 else
-  warn "Could not install the Runa runtime: playbook programs will not run on this machine until it is."
+  warn "Could not install the Runa runtime: cookbook programs will not run on this machine until it is."
   warn "Install rook with curl -fsSL https://rollrook.com/install.sh | bash, or build it yourself and run"
   warn "setup with RUNA_RT_BIN=/path/to/runa-rt."
 fi
@@ -577,7 +577,7 @@ fi
 echo ""
 echo "── runa-cc ────────────────────────────────────"
 
-# runa-cc, the Runa compiler, checks and compiles playbooks here as RollRook and roost do.
+# runa-cc, the Runa compiler, checks and compiles cookbooks here as RollRook and roost do.
 RUNA_CC_REPO="rollrook-ai/runa-cc"
 RUNA_CC_DEST="$HOME/.local/bin/runa-cc"
 RUNA_CC_CHECKOUT=""
@@ -588,7 +588,7 @@ if rook_binary_install runa-cc "$RUNA_CC_REPO" "$RUNA_CC_DEST" "${RUNA_CC_BIN:-}
 elif [ -x "$RUNA_CC_DEST" ]; then
   warn "Could not fetch a newer runa-cc; keeping $RUNA_CC_DEST"
 else
-  warn "Could not install runa-cc; playbooks are still checked by RollRook and roost."
+  warn "Could not install runa-cc; cookbooks are still checked by RollRook and roost."
 fi
 
 # The version of rook installed here, which rook-link's updates and runa-rt update compare with the site's:
@@ -933,7 +933,7 @@ echo "    r   rename tab           n   split right"
 echo "    ←/→ switch tab           ←/→/↑/↓ navigate"
 echo "    x   close tab            x   close pane"
 echo "    c   clear stuck tab      z   toggle fullscreen"
-echo "    p   pick playbook"
+echo "    p   pick cookbook"
 echo ""
 echo "  Resize (Ctrl+n):  h/j/k/l or arrows (repeatable)"
 echo ""

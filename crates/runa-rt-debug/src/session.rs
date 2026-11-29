@@ -78,7 +78,7 @@ pub enum SessionError {
     #[error("runa-rt attaches to a run; start a debugged session with runa-gdb start")]
     Launch,
     /// The session drives no run here.
-    #[error("session {session} runs no playbook program here")]
+    #[error("session {session} runs no cookbook program here")]
     NoSession {
         /// The session.
         session: String,

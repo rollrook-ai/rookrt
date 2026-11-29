@@ -1,4 +1,4 @@
-//! runa-rt-core, the Runa runtime's core: an interpreter over runa-bin that runs a playbook's
+//! runa-rt-core, the Runa runtime's core: an interpreter over runa-bin that runs a cookbook's
 //! program between a code agent's turns. Every run is an append-only event log: its inputs (hooks,
 //! answers, debugger commands) and every effect they had, from which the run's state, and the
 //! context at any point of it, can be rebuilt; a run can be forked at a point with a different

@@ -160,7 +160,7 @@ impl Hook {
             let warnings = reply
                 .list_warnings
                 .iter()
-                .map(|warning| format!("playbook warning: {warning}"))
+                .map(|warning| format!("cookbook warning: {warning}"))
                 .collect::<Vec<String>>()
                 .join("\n");
             map_output.insert("systemMessage".to_string(), json!(warnings));

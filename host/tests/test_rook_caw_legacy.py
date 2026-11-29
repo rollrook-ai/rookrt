@@ -221,14 +221,14 @@ class CawRunTest(RookHomeTest):
         run.map_state["harness"] = "claude"
         step = run.next_step()
         self.assertIn("Start a subagent in the background", step)
-        self.assertIn("[rook job j1 of playbook pb]", step)
+        self.assertIn("[rook job j1 of cookbook pb]", step)
         transcript = self.subagent_transcript(step)
         self.assertIn("Write the changelog.", run.next_step())
         self.assertIn("Wait for the subagents running ship.check to finish", run.next_step())
         self.assertIsNone(run.next_step())
         job = run.job_of_agent("agent-7", transcript)
         first = job.next_step()
-        self.assertIn("Standing rules of the playbook:\n- be brief", first)
+        self.assertIn("Standing rules of the cookbook:\n- be brief", first)
         self.assertIn("- run the slow tests too", first)
         self.assertIn("rook-caw answer --job j1 yes", first)
         job.answer({"value": True, "why": "it built"})
@@ -404,11 +404,11 @@ class CawHookTest(RookHomeTest):
         with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
             rook_client.AgentPane.record(SESSION, "claude", str(self.home))
         rook_client.AgentStateMemo.is_new(SESSION, "idle")
-        resolved = rook_client.RookPaths.state_dir() / "playbooks" / "pb.json"
+        resolved = rook_client.RookPaths.state_dir() / "cookbooks" / "pb.json"
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(json.dumps({"id": "pb", "program": CawProgram.parse(ISSUES)}))
-        for owner in (rook_caw.CawSession, rook_client.PlaybookRun):
-            patcher = mock.patch.object(owner, "playbook_of_pane", return_value="pb")
+        for owner in (rook_caw.CawSession, rook_client.CookbookRun):
+            patcher = mock.patch.object(owner, "cookbook_of_pane", return_value="pb")
             patcher.start()
             self.addCleanup(patcher.stop)
         self.start_legacy(ISSUES)
@@ -442,9 +442,9 @@ class CawHookTest(RookHomeTest):
     def test_a_subagent_running_a_job_is_kept_going_with_its_steps(self) -> None:
         self.start_legacy(CawRunTest.SHIP)
         output = json.loads(self.hook({"hook_event_name": "Stop"}))
-        self.assertIn("[rook job j1 of playbook pb]", output["reason"])
+        self.assertIn("[rook job j1 of cookbook pb]", output["reason"])
         transcript = self.home / "agent-j1.jsonl"
-        transcript.write_text(json.dumps({"type": "user", "message": {"content": "[rook job j1 of playbook pb] ..."}}) + "\n")
+        transcript.write_text(json.dumps({"type": "user", "message": {"content": "[rook job j1 of cookbook pb] ..."}}) + "\n")
         output = json.loads(self.hook({
             "hook_event_name": "SubagentStop",
             "agent_id": "agent-1",
@@ -462,9 +462,9 @@ if __name__ == "__main__":
 
 
 class CawLegacyHandOverTest(RookHomeTest):
-    """A run rook-caw finished, or one of a playbook the pane no longer follows, is rook-caw's no more."""
+    """A run rook-caw finished, or one of a cookbook the pane no longer follows, is rook-caw's no more."""
 
-    def test_only_a_running_run_of_the_panes_playbook_stays_with_rook_caw(self) -> None:
+    def test_only_a_running_run_of_the_panes_cookbook_stays_with_rook_caw(self) -> None:
         run = rook_caw.CawRun.start(SESSION, "pb", CawProgram.parse('task t\n  do "One."\nstart t\n'), str(self.home), "use")
         run.save()
         self.assertTrue(rook_client.LegacyCawRun.is_active(SESSION, "pb"))

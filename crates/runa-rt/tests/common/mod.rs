@@ -79,7 +79,7 @@ impl Rt {
             &program,
             "--session",
             session,
-            "--playbook",
+            "--cookbook",
             "pb",
             "--project",
             &project,
