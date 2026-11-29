@@ -266,6 +266,7 @@ impl DataFlow<'_> {
                     limit,
                 ) {
                     Ok(transcript) => read = transcript,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
                         problem = Some(format!("the transcript {path} cannot be read: {error}"));
                     }

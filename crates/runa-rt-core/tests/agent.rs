@@ -487,12 +487,11 @@ fn with_no_record_or_transcript_the_body_says_why_and_still_gives_memory() {
         ..AgentRecord::default()
     };
     let gone = flow.agent_context(&end, Some(&record)).unwrap();
-    assert!(
-        gone.problem
-            .as_deref()
-            .unwrap()
-            .starts_with("the transcript ")
+    assert_eq!(
+        gone.problem, None,
+        "a transcript not written yet is an agent that has not taken a turn"
     );
+    assert!(gone.list_entries.is_empty());
     assert!(gone.transcript.as_deref().unwrap().ends_with("gone.jsonl"));
     assert!(
         gone.list_memory
