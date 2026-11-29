@@ -995,3 +995,59 @@ class RookSignInTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-1", "", kind="signin_code", options={"signin": "d-9", "code": "x"}))
         self.desk.process(accepts_prompts=False)
         self.assertEqual(self.outcome("d-1")["status"], "failed")
+
+
+class AutoUpdateTest(RookHomeTest):
+    """rook-link's updates beside its loop: the toolset it tells roost, and starting again once a newer rook
+    is installed here."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"ROOK_SITE": "http://127.0.0.1:9"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install_version(self, version: str) -> None:
+        version_file = self.home / ".local" / "lib" / "runa-rt" / "VERSION"
+        version_file.parent.mkdir(parents=True, exist_ok=True)
+        version_file.write_text(version + "\n")
+
+    def queued_events(self) -> list[dict[str, object]]:
+        queue = self.home / "state" / "rook" / "events.jsonl"
+        return [json.loads(line) for line in queue.read_text().splitlines()] if queue.exists() else []
+
+    def test_the_toolset_is_told_with_the_accounts_and_again_when_it_changes(self) -> None:
+        self.install_version("0.2.0")
+        link = rook_link.RookLink(rook_link.DeliveryDesk(RecordingTyper()))
+        with mock.patch.object(rook_link.shutil, "which", return_value=None):
+            link.report_accounts_if_changed()
+            link.report_accounts_if_changed()
+            rook_link.rook_client.RookConfig.update({"auto_update": False})
+            link.report_accounts_if_changed()
+        list_details = [event["detail"] for event in self.queued_events()]
+        self.assertEqual(
+            [(detail["version"], detail["auto_update"]) for detail in list_details],
+            [("0.2.0", True), ("0.2.0", False)],
+        )
+        self.assertTrue(all("accounts" in detail for detail in list_details))
+
+    def test_rook_link_starts_again_once_a_newer_rook_is_installed_and_no_update_runs(self) -> None:
+        self.install_version("0.2.0")
+        list_restarts: list[bool] = []
+        updates = rook_link.AutoUpdate(lambda: list_restarts.append(True))
+        self.assertFalse(updates.is_newer_installed())
+        self.install_version("0.2.1")
+        lock_handle = rook_link.rook_client.RookUpdater.lock()
+        self.assertFalse(updates.is_newer_installed())
+        lock_handle.close()
+        self.assertTrue(updates.is_newer_installed())
+        with mock.patch.object(rook_link.rook_client.RookUpdater, "update", side_effect=AssertionError("no check once installed")):
+            updates._watch()
+        self.assertEqual(list_restarts, [True])
+
+    def test_a_check_that_fails_is_logged_and_the_watch_goes_on(self) -> None:
+        self.install_version("0.2.0")
+        updates = rook_link.AutoUpdate(lambda: None)
+        with mock.patch.object(rook_link.rook_client.RookUpdater, "update", side_effect=rook_link.rook_client.RookClientError("site down")):
+            updates.check_now()
+        self.assertIn("update check failed: site down", (self.home / "state" / "rook" / "update.log").read_text())
