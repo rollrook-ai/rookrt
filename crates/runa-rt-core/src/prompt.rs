@@ -5,6 +5,9 @@ use runa_bin::AskForm;
 impl Machine {
     /// The command the agent answers a question with.
     pub const MACHINE_ANSWER_COMMAND: &'static str = "runa-rt answer";
+    /// The runtime's program name, and its subcommand that answers a question.
+    const MACHINE_PROGRAM: &'static str = "runa-rt";
+    const MACHINE_ANSWER_VERB: &'static str = "answer";
     /// What marks a subagent's prompt as a job of the run, its id after it.
     pub const MACHINE_JOB_MARK: &'static str = "[rook job ";
     /// What follows a job's id in its mark.
@@ -68,7 +71,8 @@ impl Machine {
                     ""
                 };
                 format!(
-                    "{lead}[playbook {playbook}, line {line}] {again}Judge this, from what you know and can check now: {question}\n\nAnswer with: {}\nThen end your turn.",
+                    "{lead}[playbook {playbook}, line {line}] {again}{}, from what you know and can check now: {question}\n\nAnswer with: {}\nThen end your turn.",
+                    Machine::question_lead(form),
                     self.answer_hint(form, job.as_deref())
                 )
             }
@@ -89,7 +93,7 @@ impl Machine {
     /// How the agent answers a question of a form: `runa-rt answer` finds the run from the agent's
     /// pane, so only a run in no session is named, and a subagent's job.
     pub(crate) fn answer_hint(&self, form: AskForm, job: Option<&str>) -> String {
-        let mut command = Machine::MACHINE_ANSWER_COMMAND.to_string();
+        let mut command = Machine::answer_command();
         if self.state.session_id.is_none() {
             command.push_str(&format!(" --run {}", self.state.run_id));
         }
@@ -106,6 +110,33 @@ impl Machine {
             AskForm::Text => {
                 format!("{command} --text \"<your answer>\" --why \"<your reason>\"")
             }
+        }
+    }
+
+    /// How a question opens, by the answer it takes: a yes or no is judged, text is answered, a list
+    /// is listed.
+    pub(crate) fn question_lead(form: AskForm) -> &'static str {
+        match form {
+            AskForm::Yes => "Judge this",
+            AskForm::Text => "Answer this",
+            AskForm::List => "List these",
+        }
+    }
+
+    /// The answer command, naming the running runa-rt by its full path when this is runa-rt, so an
+    /// agent whose shell does not have it on its PATH still reaches it.
+    pub fn answer_command() -> String {
+        let program = std::env::current_exe()
+            .ok()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == Machine::MACHINE_PROGRAM)
+            })
+            .map(|path| path.to_string_lossy().into_owned())
+            .filter(|path| !path.contains(char::is_whitespace));
+        match program {
+            Some(path) => format!("{path} {}", Machine::MACHINE_ANSWER_VERB),
+            None => Machine::MACHINE_ANSWER_COMMAND.to_string(),
         }
     }
 

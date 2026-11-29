@@ -42,13 +42,15 @@ fn ask_takes_yes_list_and_text_answers_of_its_form_only() {
         }
     );
     run.yes(false);
-    assert_step(run.stop(), "runa-rt answer --item");
+    let list = assert_step(run.stop(), "runa-rt answer --item");
+    assert!(list.contains("List these, from what you know and can check now: Which files?"));
     run.answer(AnswerValue::List(vec![
         "a.rs".to_string(),
         "b.rs".to_string(),
     ]))
     .unwrap();
-    assert_step(run.stop(), "--text");
+    let text = assert_step(run.stop(), "--text");
+    assert!(text.contains("Answer this, from what you know and can check now: Name?"));
     run.answer(AnswerValue::Text("rook".to_string())).unwrap();
     assert_step(run.stop(), "no a.rs, b.rs rook");
     assert_eq!(
