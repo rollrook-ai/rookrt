@@ -3477,6 +3477,9 @@ class LoginCommands:
     LOGIN_DEVICE_PATH = "/v1/device"
     LOGIN_TOKEN_PATH = "/v1/device/token"
     LOGIN_STATUS_PENDING = "pending"
+    """roost asks the poller to wait longer between polls; the wait grows by this much, or to what roost names."""
+    LOGIN_STATUS_SLOW_DOWN = "slow_down"
+    LOGIN_SLOW_DOWN_STEP_SECONDS = 5
     LOGIN_STATUS_APPROVED = "approved"
     LOGIN_STATUS_EXPIRED = "expired"
     LOGIN_STATUS_DENIED = "denied"
@@ -3596,6 +3599,12 @@ class LoginCommands:
                 raise RookClientError("the sign-in was denied; nothing was changed")
             if status == cls.LOGIN_STATUS_EXPIRED or time.monotonic() >= deadline:
                 raise RookClientError(f"the code {user_code} expired before it was approved; run rook login again")
+            if status == cls.LOGIN_STATUS_SLOW_DOWN:
+                interval_seconds = max(
+                    interval_seconds + cls.LOGIN_SLOW_DOWN_STEP_SECONDS,
+                    cls._positive(map_status.get("interval"), interval_seconds),
+                )
+                continue
             if status != cls.LOGIN_STATUS_PENDING:
                 raise RookClientError(f"roost answered the sign-in with {status!r}")
 

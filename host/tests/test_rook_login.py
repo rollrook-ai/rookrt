@@ -160,6 +160,15 @@ class LoginTest(FakeRoostTest):
         self.assertEqual(len(list_polls), 3)
         self.assertEqual([json.loads(poll["body"]) for poll in list_polls], [{"device_code": DEVICE_CODE}] * 3)
 
+    def test_asked_to_slow_down_the_poller_waits_longer_and_goes_on(self) -> None:
+        self.roost.list_statuses = [
+            {"status": "slow_down", "interval": INTERVAL_SECONDS * 4},
+            {"status": "approved", "token": MACHINE_TOKEN, "org": ORG_ID},
+        ]
+        status, _, stderr, list_sleeps = self.login()
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(list_sleeps, [INTERVAL_SECONDS, INTERVAL_SECONDS * 4])
+
     def test_an_expired_code_fails_and_changes_nothing(self) -> None:
         self.roost.list_statuses = [{"status": "pending"}, {"status": "expired"}]
         status, _, stderr, _ = self.login()
