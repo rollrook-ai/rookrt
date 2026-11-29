@@ -54,7 +54,7 @@ The command is `runa-rt` now, but these keep their rook names, since renaming th
 | Kept | Why |
 |---|---|
 | `rook`, a link to `runa-rt` | prompts, scripts and habits that call it; it prints nothing extra |
-| `rook-client`, `rook-link`, `rook-cookbook`, `rook-hooks` | the hooks already registered in each harness's settings, the rook-link service registered with launchd or systemd, and Raven's instructions call them by these paths |
+| `rook-client`, `rook-link`, `rook-cookbook`, `rook-hooks` | rook's hook files, the hooks agents already running started with, the rook-link service registered with launchd or systemd, and Raven's instructions call them by these paths |
 | `rook-caw` | prompts of runs that predate runa-rt tell the agent to answer with it |
 | `~/.config/rook/`, `~/.local/state/rook/` | the connection, the rook's name, the event queue, the pane records and loaded cookbooks live there |
 | the tmux options `@rook-cookbook-pane`, `@rook-session` | panes and sessions already running carry them |

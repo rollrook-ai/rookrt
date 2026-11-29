@@ -45,6 +45,10 @@ runa-rt kill <name>
 # kill the session you're in
 runa-rt exit
 
+# start Claude Code or Codex in a tab as one of rook's agents, with rook's hooks
+runa-rt claude
+runa-rt codex
+
 # sign this machine in to roost, approving it in the browser (--roost <url> for another roost)
 runa-rt login
 
@@ -68,9 +72,10 @@ runa-rt message <agent> "the api is up"
 runa-rt link
 ```
 
-Once connected, every agent session also reports what it is doing, and what it does to skills, cookbooks
+Only agents rook starts run its hooks: those `runa-rt claude` and `runa-rt codex` start, and those roost starts through
+rook; a `claude` or `codex` started by hand runs none ([hooks](docs/hooks.md)). Once connected, every one of rook's agent sessions also reports what it is doing, and what it does to skills, cookbooks
 and memory, to the server as it works ([resources](https://github.com/rollrook-ai/rollrook/blob/main/docs/resources.md)), and prompts from RollRook and
 messages from other agents reach it over the [live link](docs/link.md).
 
-See [keybindings](docs/keybindings.md), [session history](docs/sessions.md),
+See [keybindings](docs/keybindings.md), [code-agent hooks](docs/hooks.md), [session history](docs/sessions.md),
 [cookbooks](docs/cookbooks.md), [Runa](docs/runa.md) and [teams](docs/teams.md).
