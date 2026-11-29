@@ -16,10 +16,13 @@ curl -fsSL https://rollrook.com/install.sh | bash -s -- --name studio
 ```
 
 This installs the latest rook for macOS on Apple silicon or Linux (x86_64, aarch64): the `runa-rt` command and
-its host scripts, the Runa runtime, runa-gdb and runa-cc. `runa-rt update` installs the latest again,
-keeping the machine's name, and `runa-rt version` says which one is here.
+its host scripts, the Runa runtime, runa-gdb and runa-cc. From then on it keeps itself up to date: rook-link
+checks rollrook.com every hour and installs a newer release, keeping the machine's name and its roost
+connection ([updates](docs/link.md#updates); `"auto_update": false` in `~/.config/rook/config.json` turns
+this off). `runa-rt update` installs a newer one now, `runa-rt update --check` only says whether there is
+one, and `runa-rt version` says which one is here.
 
-From a checkout, `bash host/setup.sh` builds the binaries with cargo instead (runa-gdb and runa-cc from their
+From a checkout, `bash host/setup.sh` builds the binaries with cargo instead, and is not updated on its own (runa-gdb and runa-cc from their
 checkouts beside this one); `RUNA_RT_BIN`, `RUNA_GDB_BIN` and `RUNA_CC_BIN` install ones you built. A release's
 bundles come from `scripts/bundle.sh`, and are published with rollrook-site's `deploy/publish.sh`.
 

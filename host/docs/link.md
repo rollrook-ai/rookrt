@@ -49,6 +49,27 @@ What became of each delivery goes back to roost, which logs it (`delivered` or `
 
 A session's hook notes, as it starts, what it takes to start it again: its directory, the account folder its harness started with (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), and the tmux session and window it runs in (`AgentPane`). When rook-link starts after the machine did, it starts again, once per boot other than the first it sees, which it only notes, (`SessionResume.restore_after_boot`, the boot time from `/proc/stat` or `kern.boottime`, noted in `restored-boot`), every session still on record as live that started before the boot, was heard from in the week before it, and no longer runs, each as a `resume` would; one that was busy is told that the machine restarted, that what it had running stopped, and to check and carry on. The tmux server it starts is told to speak UTF-8 (`tmux -u`), as a service's environment may name no locale. rook-link itself starts with the machine: a user service with lingering on Linux, a launchd agent at login on macOS. Where lingering cannot be turned on, as on a cluster's login node, or there is no service manager, setup turns the user service off, since it would stop at logout, and keeps rook-link up from the user's crontab instead, at boot and every two minutes, starting it when none runs (`rook-link run` leaves at once when one does); the crontab's other lines are kept.
 
+## Updates
+
+rook-link keeps rook current from rollrook.com, as a code agent keeps itself (`AutoUpdate`, `RookUpdater` in rook-client). As it starts, and then every hour and up to five minutes more, so that many machines do not ask at once, a thread beside the link's loop reads the latest release (`GET /api/v1/releases/latest`, its `toolchain`) and compares its version with the one setup recorded in `~/.local/lib/runa-rt/VERSION` by semantic versioning, pre-releases before their release. Only a strictly newer release is installed. An install from a checkout records its commit there (`commit 8f355c8`) and is never updated on its own; nor is one with no version recorded.
+
+For a newer release it downloads this platform's bundle (`kind` `bundle`) into a temporary directory and checks its sha256 against the release's, refusing a bundle that does not match. It then runs the bundle's `setup.sh` in a process of its own: a new session, so neither launchd taking down rook-link's job nor anything else aimed at rook-link's process group stops it, with stdin from `/dev/null`, its output in `~/.local/state/rook/update.log`, and the options that set the machine up as it is: `--name` from `~/.config/rook/config.json`, and `--no-service` when setup last ran with it (`service: false`). The roost connection, `connect.json`, is not touched, and setup merges the hooks and rewrites its blocks of the dotfiles as it always does, so running it again changes nothing else. Setup restarts the service, whose systemd unit stops only rook-link itself (`KillMode=process`), so a tmux server rook-link started, and the update, carry on. Where no service manager restarts it, as with `--no-service` or the crontab keeper, rook-link starts itself again as the new rook once the update is done.
+
+One update runs at a time, under `~/.local/state/rook/update.lock`. A release that was tried, whether its download, its checksum or its setup failed, is not tried again on its own for four hours (`update.json`). Each check and its outcome go to `update.log`.
+
+```bash
+rook update --check    # the version installed here, the latest, and whether updates are automatic
+rook update            # install the latest now when it is newer, in the foreground
+rook update --force    # install it even when it is not newer, or over a checkout's install
+```
+
+| Setting | |
+|---|---|
+| `"auto_update": false` in `~/.config/rook/config.json` | rook-link does not check or update on its own; `rook update` still does |
+| `ROOK_SITE` | the site releases come from, `https://rollrook.com` by default, as for install.sh |
+
+rook-link tells roost the toolset's `version` and whether it updates itself (`auto_update`) in the link's hello, and again with the accounts whenever either changes.
+
 ## Files
 
 | | |
@@ -59,3 +80,6 @@ A session's hook notes, as it starts, what it takes to start it again: its direc
 | `~/.local/state/rook/agent-panes/` | the pane each session started in |
 | `~/.local/state/rook/mailbox/` | messages held for busy agents |
 | `~/.local/state/rook/deliveries/` | the deliveries rook-link holds, until roost has heard what became of them |
+| `~/.local/state/rook/update.log` | each check for a newer rook, and what the setup of an update printed |
+| `~/.local/state/rook/update.json` | the release last tried, when, and how it went |
+| `~/.local/lib/runa-rt/VERSION` | the version installed here: a release's, or the commit of the checkout it came from |
