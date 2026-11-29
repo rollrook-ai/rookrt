@@ -20,15 +20,17 @@ A point names a place in a run's history:
 
 | Field | Holds |
 |---|---|
-| `seq`, `at_ms`, `location`, `line` | the point, when its input arrived, and where it happened |
+| `seq`, `at_ms`, `location`, `line`, `file` | the point, when its input arrived, and where it happened: `file` is the line's file as the runa-bin's `sources` name it |
 | `status` | where the run stood |
-| `threads` | for the session's agent and each subagent: every frame (function, line, `pc`, error, subject, ending) with its `variables` by name, the names the source map says can be read at its `pc`; and what the thread waited on |
-| `globals` | the program's globals |
+| `threads` | for the session's agent and each subagent: every frame (function, line, `file`, `pc`, error, subject, ending) with its `variables` by name, the names the source map says can be read at its `pc`; and what the thread waited on |
+| `globals` | the program's globals, by name; a module's other than the entry's as `module.name` (`optimize.diagnose.threshold`) |
 | `harness`, `model` | the agent facts `agent.harness` and `agent.model` read |
 | `told` | everything handed to the agent so far, in order: each step, question, reminder, wait, subagent start and the rules, with the program's text and the whole prompt |
 | `answers` | each answer with its question, form, reason and who gave it (the agent, the debugger, a fork) |
 | `commands` | each `sh` with what it printed, its status and how long it ran |
 | `warnings`, `errors` | `warn` texts; `fail` reasons, runtime errors and a run that gave up |
+
+Every record of `told`, `answers`, `commands`, `warnings` and `errors` carries its event's `seq`, `thread`, `line` and `file`.
 
 ## Fork
 

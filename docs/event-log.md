@@ -6,7 +6,7 @@ Every run is an append-only log of events, `runs/<run>/events.jsonl` under the s
 
 ```json
 {"seq":6,"at_ms":1795685881653,"thread":0,
- "location":{"frame":1,"function":0,"pc":1,"span":{"start":{"line":3,"column":6,"offset":40},"end":{"line":3,"column":30,"offset":64}}},
+ "location":{"frame":1,"function":0,"pc":1,"span":{"start":{"line":3,"column":6,"offset":40},"end":{"line":3,"column":30,"offset":64}},"file":"release.runa"},
  "kind":"told","what":"question","text":"Do the tests pass?","prompt":"[cookbook r, line 3] Judge this, …"}
 ```
 
@@ -15,10 +15,10 @@ Every run is an append-only log of events, `runs/<run>/events.jsonl` under the s
 | `seq` | the event's number in its run, from 1, with no gaps |
 | `at_ms` | when the input it came from arrived, in milliseconds since the Unix epoch; every event an input causes carries that input's time |
 | `thread` | the agent it happened for: 0 is the session's own agent, 1 and up a subagent running a job |
-| `location` | where the thread's innermost frame was as it happened: the frame's id, its function, its instruction (`pc`) and that instruction's span in the source, from the runa-bin's source map. Left out when nothing was running in the thread |
+| `location` | where the thread's innermost frame was as it happened: the frame's id, its function, its instruction (`pc`), that instruction's span, from the runa-bin's source map, and `file`, the file the function is written in as the runa-bin's `sources` name it (`optimize/diagnose.runa` in a cookbook of many files; left out for source compiled from a string, and in logs from before programs had many files). Left out when nothing was running in the thread |
 | `kind` | what happened; the other fields are the kind's, below |
 
-A span is runa-bin's: lines and columns from 1, columns in characters, byte offsets from 0.
+A span is runa-bin's: lines and columns from 1, columns in characters, byte offsets from 0, in `file`. Every event that reports a line (`told`, `step_done`, `answered`, `sh`, `warned`, `runtime_error`, `paused`, `resumed`, …) reports it through `location`, so it names its file there.
 
 ## Inputs
 
@@ -33,7 +33,7 @@ A span is runa-bin's: lines and columns from 1, columns in characters, byte offs
 | `turn_ended` | `tokens` (null unless the payload says) | `Stop` |
 | `subagent_turn_ended` | `agent_id`, `job` (the job its transcript names, the first time), `last_message` | Claude Code's `SubagentStop` |
 | `answer` | `job`, `answer`: `value` (`true`/`false`, a list of text, or text), `why`, `by` (`agent`, `debugger`, `fork`) | `runa-rt answer` |
-| `debug` | `command`, tagged by `command`: `break` (`target`), `delete` (`id`), `clear` (`line`), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`, `job`), `answer` (`value`, `why`, `job`) | `runa-rt debug …` |
+| `debug` | `command`, tagged by `command`: `break` (`target`; a line's is `{"type": "line", "line", "file"}`, `file` the entry's when left out), `delete` (`id`), `clear` (`line`, and `file` when not the entry's), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`, `job`), `answer` (`value`, `why`, `job`) | `runa-rt debug …` |
 | `resume` | | going on from where a fork stopped its run |
 
 An input the run refuses (an answer of the wrong form, a debugger command in use mode, …) is not written: it changed nothing.

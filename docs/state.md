@@ -66,7 +66,7 @@ A thread is one agent running the program. Thread 0 is the session's own agent; 
 |---|---|
 | `job` | the job a subagent's thread runs |
 | `stack` | the frames, the innermost last |
-| `pending` | what the thread waits on from its agent: `step` (`text`, `line`, and `job` for the step that starts a subagent), `ask` (`form`, `question`, `line`, `answer` once given), or `wait` (`jobs`, `line`) |
+| `pending` | what the thread waits on from its agent: `step` (`text`, `line`, and `job` for the step that starts a subagent), `ask` (`form`, `question`, `line`, `answer` once given), or `wait` (`jobs`, `line`); each with `file`, the file of `line` as the runa-bin's `sources` name it |
 | `reminders` | how many turns ended with the question unanswered |
 | `notices` | rule changes to tell the agent with its next step |
 | `queue` | handlers due (`handler`, `subject`), run before the next instruction |
@@ -89,7 +89,7 @@ A thread is one agent running the program. Thread 0 is the session's own agent; 
 
 ## The debugger's part
 
-`debug.breakpoints` holds each breakpoint (`id`, `target`, `places` for a line's statement entries, `hits`); `step` the stepping in hand (`step`, `next` and `finish` with `thread` and `depth`, `pause`); `skip` the point a resumed run does not stop at again before it runs something; `paused` where it stopped (`thread`, `frame`, `function`, `pc`, `line`, `reason`; at `entry` no frame has run, so `frame`, `function` and `pc` are null and `line` 0); `pause_request` a watch's stop, taken before the next instruction. See [debugger.md](debugger.md).
+`debug.breakpoints` holds each breakpoint (`id`, `target`, a line's with the `file` it is in named in full, `places` for a line's statement entries, `hits`); `step` the stepping in hand (`step`, `next` and `finish` with `thread` and `depth`, `pause`); `skip` the point a resumed run does not stop at again before it runs something; `paused` where it stopped (`thread`, `frame`, `function`, `pc`, `line`, `file`, `reason`; at `entry` no frame has run, so `frame`, `function` and `pc` are null and `line` 0); `pause_request` a watch's stop, taken before the next instruction. See [debugger.md](debugger.md).
 
 ## Compatibility
 
