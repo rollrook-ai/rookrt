@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-/// The RookLang runtime: runs a playbook's compiled program between a code agent's turns, driven
+/// The Runa runtime: runs a playbook's compiled program between a code agent's turns, driven
 /// by the agent's hooks, and keeps every run as an append-only event log.
 #[derive(Debug, Parser)]
 #[command(name = "rookrt", version)]

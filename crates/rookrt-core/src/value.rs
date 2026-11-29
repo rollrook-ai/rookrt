@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// A value a slot holds as a program runs: one of the five kinds RookLang has, or a loop's own
+/// A value a slot holds as a program runs: one of the five kinds Runa has, or a loop's own
 /// bookkeeping, which a program never shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

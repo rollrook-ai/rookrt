@@ -107,4 +107,4 @@ In the debug protocol each frame's scopes also hold `Agent`, after `Run`: `model
 
 ## For the site
 
-The same material, for readers of the RookLang docs: a run keeps a trace from which `rook-gdb` (and the app) can show the context at any step: the variables, every step the agent was told, every judgement with its reason and every command's output; and a run can be forked at a judgement, answered the other way, and compared with the original, to see what that judgement decided.
+The same material, for readers of the Runa docs: a run keeps a trace from which `rook-gdb` (and the app) can show the context at any step: the variables, every step the agent was told, every judgement with its reason and every command's output; and a run can be forked at a judgement, answered the other way, and compared with the original, to see what that judgement decided.

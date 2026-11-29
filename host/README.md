@@ -4,7 +4,7 @@
 
 > A simple tool to keep your coding agents running
 
-Its command is `rookrt`, which also runs playbooks' [RookLang](docs/rooklang.md) programs; `rook` is another name for it, kept for a while.
+Its command is `rookrt`, which also runs playbooks' [Runa](docs/runa.md) programs; `rook` is another name for it, kept for a while.
 
 ## Install
 
@@ -16,7 +16,7 @@ curl -fsSL https://rollrook.com/install.sh | bash -s -- --name studio
 ```
 
 This installs the latest rook for macOS on Apple silicon or Linux (x86_64, aarch64): the `rookrt` command and
-its host scripts, the RookLang runtime, rook-gdb and rookcc. `rookrt update` installs the latest again,
+its host scripts, the Runa runtime, rook-gdb and rookcc. `rookrt update` installs the latest again,
 keeping the machine's name, and `rookrt version` says which one is here.
 
 From a checkout, `bash host/setup.sh` builds the binaries with cargo instead (rook-gdb and rookcc from their
@@ -66,4 +66,4 @@ and memory, to the server as it works ([resources](https://github.com/rollrook-a
 messages from other agents reach it over the [live link](docs/link.md).
 
 See [keybindings](docs/keybindings.md), [session history](docs/sessions.md),
-[playbooks](docs/playbooks.md), [RookLang](docs/rooklang.md) and [teams](docs/teams.md).
+[playbooks](docs/playbooks.md), [Runa](docs/runa.md) and [teams](docs/teams.md).

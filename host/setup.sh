@@ -488,9 +488,9 @@ if _rook_install_or_fail bin/rookrt "$ROOK_BIN" "rookrt"; then
   info "Installed the rookrt command to $ROOK_BIN, and rook as another name for it"
 fi
 
-# ─── 5. install the RookLang runtime ──────────────────────────────
+# ─── 5. install the Runa runtime ──────────────────────────────────
 echo ""
-echo "── RookLang runtime ──────────────────────────"
+echo "── Runa runtime ──────────────────────────────"
 
 # rook's binaries, the runtime, the debugger and the compiler, come from the same sources, in order: an
 # executable named by an environment variable; the bundle this setup came in, from rollrook.com/install.sh;
@@ -540,11 +540,11 @@ ROOKRT_CHECKOUT=""
 [ -n "$ROOK_SCRIPT_DIR" ] && ROOKRT_CHECKOUT="$ROOK_SCRIPT_DIR/.."
 
 if rook_binary_install rookrt "$ROOKRT_REPO" "$ROOKRT_DEST" "${ROOKRT_BIN:-}" "$ROOKRT_CHECKOUT"; then
-  info "Installed the RookLang runtime to $ROOKRT_DEST, from $ROOK_BINARY_FROM ($("$ROOKRT_DEST" --version 2>/dev/null || echo "version unknown"))"
+  info "Installed the Runa runtime to $ROOKRT_DEST, from $ROOK_BINARY_FROM ($("$ROOKRT_DEST" --version 2>/dev/null || echo "version unknown"))"
 elif [ -x "$ROOKRT_DEST" ]; then
-  warn "Could not fetch a newer RookLang runtime; keeping $ROOKRT_DEST ($("$ROOKRT_DEST" --version 2>/dev/null))"
+  warn "Could not fetch a newer Runa runtime; keeping $ROOKRT_DEST ($("$ROOKRT_DEST" --version 2>/dev/null))"
 else
-  warn "Could not install the RookLang runtime: playbook programs will not run on this machine until it is."
+  warn "Could not install the Runa runtime: playbook programs will not run on this machine until it is."
   warn "Install rook with curl -fsSL https://rollrook.com/install.sh | bash, or build it yourself and run"
   warn "setup with ROOKRT_BIN=/path/to/rookrt."
 fi
@@ -553,7 +553,7 @@ fi
 echo ""
 echo "── rook-gdb ──────────────────────────────────"
 
-# rook-gdb, the RookLang debugger, from rollrook-ai/rook-gdb; a checkout of it beside this one is built.
+# rook-gdb, the Runa debugger, from rollrook-ai/rook-gdb; a checkout of it beside this one is built.
 ROOK_GDB_REPO="rollrook-ai/rook-gdb"
 ROOK_GDB_DEST="$HOME/.local/bin/rook-gdb"
 ROOK_GDB_CHECKOUT=""
@@ -574,7 +574,7 @@ fi
 echo ""
 echo "── rookcc ────────────────────────────────────"
 
-# rookcc, the RookLang compiler, checks and compiles playbooks here as RollRook and roost do.
+# rookcc, the Runa compiler, checks and compiles playbooks here as RollRook and roost do.
 ROOKCC_REPO="rollrook-ai/rookcc"
 ROOKCC_DEST="$HOME/.local/bin/rookcc"
 ROOKCC_CHECKOUT=""

@@ -1,6 +1,6 @@
 [package]
 name = "rookrt-debug"
-description = "The RookLang debug protocol, shaped like the Debug Adapter Protocol, and rookrt's server for it"
+description = "The Runa debug protocol, shaped like the Debug Adapter Protocol, and rookrt's server for it"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

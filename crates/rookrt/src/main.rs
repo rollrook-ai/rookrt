@@ -1,4 +1,4 @@
-//! rookrt, the RookLang runtime's command line: it starts runs of a playbook's compiled program,
+//! rookrt, the Runa runtime's command line: it starts runs of a playbook's compiled program,
 //! moves them on from a code agent's hooks, takes the agent's answers, and shows, forks, compares
 //! and debugs runs, all from the event log each run keeps.
 

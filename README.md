@@ -1,13 +1,13 @@
 # rookrt
 
-rookrt is the RookLang runtime: it runs a playbook's compiled program (rookbin, from [rookcc](../rookcc)) between a code agent's turns, handing the agent one step or question at a time from its Claude Code or Codex hooks, and keeps every run as an append-only event log. From the log any point of a run can be replayed and inspected, forked with another answer, and compared with another run. It is for rook, which calls it from its hooks and installs it as part of `rookrt`, its command line, and for rook-gdb, which debugs runs through it.
+rookrt is the Runa runtime: it runs a playbook's compiled program (rookbin, from [rookcc](../rookcc)) between a code agent's turns, handing the agent one step or question at a time from its Claude Code or Codex hooks, and keeps every run as an append-only event log. From the log any point of a run can be replayed and inspected, forked with another answer, and compared with another run. It is for rook, which calls it from its hooks and installs it as part of `rookrt`, its command line, and for rook-gdb, which debugs runs through it.
 
 The host side of rook lives here too, in [host/](host/): the `rookrt` command (tmux sessions, the link to roost, the agents' hooks), which runs playbooks through this runtime. `curl -fsSL https://rollrook.com/install.sh | bash` installs both, with rook-gdb and rookcc; `bash host/setup.sh` does the same from a checkout. roost, the server it talks to, is in [rollrook-ai/rollrook](https://github.com/rollrook-ai/rollrook), whose [server/API.md](https://github.com/rollrook-ai/rollrook/blob/main/server/API.md) is the contract between them.
 
 ## Usage
 
     cargo build --release
-    rookcc build release.rook -o release.rookbin
+    rookcc build release.runa -o release.rookbin
     target/release/rookrt run start --program release.rookbin --session "$SESSION" --project ~/src/app
     echo '{"session_id": "'"$SESSION"'"}' | target/release/rookrt hook claude Stop
     ROOKRT_SESSION="$SESSION" target/release/rookrt answer yes --why "the tests pass"

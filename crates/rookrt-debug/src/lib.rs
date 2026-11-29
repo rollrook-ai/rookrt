@@ -1,4 +1,4 @@
-//! rookrt-debug, the RookLang debug protocol and rookrt's server for it. The protocol is shaped
+//! rookrt-debug, the Runa debug protocol and rookrt's server for it. The protocol is shaped
 //! like the Debug Adapter Protocol: the same envelope, framing and standard requests, with a run's
 //! threads, frames, scopes and variables mapped onto DAP's, and requests of rookrt's own for
 //! answering in the agent's place, for a run's data flow (context, fork, diff) and for the agent's

@@ -1,4 +1,4 @@
-//! rookrt-core, the RookLang runtime's core: an interpreter over rookbin that runs a playbook's
+//! rookrt-core, the Runa runtime's core: an interpreter over rookbin that runs a playbook's
 //! program between a code agent's turns. Every run is an append-only event log: its inputs (hooks,
 //! answers, debugger commands) and every effect they had, from which the run's state, and the
 //! context at any point of it, can be rebuilt; a run can be forked at a point with a different

@@ -59,7 +59,7 @@ impl Rt {
 
     /// Compile a program into the project, for a session, and give the rookbin's path.
     pub fn program(&self, source: &str, session: &str) -> String {
-        let build = Compiler::build(&SourceFile::new(Some("pb.rook".to_string()), source));
+        let build = Compiler::build(&SourceFile::new(Some("pb.runa".to_string()), source));
         let rookbin = build
             .rookbin
             .unwrap_or_else(|| panic!("does not compile: {:#?}", build.analysis.list_diagnostics));

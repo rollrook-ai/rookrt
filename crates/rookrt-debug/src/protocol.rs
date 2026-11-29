@@ -758,7 +758,7 @@ pub struct SetVariableBody {
 pub struct SourceBody {
     /// The program's source.
     pub content: String,
-    /// `text/x-rooklang`.
+    /// `text/x-rooklang`, the type Runa source keeps from its old name.
     pub mime_type: String,
 }
 

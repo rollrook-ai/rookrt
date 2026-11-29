@@ -820,7 +820,7 @@ class AgentPane:
 
 
 class RookRuntime:
-    """rookrt, the RookLang runtime, which runs a playbook's compiled program (its rookbin) between the
+    """rookrt, the Runa runtime, which runs a playbook's compiled program (its rookbin) between the
     agent's turns: rook starts a run of it for each session whose pane follows a playbook, passes it the
     session's hooks, and debugs it for rook-gdb. Each run keeps its own event log under rookrt's state
     directory, which rook-link forwards to roost."""
@@ -1874,7 +1874,7 @@ class ProposeCommands:
         install_parser.add_argument("--name", default="", help="the name its rook goes by on roost; the host's alias by default")
         edit_parser = commands.add_parser(
             "edit-playbook",
-            help="propose replacing lines of a playbook's RookLang program, which RollRook saves once the user takes it",
+            help="propose replacing lines of a playbook's Runa program, which RollRook saves once the user takes it",
         )
         edit_parser.add_argument("playbook", help="the playbook's id")
         edit_parser.add_argument("--lines", required=True, help="the lines replaced, from 1: N or N-M")
@@ -2252,7 +2252,7 @@ class MessageCommands:
 
 class GdbCommands:
     """`rook-client gdb`, the fallback for a machine without rook-gdb (rollrook-ai/rook-gdb, which setup installs):
-    debug the RookLang program a session's playbook runs, from anywhere roost reaches, with rook-gdb's old
+    debug the Runa program a session's playbook runs, from anywhere roost reaches, with rook-gdb's old
     commands. It
     starts a session under the debugger on a rook, and carries each command to the session's rook through
     roost, waiting for what it shows: where the run is, its variables, what it waits on, its breakpoints

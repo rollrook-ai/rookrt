@@ -13,7 +13,7 @@ pub const SESSION: &str = "s-1";
 
 /// Compile a program with rookcc.
 pub fn compile(source: &str) -> Rookbin {
-    let build = Compiler::build(&SourceFile::new(Some("t.rook".to_string()), source));
+    let build = Compiler::build(&SourceFile::new(Some("t.runa".to_string()), source));
     match build.rookbin {
         Some(rookbin) => rookbin,
         None => panic!(

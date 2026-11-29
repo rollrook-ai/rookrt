@@ -1,6 +1,6 @@
 [package]
 name = "rookrt"
-description = "The RookLang runtime: runs a playbook's rookbin from a code agent's hooks"
+description = "The Runa runtime: runs a playbook's rookbin from a code agent's hooks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

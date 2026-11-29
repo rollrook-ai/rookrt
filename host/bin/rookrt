@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# [rook] rookrt — rook's command line: sessions, the roost link and its resources, and the RookLang
+# [rook] rookrt — rook's command line: sessions, the roost link and its resources, and the Runa
 # runtime's own commands, which go to the rookrt binary. Installed as `rook` too, for a while.
 set -euo pipefail
 
@@ -36,7 +36,7 @@ usage() {
   echo "                                Answer the question the playbook asked this agent"
   echo "  rookrt status                 Where this agent's playbook program stands"
   echo "  rookrt run|hook|context|fork|diff|events|replay|debug|debug-request ..."
-  echo "                                The RookLang runtime's own commands (rookrt <command> --help)"
+  echo "                                The Runa runtime's own commands (rookrt <command> --help)"
   exit 1
 }
 
@@ -148,7 +148,7 @@ case "$CMD" in
     ;;
   run|hook|answer|status|context|fork|diff|events|replay|debug|debug-serve|debug-request|--version|-V|--state-dir|--state-dir=*)
     if [ ! -x "$ROOKRT_RUNTIME" ]; then
-      echo "rookrt: the RookLang runtime is not installed at $ROOKRT_RUNTIME; run rook's setup.sh again" >&2
+      echo "rookrt: the Runa runtime is not installed at $ROOKRT_RUNTIME; run rook's setup.sh again" >&2
       exit 1
     fi
     exec "$ROOKRT_RUNTIME" "$CMD" "$@"
