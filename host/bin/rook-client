@@ -2281,7 +2281,8 @@ class HostCommands:
 
     @staticmethod
     def _print_accounts(list_accounts: list[dict[str, object]]) -> None:
-        """One line per code agent account a rook reports: its harness, folder and who it is signed in as."""
+        """One line per code agent account a rook reports: its harness, folder, who it is signed in as, and
+        whether its rook starts its harness as it."""
         for map_account in list_accounts:
             if not map_account.get("installed"):
                 continue
@@ -2290,6 +2291,10 @@ class HostCommands:
                 who = f"signed in as {map_account['email']}" if map_account.get("email") else "signed in"
             else:
                 who = "not signed in"
+            if map_account.get("primary"):
+                who += "; the machine's default"
+            elif map_account.get("default"):
+                who += f"; the default for {map_account.get('harness')}"
             print(f"  account {map_account.get('harness')} {folder}: {who}")
 
 
