@@ -591,10 +591,14 @@ else
   warn "Could not install runa-cc; playbooks are still checked by RollRook and roost."
 fi
 
-# The version of rook installed here, which runa-rt update compares with the site's.
+# The version of rook installed here, which rook-link's updates and runa-rt update compare with the site's:
+# a bundle's release, or the commit a checkout's install came from, which is never updated on its own.
+mkdir -p "$HOME/.local/lib/runa-rt"
 if [ -n "$ROOK_VERSION" ]; then
-  mkdir -p "$HOME/.local/lib/runa-rt"
   echo "$ROOK_VERSION" > "$HOME/.local/lib/runa-rt/VERSION"
+else
+  ROOK_COMMIT="${ROOK_BUILT_FROM#commit: }"
+  echo "commit ${ROOK_COMMIT:-unknown}" > "$HOME/.local/lib/runa-rt/VERSION"
 fi
 
 # ensure ~/.local/bin is in PATH
@@ -642,9 +646,10 @@ if ! printf '%s' "$ROOK_NAME" | grep -Eq "$ROOK_NAME_PATTERN"; then
   ROOK_NAME="$ROOK_NAME_DEFAULT"
 fi
 mkdir -p "$(dirname "$ROOK_CONFIG_FILE")"
-python3 - "$ROOK_CONFIG_FILE" "$ROOK_NAME" <<'PY'
+# The name, and whether rook-link runs as a service, are kept so an update sets the machine up as it was.
+python3 - "$ROOK_CONFIG_FILE" "$ROOK_NAME" "$ROOK_DO_SERVICE" <<'PY'
 import json, sys
-path, name = sys.argv[1], sys.argv[2]
+path, name, do_service = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     with open(path) as handle:
         config = json.load(handle)
@@ -653,6 +658,7 @@ except (OSError, ValueError):
 if not isinstance(config, dict):
     config = {}
 config["name"] = name
+config["service"] = do_service == "1"
 with open(path, "w") as handle:
     json.dump(config, handle, indent=2)
     handle.write("\n")
