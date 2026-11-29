@@ -44,8 +44,8 @@ class FakeRoostHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._record(b"")
-        if self.path.startswith("/v1/playbooks"):
-            self._answer(200, {"playbooks": []})
+        if self.path.startswith("/v1/cookbooks"):
+            self._answer(200, {"cookbooks": []})
             return
         self._answer(200, {"ok": True})
 
@@ -113,8 +113,17 @@ class FakeRoostTest(RookHomeTest):
         stdout = io.StringIO()
         stderr = io.StringIO()
         list_sleeps: list[float] = []
+        login_thread = threading.current_thread()
+        real_sleep = rook_client.time.sleep
+
+        def record_sleep(seconds: float) -> None:
+            if threading.current_thread() is login_thread:
+                list_sleeps.append(seconds)
+            else:
+                real_sleep(seconds)
+
         with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(rook_client.time, "sleep", side_effect=list_sleeps.append))
+            stack.enter_context(mock.patch.object(rook_client.time, "sleep", side_effect=record_sleep))
             stack.enter_context(contextlib.redirect_stdout(stdout))
             stack.enter_context(contextlib.redirect_stderr(stderr))
             status = rook_client.main(["login", "--roost", self.roost.url, *list_args])
@@ -252,7 +261,7 @@ class OrganizationHeaderTest(FakeRoostTest):
             [request] = self.roost.list_requests
             self.assertNotIn("x-roost-org", request["headers"])
 
-    def test_uploads_and_playbook_reads_name_the_organization(self) -> None:
+    def test_uploads_and_cookbook_reads_name_the_organization(self) -> None:
         if shutil.which("curl") is None:
             self.skipTest("needs curl")
         self.connect(ORG_ID)
@@ -270,7 +279,7 @@ class OrganizationHeaderTest(FakeRoostTest):
                 timeout=60,
             )
             subprocess.run(
-                [str(HOST_ROOT / "bin" / "rook-playbook"), "list"],
+                [str(HOST_ROOT / "bin" / "rook-cookbook"), "list"],
                 env=environment,
                 capture_output=True,
                 check=True,
@@ -278,8 +287,8 @@ class OrganizationHeaderTest(FakeRoostTest):
             )
         list_uploads = self.roost.requests_to("/v1/sessions/")
         self.assertTrue(list_uploads)
-        self.assertTrue(self.roost.requests_to("/v1/playbooks"))
-        for map_request in list_uploads + self.roost.requests_to("/v1/playbooks"):
+        self.assertTrue(self.roost.requests_to("/v1/cookbooks"))
+        for map_request in list_uploads + self.roost.requests_to("/v1/cookbooks"):
             self.assertEqual(map_request["headers"].get("x-roost-org"), ORG_ID, map_request["path"])
 
 
