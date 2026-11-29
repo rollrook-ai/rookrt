@@ -68,7 +68,7 @@ impl SystemShell {
             .collect()
     }
 
-    fn reader(stream: Option<impl Read + Send + 'static>) -> JoinHandle<String> {
+    pub(crate) fn reader(stream: Option<impl Read + Send + 'static>) -> JoinHandle<String> {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut stream) = stream {

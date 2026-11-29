@@ -3,9 +3,10 @@
 //! answers, debugger commands) and every effect they had, from which the run's state, and the
 //! context at any point of it, can be rebuilt; a run can be forked at a point with a different
 //! answer or variable, and two runs compared; and the agent's own context window and memory at a
-//! point read from its harness's transcript and files.
+//! point read from its harness's transcript and files, or a copy of the agent asked about them.
 
 mod agent;
+mod ask;
 mod dataflow;
 mod debug;
 mod diff;
@@ -27,6 +28,7 @@ mod value;
 mod view;
 
 pub use agent::{AgentContext, AgentHarness, AgentQuery, AgentRecord};
+pub use ask::{AgentAnswer, AgentAsk, AskError};
 pub use dataflow::{
     AnswerRecord, CommandRecord, Context, DataFlow, FlowError, NoteRecord, Point, Sequenced,
     ToldRecord,

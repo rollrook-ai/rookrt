@@ -59,7 +59,7 @@ Because the fork's events carry the same numbers as the parent's up to the point
 
 ## The agent's context and memory
 
-`rookrt agent-context (--run R | --session S) [--seq N | --at F:PC#HIT] [--job J] [--limit N]`, the debug protocol's `agentContext` request, or `DataFlow::agent_context`, gives what the agent itself worked from at a point: its conversation as its harness's transcript had it then, and the memory files and skills its harness loads for the project. The types are in `crates/rookrt-core/src/agent.rs`, `transcript.rs` and `memory.rs`. The transcript, the working directory and the config folder come from the record the hooks keep ([hooks.md](hooks.md#the-agents-record)); a job's subagent is found through the job's `agent_id`, and a job run in its agent's own turn (Codex) reads the session's transcript.
+`rookrt agent-context (--run R | --session S) [--seq N | --at F:PC#HIT] [--job J] [--limit N]`, the debug protocol's `agentContext` request, or `DataFlow::agent_context`, gives what the agent itself worked from at a point: its conversation as its harness's transcript had it then, and the memory files and skills its harness loads for the project. The types are in `crates/rookrt-core/src/agent.rs`, `transcript.rs` and `memory.rs`. The transcript, the working directory and the config folder come from the record the hooks keep ([hooks.md](hooks.md#the-agents-record)); a job's subagent is found through the job's `agent_id`, and a job run in its agent's own turn (Codex) reads the session's transcript. To ask the agent rather than read it, `agentAsk` asks a copy of it ([debugger.md](debugger.md#asking-a-copy-of-the-agent)).
 
 | Field | Holds |
 |---|---|

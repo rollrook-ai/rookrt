@@ -2,7 +2,7 @@
 //! like the Debug Adapter Protocol: the same envelope, framing and standard requests, with a run's
 //! threads, frames, scopes and variables mapped onto DAP's, and requests of rookrt's own for
 //! answering in the agent's place, for a run's data flow (context, fork, diff) and for the agent's
-//! own context window and memory. rookrt serves it
+//! own context window and memory, and for asking a copy of the agent. rookrt serves it
 //! on a unix socket per run (`rookrt debug-serve`) and one request at a time (`rookrt
 //! debug-request`); rook-gdb is its client. See rook-gdb's `docs/protocol.md`.
 
@@ -18,17 +18,18 @@ pub use codec::{Codec, CodecError};
 pub use event_map::EventMapper;
 pub use listing::Listing;
 pub use protocol::{
-    AddBreakpointArguments, AgentContextArguments, AnswerArguments, AnswerBody, AttachArguments,
-    Breakpoint, BreakpointEventBody, BreakpointListBody, BreakpointsBody, Capabilities, Command,
-    ContextArguments, ContinuedBody, DataBreakpoint, DataBreakpointInfoArguments,
-    DataBreakpointInfoBody, DiffArguments, EvaluateArguments, EvaluateBody, EventMessage,
-    EventName, EventsArguments, EventsBody, ExceptionBreakpointsFilter, ExceptionFilterOptions,
-    Exchange, ForkArguments, ForkBody, InspectBody, Instruction, LineTexts, Message, OutputBody,
-    RemoveBreakpointArguments, Request, Response, ResumeBody, Scope, ScopesArguments, ScopesBody,
-    SetBreakpointsArguments, SetDataBreakpointsArguments, SetExceptionBreakpointsArguments,
-    SetVariableArguments, SetVariableBody, Source, SourceArguments, SourceBody, SourceBreakpoint,
-    StackFrame, StackTraceArguments, StackTraceBody, StoppedBody, TerminatedBody, Thread,
-    ThreadArguments, ThreadEventBody, ThreadsBody, Variable, VariablesArguments, VariablesBody,
+    AddBreakpointArguments, AgentAskArguments, AgentContextArguments, AnswerArguments, AnswerBody,
+    AttachArguments, Breakpoint, BreakpointEventBody, BreakpointListBody, BreakpointsBody,
+    Capabilities, Command, ContextArguments, ContinuedBody, DataBreakpoint,
+    DataBreakpointInfoArguments, DataBreakpointInfoBody, DiffArguments, EvaluateArguments,
+    EvaluateBody, EventMessage, EventName, EventsArguments, EventsBody, ExceptionBreakpointsFilter,
+    ExceptionFilterOptions, Exchange, ForkArguments, ForkBody, InspectBody, Instruction, LineTexts,
+    Message, OutputBody, RemoveBreakpointArguments, Request, Response, ResumeBody, Scope,
+    ScopesArguments, ScopesBody, SetBreakpointsArguments, SetDataBreakpointsArguments,
+    SetExceptionBreakpointsArguments, SetVariableArguments, SetVariableBody, Source,
+    SourceArguments, SourceBody, SourceBreakpoint, StackFrame, StackTraceArguments, StackTraceBody,
+    StoppedBody, TerminatedBody, Thread, ThreadArguments, ThreadEventBody, ThreadsBody, Variable,
+    VariablesArguments, VariablesBody,
 };
 pub use reference::{Reference, ScopeKind, ScopeRef};
 pub use server::{DebugServer, ServeError};

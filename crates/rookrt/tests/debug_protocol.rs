@@ -438,3 +438,174 @@ fn the_agents_context_and_memory_go_through_the_protocol_and_its_scope() {
     );
     assert_eq!(list_variables[0]["variablesReference"], 0);
 }
+
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+n=$(($(cat "$FAKE_CLAUDE_DIR/count" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$FAKE_CLAUDE_DIR/count"
+for argument in "$@"; do printf '%s\n' "$argument"; done > "$FAKE_CLAUDE_DIR/args-$n"
+env > "$FAKE_CLAUDE_DIR/env-$n"
+pwd -P > "$FAKE_CLAUDE_DIR/cwd-$n"
+if [ -n "${FAKE_CLAUDE_FAIL:-}" ]; then
+  echo "partial output" >&2
+  echo "boom: no such session" >&2
+  exit 1
+fi
+printf '{"type":"result","subtype":"success","is_error":false,"result":"I was never told the version.","session_id":"fork-%s"}\n' "$n"
+"#;
+
+/// A fake `claude` on PATH that notes its argv, environment and directory in a folder of its own.
+fn fake_claude(rt: &mut Rt) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = rt.path("fake-bin");
+    let notes = rt.path("fake-notes");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&notes).unwrap();
+    let claude = bin.join("claude");
+    write(&claude, FAKE_CLAUDE);
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.to_string_lossy(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    rt.list_env.push(("PATH".to_string(), path));
+    rt.list_env.push((
+        "FAKE_CLAUDE_DIR".to_string(),
+        notes.to_string_lossy().into_owned(),
+    ));
+    notes
+}
+
+fn noted(notes: &std::path::Path, name: &str) -> Vec<String> {
+    std::fs::read_to_string(notes.join(name))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_copy_of_the_agent_is_asked_apart_from_the_run_and_the_agent() {
+    let mut rt = Rt::new("dap-ask");
+    let config = rt.path("claude-config");
+    std::fs::create_dir_all(&config).unwrap();
+    rt.list_env.push((
+        "CLAUDE_CONFIG_DIR".to_string(),
+        config.to_string_lossy().into_owned(),
+    ));
+    let notes = fake_claude(&mut rt);
+    let run = rt.start(RELEASE, "s30", &["--mode", "debug"]);
+    let early = request(&rt, "s30", "agentAsk", json!({"question": "what now?"}));
+    assert_eq!(early["response"]["success"], false);
+    let transcript = rt.path("3f2a-session.jsonl");
+    rt.hook(
+        "claude",
+        "s30",
+        json!({"hook_event_name": "SessionStart", "model": "claude-opus-5-5",
+               "transcript_path": transcript.to_string_lossy()}),
+    );
+    let list_kinds = rt.kinds(&run);
+    let list_session_envs = [
+        ("TMUX", "/tmp/tmux-1/default,1,0"),
+        ("TMUX_PANE", "%3"),
+        ("ROOKRT_SESSION", "s30"),
+        ("ROOK_AGENT_ID", "s30"),
+        ("ROOK_SESSION", "1"),
+    ];
+    for (name, value) in list_session_envs {
+        rt.list_env.push((name.to_string(), value.to_string()));
+    }
+    let first = request(
+        &rt,
+        "s30",
+        "agentAsk",
+        json!({"question": "-what do you not know?"}),
+    );
+    assert_eq!(first["response"]["success"], true, "{first}");
+    assert_eq!(
+        first["response"]["body"],
+        json!({"answer": "I was never told the version.", "fork": "fork-1", "harness": "claude"})
+    );
+    let list_args = noted(&notes, "args-1");
+    assert_eq!(
+        list_args[..4],
+        ["-p", "--resume", "3f2a-session", "--fork-session"]
+    );
+    let after = |flag: &str| {
+        let index = list_args
+            .iter()
+            .position(|argument| argument == flag)
+            .unwrap();
+        list_args[index + 1].clone()
+    };
+    assert_eq!(after("--output-format"), "json");
+    assert_eq!(after("--allowedTools"), "Read,Grep,Glob,LS");
+    assert!(after("--disallowedTools").contains("Bash"));
+    assert!(after("--append-system-prompt").contains("debugging"));
+    assert_eq!(after("--model"), "claude-opus-5-5");
+    assert_eq!(
+        list_args[list_args.len() - 2..],
+        ["--", "-what do you not know?"]
+    );
+    let list_env = noted(&notes, "env-1");
+    for (name, _) in list_session_envs {
+        let prefix = format!("{name}=");
+        assert!(
+            !list_env.iter().any(|line| line.starts_with(&prefix)),
+            "{name} reached the copy"
+        );
+    }
+    assert!(list_env.contains(&"ROOK_AGENT_COPY=1".to_string()));
+    assert!(list_env.contains(&format!("CLAUDE_CONFIG_DIR={}", config.to_string_lossy())));
+    let project = rt.project.path.canonicalize().unwrap();
+    assert_eq!(noted(&notes, "cwd-1"), [project.to_string_lossy()]);
+    let follow_up = request(
+        &rt,
+        "s30",
+        "agentAsk",
+        json!({"question": "and the tag?", "fork": "fork-1"}),
+    );
+    assert_eq!(follow_up["response"]["body"]["fork"], "fork-2");
+    let list_args = noted(&notes, "args-2");
+    assert_eq!(list_args[..3], ["-p", "--resume", "fork-1"]);
+    assert!(!list_args.contains(&"--fork-session".to_string()));
+    rt.list_env
+        .push(("FAKE_CLAUDE_FAIL".to_string(), "1".to_string()));
+    let failed = request(&rt, "s30", "agentAsk", json!({"question": "again?"}));
+    assert_eq!(failed["response"]["success"], false);
+    let message = failed["response"]["message"].as_str().unwrap();
+    assert!(message.contains("boom: no such session"), "{message}");
+    rt.list_env.retain(|(name, _)| {
+        !list_session_envs.iter().any(|(bound, _)| bound == name) && name != "FAKE_CLAUDE_FAIL"
+    });
+    rt.list_env
+        .push(("ROOK_AGENT_COPY".to_string(), "1".to_string()));
+    assert_eq!(
+        rt.hook(
+            "claude",
+            "s30",
+            json!({"hook_event_name": "Stop", "transcript_path": transcript.to_string_lossy()}),
+        ),
+        None
+    );
+    assert_eq!(rt.kinds(&run), list_kinds);
+}
+
+#[test]
+fn a_copy_of_a_codex_agent_is_not_asked() {
+    let mut rt = Rt::new("dap-ask-codex");
+    let notes = fake_claude(&mut rt);
+    rt.start(RELEASE, "s31", &[]);
+    rt.hook(
+        "codex",
+        "s31",
+        json!({"hook_event_name": "SessionStart", "transcript_path": rt.path("rollout.jsonl").to_string_lossy()}),
+    );
+    let refused = request(&rt, "s31", "agentAsk", json!({"question": "why?"}));
+    assert_eq!(refused["response"]["success"], false);
+    assert_eq!(
+        refused["response"]["message"],
+        "asking a copy of a Codex agent is not supported yet; tell the agent instead"
+    );
+    assert!(!notes.join("count").exists());
+}

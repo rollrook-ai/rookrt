@@ -1,22 +1,23 @@
 use crate::event_map::EventMapper;
 use crate::listing::Listing;
 use crate::protocol::{
-    AddBreakpointArguments, AgentContextArguments, AnswerArguments, AnswerBody, AttachArguments,
-    Breakpoint, BreakpointListBody, BreakpointsBody, Capabilities, Command, ContextArguments,
-    DataBreakpointInfoArguments, DataBreakpointInfoBody, DiffArguments, EvaluateArguments,
-    EvaluateBody, EventMessage, EventName, EventsArguments, EventsBody, Exchange, ForkArguments,
-    ForkBody, InspectBody, Instruction, RemoveBreakpointArguments, Request, Response, ResumeBody,
-    Scope, ScopesArguments, ScopesBody, SetBreakpointsArguments, SetDataBreakpointsArguments,
-    SetExceptionBreakpointsArguments, SetVariableArguments, SetVariableBody, Source,
-    SourceArguments, SourceBody, StackFrame, StackTraceArguments, StackTraceBody, Thread,
-    ThreadArguments, ThreadsBody, Variable, VariablesArguments, VariablesBody,
+    AddBreakpointArguments, AgentAskArguments, AgentContextArguments, AnswerArguments, AnswerBody,
+    AttachArguments, Breakpoint, BreakpointListBody, BreakpointsBody, Capabilities, Command,
+    ContextArguments, DataBreakpointInfoArguments, DataBreakpointInfoBody, DiffArguments,
+    EvaluateArguments, EvaluateBody, EventMessage, EventName, EventsArguments, EventsBody,
+    Exchange, ForkArguments, ForkBody, InspectBody, Instruction, RemoveBreakpointArguments,
+    Request, Response, ResumeBody, Scope, ScopesArguments, ScopesBody, SetBreakpointsArguments,
+    SetDataBreakpointsArguments, SetExceptionBreakpointsArguments, SetVariableArguments,
+    SetVariableBody, Source, SourceArguments, SourceBody, StackFrame, StackTraceArguments,
+    StackTraceBody, Thread, ThreadArguments, ThreadsBody, Variable, VariablesArguments,
+    VariablesBody,
 };
 use crate::reference::{Reference, ScopeKind, ScopeRef};
 use rookbin::{Event as HandlerEvent, FunctionId, GlobalValue, InstructionId, Rookbin};
 use rookrt_core::{
-    AgentContext, AgentQuery, BreakTarget, DataFlow, DebugCommand, Env, FlowError, ForkRequest,
-    FrameView, Input, Machine, OpenRun, PauseReason, Place, Point, Reply, RunDiff, RunError,
-    RunStatus, RunStore, StoreError, SystemShell, Value,
+    AgentAsk, AgentContext, AgentQuery, AskError, BreakTarget, DataFlow, DebugCommand, Env,
+    FlowError, ForkRequest, FrameView, Input, Machine, OpenRun, PauseReason, Place, Point, Reply,
+    RunDiff, RunError, RunStatus, RunStore, StoreError, SystemShell, Value,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -55,6 +56,9 @@ pub enum SessionError {
     /// The run's data flow could not be read.
     #[error("{0}")]
     Flow(#[from] FlowError),
+    /// A copy of the agent could not be asked.
+    #[error("{0}")]
+    Ask(#[from] AskError),
     /// The request's arguments do not read.
     #[error("the arguments of {command} do not read: {source}")]
     Arguments {
@@ -344,6 +348,7 @@ impl DebugSession {
             Command::Answer => self.answer(request),
             Command::Context => self.context(request),
             Command::AgentContext => self.agent_context(request),
+            Command::AgentAsk => self.agent_ask(request),
             Command::Fork => self.fork(request),
             Command::Diff => self.diff(request),
             Command::Events => {
@@ -991,6 +996,19 @@ impl DebugSession {
             },
             self.store.agent_record(&run_id).as_ref(),
         )?;
+        Ok(DebugSession::done(request, &body, Vec::new()))
+    }
+
+    fn agent_ask(&self, request: &Request) -> Result<Exchange, SessionError> {
+        let arguments: AgentAskArguments = DebugSession::arguments(request)?;
+        let run_id = self.run_id()?;
+        let state = self.store.open(&run_id)?.machine.state().clone();
+        let ask = AgentAsk {
+            question: arguments.question,
+            fork: arguments.fork.filter(|fork| !fork.is_empty()),
+            job: arguments.job,
+        };
+        let body = ask.ask(&state, self.store.agent_record(&run_id).as_ref())?;
         Ok(DebugSession::done(request, &body, Vec::new()))
     }
 

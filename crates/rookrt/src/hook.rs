@@ -1,7 +1,7 @@
 use crate::app::{App, CliError};
 use crate::cli::Harness;
 use crate::tokens::TokenMeter;
-use rookrt_core::{AgentHarness, AgentRecord, Input, Reply, RunState, SubagentTurn};
+use rookrt_core::{AgentAsk, AgentHarness, AgentRecord, Input, Reply, RunState, SubagentTurn};
 use serde_json::{Value as Json, json};
 use std::io::Read;
 
@@ -48,7 +48,9 @@ impl Hook {
         }
     }
 
-    /// Move the session's run on as the hook says, and say what the harness is to be told.
+    /// Move the session's run on as the hook says, and say what the harness is to be told. A copy
+    /// of an agent made to answer a debugger's question ([`AgentAsk::ASK_COPY_ENV`] set) moves
+    /// nothing.
     ///
     /// # Returns
     ///
@@ -60,7 +62,7 @@ impl Hook {
     /// as a hook never fails the agent.
     pub fn handle(&self, app: &App) -> Result<String, CliError> {
         let session_id = Hook::text(&self.payload, "session_id");
-        if session_id.is_empty() {
+        if session_id.is_empty() || std::env::var_os(AgentAsk::ASK_COPY_ENV).is_some() {
             return Ok(String::new());
         }
         let Some(run_id) = app.store().run_of_session(&session_id)? else {

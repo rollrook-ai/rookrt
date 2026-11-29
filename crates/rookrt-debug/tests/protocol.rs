@@ -75,6 +75,7 @@ fn every_command_goes_by_its_protocol_name() {
         (Command::Diff, "diff"),
         (Command::Events, "events"),
         (Command::AgentContext, "agentContext"),
+        (Command::AgentAsk, "agentAsk"),
     ];
     for (command, name) in list_commands {
         assert_eq!(command.name(), name);

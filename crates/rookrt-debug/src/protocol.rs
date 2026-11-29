@@ -136,6 +136,8 @@ pub enum Command {
     Events,
     /// The agent's own context window and memory at a point of the run.
     AgentContext,
+    /// Ask a copy of the run's agent, made where the run stands, a question.
+    AgentAsk,
 }
 
 impl Command {
@@ -449,6 +451,20 @@ pub struct AgentContextArguments {
     /// At most this many entries, the latest: 200 when left out, 1000 at most.
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+/// The arguments of `agentAsk`: the question, the copy to go on asking, and the agent to copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAskArguments {
+    /// The question.
+    pub question: String,
+    /// The copy's session an earlier `agentAsk` gave, to ask it a follow-up; a new copy of the
+    /// agent when left out.
+    #[serde(default)]
+    pub fork: Option<String>,
+    /// The job whose agent to copy; the session's own agent when left out.
+    #[serde(default)]
+    pub job: Option<String>,
 }
 
 /// The arguments of `fork`.

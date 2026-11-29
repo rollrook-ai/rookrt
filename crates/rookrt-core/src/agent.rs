@@ -183,7 +183,7 @@ impl AgentContext {
     /// # Errors
     ///
     /// [`FlowError::NoJob`] when the run has no such job.
-    fn transcript_of(
+    pub(crate) fn transcript_of(
         state: &RunState,
         record: &AgentRecord,
         job: Option<&str>,
