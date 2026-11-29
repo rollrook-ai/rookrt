@@ -14,6 +14,9 @@ pub struct RunDiff {
     pub run_a: String,
     /// The second run.
     pub run_b: String,
+    /// The first run's program's entry file, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// How many events the two have in common before they part.
     pub common_events: usize,
     /// Where they part; `None` when one run's events are all the other's.
@@ -106,6 +109,7 @@ impl RunDiff {
         Ok(RunDiff {
             run_a: end_a.run_id.clone(),
             run_b: end_b.run_id.clone(),
+            entry: end_a.entry.clone(),
             common_events,
             divergence,
             told: Sides {

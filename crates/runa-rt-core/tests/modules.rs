@@ -263,6 +263,7 @@ fn the_context_at_a_point_names_the_file_and_a_modules_globals_by_module() {
     let seq = told(&run, "Diagnose memory").seq;
     let context = flow.context_at(Point::Seq { seq }).unwrap();
     assert_eq!(context.file.as_deref(), Some(DIAGNOSE));
+    assert_eq!(context.entry.as_deref(), Some("main.runa"));
     assert_eq!(
         context.map_globals["optimize.diagnose.threshold"],
         Value::text("0.8")

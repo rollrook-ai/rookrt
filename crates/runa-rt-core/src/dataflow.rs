@@ -42,6 +42,9 @@ pub enum Point {
 pub struct Context {
     /// The run.
     pub run_id: String,
+    /// The program's entry file, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// The event the point is just after.
     pub seq: u64,
     /// When that event's input arrived.
@@ -281,6 +284,7 @@ impl<'a> DataFlow<'a> {
         let event = self.list_events.iter().find(|event| event.seq == seq);
         let mut context = Context {
             run_id: state.run_id.clone(),
+            entry: Machine::source_name(self.program, 0),
             seq,
             at_ms: event.map_or(0, |event| event.at_ms),
             status: state.status.clone(),
