@@ -187,6 +187,27 @@ class RookConfig:
         return cls._read().get("auto_update") is not False
 
     @classmethod
+    def default_harness(cls) -> str:
+        """The harness a spawn that names none starts: `default_harness`, Claude Code's unless set."""
+        harness = cls._read().get("default_harness")
+        return harness if isinstance(harness, str) and harness else "claude"
+
+    @classmethod
+    def default_account(cls, harness: str) -> str:
+        """The account folder a spawn of a harness that names none starts as: `default_accounts`, by harness;
+        empty for the harness's own.
+
+        Args:
+            harness: `claude` or `codex`
+
+        Returns:
+            the folder as a delivery names it, or empty
+        """
+        map_accounts = cls._read().get("default_accounts")
+        account = map_accounts.get(harness) if isinstance(map_accounts, dict) else None
+        return account if isinstance(account, str) else ""
+
+    @classmethod
     def runs_as_service(cls) -> bool:
         """Whether setup installed rook-link as a user service; false once it ran with `--no-service`."""
         return cls._read().get("service") is not False

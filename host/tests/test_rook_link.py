@@ -374,6 +374,20 @@ class DeliveryDeskTest(AgentInPaneTest):
         map_state = json.loads((Path(config_dir) / ".claude.json").read_text())
         self.assertIs(map_state["projects"][directory]["hasTrustDialogAccepted"], True)
 
+    def test_a_new_session_naming_no_account_starts_as_the_default(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        rook_link.rook_client.RookConfig.update({"default_harness": "codex", "default_accounts": {"codex": "~/.codex-team", "claude": "~/.claude-work"}})
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options={"cwd": directory}))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "claude", "account": "~/.claude"}))
+        self.desk.process(accepts_prompts=True)
+        codex_home = os.path.expanduser("~/.codex-team")
+        hooks = str(Path.home() / ".local/bin/rook-hooks")
+        self.assertEqual(self.typer.list_opened, [
+            (directory, f"CODEX_HOME={codex_home} {hooks} install >/dev/null 2>&1; CODEX_HOME={codex_home} codex"),
+            (directory, "claude"),
+        ])
+
     def test_a_new_session_starts_in_a_directory_its_agent_already_trusts(self) -> None:
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
@@ -714,10 +728,10 @@ class RookLinkTest(QueueAndSendTest):
         self.addCleanup(thread.join, 5)
         self.addCleanup(link.stop)
         agent_ref = ResourceRef("agent", SESSION)
-        self.wait_for(lambda: server.resources.exists(agent_ref), "the agent to reach roost")
-        self.wait_for(lambda: server.link.online_rooks() == ["studio"], "the rook to come online")
-        delivery = server.link.send_to_agent(ResourceRef("person", "user"), SESSION, "run the tests")
-        self.wait_for(lambda: server.deliveries.get(delivery.id).status == "delivered", "the delivery")
+        self.wait_for(lambda: server.default_space().resources.exists(agent_ref), "the agent to reach roost")
+        self.wait_for(lambda: server.default_space().link.online_rooks() == ["studio"], "the rook to come online")
+        delivery = server.default_space().link.send_to_agent(ResourceRef("person", "user"), SESSION, "run the tests")
+        self.wait_for(lambda: server.default_space().deliveries.get(delivery.id).status == "delivered", "the delivery")
         self.assertEqual(typer.list_typed, ["run the tests"])
 
 
@@ -923,9 +937,9 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class CodeAgentAccountsTest(unittest.TestCase):
+class CodeAgentAccountsTest(RookHomeTest):
     """The code agent accounts a rook reports: Claude Code's own and each `~/.claude-<name>` holding a
-    sign-in, and Codex's, each with who it is signed in as."""
+    sign-in, and Codex's, each with who it is signed in as and which it starts as."""
 
     def test_each_account_is_found_with_who_it_is_signed_in_as(self) -> None:
         home = Path(tempfile.mkdtemp())
@@ -962,8 +976,31 @@ class CodeAgentAccountsTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, home, True)
         with mock.patch.object(rook_link.shutil, "which", return_value=None):
             self.assertEqual(rook_link.CodeAgentAccounts.discover(home), [
-                {"harness": "claude", "account": "", "email": "", "installed": False, "logged_in": False},
+                {"harness": "claude", "account": "", "email": "", "installed": False, "logged_in": False, "default": True, "primary": True},
             ])
+
+    def test_each_harness_reports_its_default_and_the_primary_one_follows_the_last_made(self) -> None:
+        (self.home / ".claude-work").mkdir()
+        (self.home / ".claude-work" / ".claude.json").write_text("{}")
+        (self.home / ".codex-team").mkdir()
+        (self.home / ".codex-team" / "auth.json").write_text("{}")
+        rook_link.CodeAgentAccounts.make_default("claude", "~/.claude-work")
+        rook_link.CodeAgentAccounts.make_default("codex", "~/.codex-team")
+        with mock.patch.object(rook_link.shutil, "which", return_value=None):
+            list_accounts = rook_link.CodeAgentAccounts.discover(self.home)
+        self.assertEqual(
+            [(account["account"], account["default"], account["primary"]) for account in list_accounts],
+            [("", False, False), ("~/.claude-work", True, False), ("~/.codex-team", True, True)],
+        )
+        rook_link.CodeAgentAccounts.make_default("claude", "~/.claude")
+        self.assertEqual(rook_link.rook_client.RookConfig.default_account("claude"), "")
+        self.assertEqual(rook_link.rook_client.RookConfig.default_harness(), "claude")
+        with self.assertRaises(rook_link.RookLinkError):
+            rook_link.CodeAgentAccounts.make_default("codex", "~/.claude-work")
+        shutil.rmtree(self.home / ".codex-team")
+        with mock.patch.object(rook_link.shutil, "which", return_value=None):
+            list_accounts = rook_link.CodeAgentAccounts.discover(self.home)
+        self.assertEqual([(account["account"], account["default"]) for account in list_accounts], [("", True), ("~/.claude-work", False)])
 
 
 FAKE_SIGNIN_CLAUDE = """#!/bin/sh
@@ -1009,6 +1046,22 @@ class RookSignInTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-22", "", kind="signin_code", options={"signin": "d-1", "code": "good-code"}))
         self.assertEqual(self.process_until("d-22", lambda report: report["status"] != "waiting")["status"], "delivered")
         self.assertEqual(self.process_until("d-1", lambda report: report["status"] != "waiting")["status"], "delivered")
+        self.assertTrue(self.desk.is_accounts_stale)
+
+    def test_an_account_signs_out_and_another_becomes_the_default_through_roost(self) -> None:
+        claude = self.home / "bin" / "claude"
+        claude.write_text('#!/bin/sh\n[ "$1 $2" = "auth logout" ] && [ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-work" ] && rm "$CLAUDE_CONFIG_DIR/.claude.json" && exit 0\necho "not signed in" >&2\nexit 1\n')
+        (self.home / ".claude-work").mkdir()
+        (self.home / ".claude-work" / ".claude.json").write_text("{}")
+        self.desk.accept(self.delivery("d-1", "", kind="signout", options={"harness": "claude", "account": "~/.claude-work"}))
+        self.desk.accept(self.delivery("d-22", "", kind="signout", options={"harness": "claude", "account": "~/.claude"}))
+        self.desk.accept(self.delivery("d-333", "", kind="account_default", options={"harness": "claude", "account": "~/.claude-work"}))
+        self.desk.process(accepts_prompts=False)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertFalse((self.home / ".claude-work" / ".claude.json").exists())
+        self.assertEqual((self.outcome("d-22")["status"], self.outcome("d-22")["reason"]), ("failed", "not signed in"))
+        self.assertEqual(self.outcome("d-333")["status"], "delivered")
+        self.assertEqual(rook_link.rook_client.RookConfig.default_account("claude"), "~/.claude-work")
         self.assertTrue(self.desk.is_accounts_stale)
 
     def test_a_code_for_no_sign_in_under_way_fails(self) -> None:

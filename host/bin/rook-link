@@ -276,6 +276,11 @@ class CodeAgentAccounts:
         ACCOUNTS_CLAUDE: re.compile(r"~/\.claude-[A-Za-z0-9._-]+"),
         ACCOUNTS_CODEX: re.compile(r"~/\.codex-[A-Za-z0-9._-]+"),
     }
+    """The harness's own account as a delivery names it explicitly, which is no folder of its own."""
+    ACCOUNTS_OWN = {ACCOUNTS_CLAUDE: "~/.claude", ACCOUNTS_CODEX: "~/.codex"}
+    """What signs an account out, for each harness."""
+    ACCOUNTS_SIGNOUT_COMMANDS = {ACCOUNTS_CLAUDE: ["auth", "logout"], ACCOUNTS_CODEX: ["logout"]}
+    ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS = 60
 
     @classmethod
     def discover(cls, home: Path) -> list[dict[str, object]]:
@@ -286,7 +291,9 @@ class CodeAgentAccounts:
 
         Returns:
             each account's `harness`, its `account` folder (`~/...`, empty for the harness's own), the
-            `email` it is signed in as, and whether its harness is `installed` and it is `logged_in`
+            `email` it is signed in as, whether its harness is `installed` and it is `logged_in`, whether
+            it is the account its harness starts as (`default`), and whether that harness is the one a
+            spawn naming none starts (`primary`)
         """
         is_claude_installed = cls._is_installed(cls.ACCOUNTS_CLAUDE, home)
         list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed)]
@@ -301,7 +308,70 @@ class CodeAgentAccounts:
         for folder in sorted(home.glob(cls.ACCOUNTS_CODEX_FOLDERS)):
             if folder.is_dir() and ((folder / cls.ACCOUNTS_CODEX_AUTH).exists() or (folder / cls.ACCOUNTS_CODEX_CONFIG).exists()):
                 list_accounts.append(cls._codex_account(folder, f"~/{folder.name}", is_codex_installed))
+        primary = rook_client.RookConfig.default_harness()
+        for harness in (cls.ACCOUNTS_CLAUDE, cls.ACCOUNTS_CODEX):
+            list_own = [map_account for map_account in list_accounts if map_account["harness"] == harness]
+            default = cls.own_or_folder(harness, rook_client.RookConfig.default_account(harness))
+            if not any(map_account["account"] == default for map_account in list_own):
+                default = ""
+            for map_account in list_own:
+                map_account["default"] = map_account["account"] == default
+                map_account["primary"] = map_account["default"] and harness == primary
         return list_accounts
+
+    @classmethod
+    def own_or_folder(cls, harness: str, account: str) -> str:
+        """An account as discovery names it: empty for the harness's own, however a delivery named it."""
+        return "" if account == cls.ACCOUNTS_OWN.get(harness) else account
+
+    @classmethod
+    def make_default(cls, harness: str, account: str) -> None:
+        """Make an account the one its harness starts as, and that harness the one a spawn naming none
+        starts.
+
+        Args:
+            harness: `claude` or `codex`
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
+
+        Raises:
+            RookLinkError: if the folder is not one of the harness's accounts
+        """
+        cls.folder_env(harness, account)
+        map_defaults = rook_client.RookConfig._read().get("default_accounts")
+        map_defaults = dict(map_defaults) if isinstance(map_defaults, dict) else {}
+        map_defaults[harness] = cls.own_or_folder(harness, account)
+        rook_client.RookConfig.update({"default_harness": harness, "default_accounts": map_defaults})
+
+    @classmethod
+    def sign_out(cls, harness: str, account: str) -> None:
+        """Sign an account out with its harness's own command.
+
+        Args:
+            harness: `claude` or `codex`
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
+
+        Raises:
+            RookLinkError: if the folder is not one of the harness's accounts, or signing out failed
+        """
+        map_folder = cls.folder_env(harness, account)
+        binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
+        if not Path(binary).exists():
+            raise RookLinkError(f"{harness} is not installed on this machine")
+        try:
+            completed = subprocess.run(
+                [binary, *cls.ACCOUNTS_SIGNOUT_COMMANDS[harness]],
+                env=dict(os.environ, **map_folder),
+                cwd=str(Path.home()),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RookLinkError(f"cannot sign {harness} out: {err}") from err
+        if completed.returncode != 0:
+            list_lines = (completed.stderr or completed.stdout).strip().splitlines()
+            raise RookLinkError(list_lines[-1] if list_lines else f"{harness} could not sign out")
 
     @classmethod
     def folder_env(cls, harness: str, account: str) -> dict[str, str]:
@@ -309,7 +379,7 @@ class CodeAgentAccounts:
 
         Args:
             harness: `claude` or `codex`
-            account: the account's folder as a delivery names it; empty for the harness's own
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
 
         Returns:
             the variable and the folder it names, or nothing for the harness's own
@@ -317,7 +387,7 @@ class CodeAgentAccounts:
         Raises:
             RookLinkError: if the folder is not one of the harness's accounts
         """
-        if not account:
+        if not account or account == cls.ACCOUNTS_OWN.get(harness):
             return {}
         pattern = cls.ACCOUNTS_FOLDER_PATTERN.get(harness)
         if pattern is None or not pattern.fullmatch(account):
@@ -987,7 +1057,7 @@ class DeliveryDesk:
     DESK_INTERRUPT_SETTLE_SECONDS = 0.5
     DESK_KEEP_FINISHED_SECONDS = 2 * 24 * 3600
     DESK_OPEN = "open"
-    DESK_SIGNIN_KINDS = frozenset({"signin", "signin_code", "signin_cancel"})
+    DESK_SIGNIN_KINDS = frozenset({"signin", "signin_code", "signin_cancel", "signout", "account_default"})
     """Named in a session a launch starts, which the session reports as it starts."""
     DESK_LAUNCH_ENV = "ROOK_LAUNCH"
     """Named in a session runa-gdb starts, whose playbook's program runs under the debugger."""
@@ -1458,7 +1528,7 @@ class DeliveryDesk:
         map_delivery = map_record["delivery"]
         map_options = map_delivery.get("options") or {}
         cwd = str(map_options.get("cwd") or "")
-        harness = str(map_options.get("harness") or "claude")
+        harness = str(map_options.get("harness") or rook_client.RookConfig.default_harness())
         if not os.path.isabs(cwd):
             self._finish(map_record, "failed", f"a new session needs an absolute directory, not {cwd!r}")
             return
@@ -1470,7 +1540,7 @@ class DeliveryDesk:
                 self._finish(map_record, "failed", f"cannot create {cwd} on this rook: {err.strerror or err}")
                 return
         prompt = str(map_delivery.get("text") or "")
-        account = str(map_options.get("account") or "")
+        account = str(map_options["account"]) if "account" in map_options else rook_client.RookConfig.default_account(harness)
         try:
             map_folder = CodeAgentAccounts.folder_env(harness, account)
         except RookLinkError as err:
@@ -1501,7 +1571,7 @@ class DeliveryDesk:
         if folder_assignment:
             hooks = shlex.quote(str(Path.home() / self.DESK_HOOKS_TOOL))
             command = f"{folder_assignment} {hooks} install >/dev/null 2>&1; {command}"
-        FolderTrust.grant(harness, cwd, account)
+        FolderTrust.grant(harness, cwd, CodeAgentAccounts.own_or_folder(harness, account))
         if harness == CodeAgentAccounts.ACCOUNTS_CLAUDE:
             claude_home = Path(map_folder.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())
             ClaudePrompts.decline(claude_home / ClaudePrompts.PROMPTS_STATE)
@@ -1539,6 +1609,20 @@ class DeliveryDesk:
         delivery_id = str(map_delivery["id"])
         map_options = map_delivery.get("options") or {}
         kind = str(map_delivery.get("kind"))
+        if kind in ("signout", "account_default"):
+            harness = str(map_options.get("harness") or "")
+            account = str(map_options.get("account") or "")
+            try:
+                if kind == "signout":
+                    CodeAgentAccounts.sign_out(harness, account)
+                else:
+                    CodeAgentAccounts.make_default(harness, account)
+            except RookLinkError as err:
+                self._finish(map_record, "failed", err.message)
+                return
+            self.is_accounts_stale = True
+            self._finish(map_record, "delivered", "signed out" if kind == "signout" else "made the default")
+            return
         if kind != "signin":
             signin = self._map_signins.get(str(map_options.get("signin") or ""))
             if signin is None:
