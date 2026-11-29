@@ -447,7 +447,10 @@ impl DebugSession {
 
     fn program_source(program: &RunaBin) -> Source {
         Source {
-            name: program.source.name.clone(),
+            name: program
+                .list_sources
+                .first()
+                .and_then(|source| source.name.clone()),
             path: None,
             source_reference: Some(DebugSession::SESSION_SOURCE_REFERENCE),
         }
@@ -574,7 +577,11 @@ impl DebugSession {
         Ok(DebugSession::done(
             request,
             &SourceBody {
-                content: program.source.text.clone(),
+                content: program
+                    .list_sources
+                    .first()
+                    .map(|source| source.text.clone())
+                    .unwrap_or_default(),
                 mime_type: DebugSession::SESSION_SOURCE_MIME.to_string(),
             },
             Vec::new(),

@@ -22,7 +22,8 @@ pub struct RunState {
     pub cookbook: String,
     /// The directory the program's commands run in, and edits are relative to.
     pub project: String,
-    /// The `source.hash` of the runa-bin the run runs; a state is not resumed against another.
+    /// The hash of the runa-bin's sources, as [`crate::Machine::program_hash`] joins them; a state is
+    /// not resumed against another.
     pub program_hash: String,
     /// Whether the run runs under the debugger.
     pub mode: Mode,

@@ -74,6 +74,8 @@ impl Machine {
     pub const MACHINE_PATCH_BEGIN: &'static str = "*** Begin Patch";
     /// The commands that apply a patch when a harness runs one through its shell tool.
     pub const MACHINE_PATCH_COMMANDS: [&'static str; 2] = ["apply_patch", "applypatch"];
+    /// What joins the hashes of a program's sources in the hash its state is kept against.
+    pub const MACHINE_HASH_JOIN: &'static str = "+";
 
     /// Start a run: write its start, and queue its start task and `on start` handlers. Nothing runs
     /// until the agent's next turn ends; a run in debug mode that stops on entry stops first, and
@@ -99,7 +101,7 @@ impl Machine {
 
     /// A run that has not started, to give its start to: what a replay begins from.
     pub fn unstarted(program: RunaBin, options: &RunOptions) -> Machine {
-        let state = RunState::new(options, &program.source.hash);
+        let state = RunState::new(options, &Machine::program_hash(&program));
         Machine {
             program,
             state,
@@ -118,10 +120,11 @@ impl Machine {
     ///
     /// [`RunError::ProgramMismatch`] when the state was saved against another program.
     pub fn from_state(program: RunaBin, state: RunState) -> Result<Machine, RunError> {
-        if state.program_hash != program.source.hash {
+        let program_hash = Machine::program_hash(&program);
+        if state.program_hash != program_hash {
             return Err(RunError::ProgramMismatch {
                 expected: state.program_hash,
-                found: program.source.hash,
+                found: program_hash,
             });
         }
         Ok(Machine {
@@ -134,6 +137,17 @@ impl Machine {
             stop_at: None,
             is_stopped: false,
         })
+    }
+
+    /// The hash a run's state is kept against: the hash of a program's one source, or the hashes of
+    /// its sources, in order, joined by `+`.
+    pub fn program_hash(program: &RunaBin) -> String {
+        program
+            .list_sources
+            .iter()
+            .map(|source| source.hash.as_str())
+            .collect::<Vec<&str>>()
+            .join(Machine::MACHINE_HASH_JOIN)
     }
 
     /// The run's state.

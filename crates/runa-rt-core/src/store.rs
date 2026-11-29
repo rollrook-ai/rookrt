@@ -192,7 +192,7 @@ impl RunStore {
         let last = list_log.last().map_or(0, |event| event.seq);
         let usable = snapshot.filter(|state| {
             state.seq <= last
-                && state.program_hash == program.source.hash
+                && state.program_hash == Machine::program_hash(&program)
                 && state.format == RunState::STATE_FORMAT
                 && state.version == RunState::STATE_VERSION
         });

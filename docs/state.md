@@ -48,7 +48,7 @@
 | `run_id`, `session_id` | the run, and the session whose hooks drive it (`null` for a fork not yet given one) |
 | `cookbook` | the name the agent is told the steps come from |
 | `project` | where `sh` runs, and what edited paths are made relative to |
-| `program_hash` | the runa-bin's `source.hash`; a state is never resumed against another program |
+| `program_hash` | the `hash` of the runa-bin's one source, or of each of its `sources` in order, joined by `+`; a state is never resumed against another program |
 | `mode` | `use`, or `debug`: only a run in debug mode stops at breakpoints or takes debugger changes |
 | `harness`, `model` | what the hooks said; `agent.harness` and `agent.model` read them, and `spawn` runs a job in turn on any harness but `claude` |
 | `status` | `running`, `waiting` (on the session's own agent), `paused` (by the debugger or a fork), `done` (nothing left until a handler fires), or `failed` with `error`; a failed run takes inputs but runs nothing |

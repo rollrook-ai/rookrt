@@ -13,8 +13,8 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
-runa-bin = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "8b07dc5" }
-runa-cc = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "8b07dc5", default-features = false }
+runa-bin = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "f8caec0" }
+runa-cc = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "f8caec0", default-features = false }
 runa-rt-core = { path = "crates/runa-rt-core" }
 runa-rt-debug = { path = "crates/runa-rt-debug" }
 serde = { version = "1", features = ["derive"] }

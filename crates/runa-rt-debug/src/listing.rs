@@ -10,7 +10,11 @@ impl<'a> Listing<'a> {
     /// The source a program carries.
     pub fn new(program: &'a RunaBin) -> Listing<'a> {
         Listing {
-            list_lines: program.source.text.lines().collect(),
+            list_lines: program
+                .list_sources
+                .first()
+                .map(|source| source.text.lines().collect())
+                .unwrap_or_default(),
         }
     }
 
