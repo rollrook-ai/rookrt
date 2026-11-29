@@ -21,6 +21,7 @@ A point names a place in a run's history:
 | Field | Holds |
 |---|---|
 | `seq`, `at_ms`, `location`, `line`, `file` | the point, when its input arrived, and where it happened: `file` is the line's file as the runa-bin's `sources` name it |
+| `entry` | the program's entry file, as the runa-bin's `sources` name it; `runa-rt diff` names the first run's too |
 | `status` | where the run stood |
 | `threads` | for the session's agent and each subagent: every frame (function, line, `file`, `pc`, error, subject, ending) with its `variables` by name, the names the source map says can be read at its `pc`; and what the thread waited on |
 | `globals` | the program's globals, by name; a module's other than the entry's as `module.name` (`optimize.diagnose.threshold`) |
