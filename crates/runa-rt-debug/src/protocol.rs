@@ -243,20 +243,25 @@ pub struct VariablesArguments {
     pub variables_reference: u64,
 }
 
-/// The arguments of `source`.
+/// The arguments of `source`: the file by its reference, or by its name or path; the entry's
+/// when neither is given.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceArguments {
-    /// The source; the program has one.
+    /// The file's reference, as a stack frame's `source` gives it: 1 for the entry, and one more
+    /// for each file after it in the runa-bin's `sources`.
     #[serde(default)]
     pub source_reference: Option<u64>,
+    /// The file, by its reference, name or path.
+    #[serde(default)]
+    pub source: Option<Source>,
 }
 
-/// A source, as stack frames and breakpoints name it: the program's.
+/// A source, as stack frames and breakpoints name it: one of the program's files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Source {
-    /// The source's name, as it was compiled.
+    /// The file's name, as the runa-bin's `sources` name it (`optimize/diagnose.runa`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Its path, when the client knows one.
@@ -274,11 +279,12 @@ pub struct SourceBreakpoint {
     pub line: usize,
 }
 
-/// The arguments of `setBreakpoints`: every line breakpoint the run is to have.
+/// The arguments of `setBreakpoints`: every line breakpoint the run is to have in one file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetBreakpointsArguments {
-    /// The program's source.
+    /// The file, by its reference, name or path; the entry when left out. Only that file's line
+    /// breakpoints are replaced.
     #[serde(default)]
     pub source: Option<Source>,
     /// The breakpoints.
@@ -389,12 +395,13 @@ pub struct EvaluateArguments {
 /// The arguments of `addBreakpoint`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddBreakpointArguments {
-    /// What it stops on, as runa-rt keeps it: `{"type": "line", "line": 5}`, `{"type": "ask"}`,
+    /// What it stops on, as runa-rt keeps it: `{"type": "line", "line": 5}` (in the entry),
+    /// `{"type": "line", "line": 5, "file": "optimize/diagnose.runa"}`, `{"type": "ask"}`,
     /// `{"type": "event", "event": "edit", "pattern": "*.md"}`, `{"type": "watch", "name": "n"}`.
     pub target: BreakTarget,
 }
 
-/// The arguments of `removeBreakpoint`: a breakpoint's id, or a line.
+/// The arguments of `removeBreakpoint`: a breakpoint's id, or a line of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RemoveBreakpointArguments {
@@ -407,6 +414,9 @@ pub enum RemoveBreakpointArguments {
     Line {
         /// The line.
         line: usize,
+        /// The file, by name or the end of its path; the entry when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
     },
 }
 
@@ -624,10 +634,13 @@ pub struct StackFrame {
     pub id: u64,
     /// The task or handler it runs.
     pub name: String,
-    /// The program's source.
+    /// The file it is in.
     pub source: Option<Source>,
     /// The line of its next instruction.
     pub line: usize,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// That instruction's column.
     pub column: usize,
     /// Where the instruction's span ends.
@@ -756,7 +769,7 @@ pub struct SetVariableBody {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceBody {
-    /// The program's source.
+    /// The file's text.
     pub content: String,
     /// `text/x-runa`, the type Runa source keeps from its old name.
     pub mime_type: String,
@@ -772,6 +785,9 @@ pub struct Breakpoint {
     /// Its line, for a line breakpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    /// The file of its line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// Why it was not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -807,17 +823,23 @@ pub struct ResumeBody {
     pub instruction: Option<Instruction>,
 }
 
-/// A line of the program, by its number, for a client without the source.
+/// Lines of a file, by their numbers, for a client without the source.
 pub type LineTexts = BTreeMap<usize, String>;
+
+/// Lines of each file, by the file's name as the runa-bin's `sources` name it.
+pub type FileLineTexts = BTreeMap<String, LineTexts>;
 
 /// What `inspect` gives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InspectBody {
     /// The run, as `runa-rt status --json` shows it.
     pub run: runa_rt_core::Inspection,
-    /// The text of each line the run names.
+    /// The text of each line of the entry the run names.
     #[serde(rename = "lines")]
     pub map_lines: LineTexts,
+    /// The text of each line the run names, file by file, the entry's included.
+    #[serde(rename = "files", default)]
+    pub map_files: FileLineTexts,
 }
 
 /// What `breakpoints`, `addBreakpoint` and `removeBreakpoint` give.
@@ -829,9 +851,12 @@ pub struct BreakpointListBody {
     /// The breakpoint added, for `addBreakpoint`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<runa_rt_core::Breakpoint>,
-    /// The text of each line a breakpoint is on.
+    /// The text of each line of the entry a breakpoint is on.
     #[serde(rename = "lines")]
     pub map_lines: LineTexts,
+    /// The text of each line a breakpoint is on, file by file, the entry's included.
+    #[serde(rename = "files", default)]
+    pub map_files: FileLineTexts,
 }
 
 /// What `answer` gives.
@@ -862,6 +887,9 @@ pub struct StoppedBody {
     pub list_hit_breakpoint_ids: Vec<usize>,
     /// The line it stopped before.
     pub line: Option<usize>,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// That line's text.
     pub line_text: Option<String>,
     /// The task or handler it stopped in.
@@ -895,6 +923,9 @@ pub struct OutputBody {
     pub output: String,
     /// The line of the program it happened on.
     pub line: Option<usize>,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// The log event, as runa-rt wrote it.
     pub data: Json,
     /// The log event this was.

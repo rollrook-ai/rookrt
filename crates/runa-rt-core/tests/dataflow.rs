@@ -85,6 +85,7 @@ fn a_point_can_be_named_by_the_instruction_and_the_time_the_run_was_there() {
         .find(|event| matches!(event.body, EventBody::Told { .. }))
         .unwrap()
         .location
+        .clone()
         .unwrap();
     let place = Place {
         function: do_place.function,

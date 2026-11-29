@@ -8,7 +8,7 @@ use crate::state::{
     QueuedHandler, RunArgument, RunOptions, RunState, RunStatus, Thread,
 };
 use crate::value::{JobView, Value};
-use runa_bin::{Event as HandlerEvent, Op, RunaBin, Slot};
+use runa_bin::{Event as HandlerEvent, FunctionId, Op, RunaBin, Slot};
 use std::collections::BTreeMap;
 
 /// A run of a program: its state, and the events it has written since they were last taken. Every
@@ -76,6 +76,8 @@ impl Machine {
     pub const MACHINE_PATCH_COMMANDS: [&'static str; 2] = ["apply_patch", "applypatch"];
     /// What joins the hashes of a program's sources in the hash its state is kept against.
     pub const MACHINE_HASH_JOIN: &'static str = "+";
+    /// What a Runa source file's name ends in.
+    pub const MACHINE_SOURCE_SUFFIX: &'static str = ".runa";
 
     /// Start a run: write its start, and queue its start task and `on start` handlers. Nothing runs
     /// until the agent's next turn ends; a run in debug mode that stops on entry stops first, and
@@ -693,6 +695,7 @@ impl Machine {
             form,
             question,
             line: self.line_of(place),
+            file: self.file_of(place.function),
             answer: None,
         })
     }
@@ -889,7 +892,97 @@ impl Machine {
                 .source_map
                 .function(frame.function)
                 .and_then(|map| map.span_of(frame.pc)),
+            file: self.file_of(frame.function),
         })
+    }
+
+    /// The file a function is written in, as the program's sources name it.
+    pub(crate) fn file_of(&self, function: FunctionId) -> Option<String> {
+        self.program
+            .function(function)
+            .and_then(|entry| Machine::source_name(&self.program, entry.file))
+    }
+
+    /// The name of one of a program's sources, by its index; `None` for source from a string.
+    pub fn source_name(program: &RunaBin, file: usize) -> Option<String> {
+        program
+            .list_sources
+            .get(file)
+            .and_then(|source| source.name.clone())
+    }
+
+    /// The index of the source a name names: the entry's for none; else the source of that name,
+    /// the one source whose path ends in it (`diagnose.runa` for `optimize/diagnose.runa`), the
+    /// source a longer path ends in (a client's absolute path of the file), or the file of the
+    /// module of that name (`optimize.diagnose`).
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::NoFile`] when it names no source, [`RunError::AmbiguousFile`] when its path
+    /// ends more than one.
+    pub fn source_index(program: &RunaBin, file: Option<&str>) -> Result<usize, RunError> {
+        let Some(file) = file.map(str::trim).filter(|file| !file.is_empty()) else {
+            return Ok(0);
+        };
+        let names = |list_indices: &[usize]| {
+            list_indices
+                .iter()
+                .filter_map(|index| Machine::source_name(program, *index))
+                .collect::<Vec<String>>()
+                .join(", ")
+        };
+        let list_named: Vec<usize> = (0..program.list_sources.len())
+            .filter(|index| Machine::source_name(program, *index).as_deref() == Some(file))
+            .collect();
+        if let [index] = list_named.as_slice() {
+            return Ok(*index);
+        }
+        let ending = format!("/{}", file.trim_start_matches('/'));
+        let list_ending: Vec<usize> = (0..program.list_sources.len())
+            .filter(|index| {
+                Machine::source_name(program, *index).is_some_and(|name| name.ends_with(&ending))
+            })
+            .collect();
+        match list_ending.as_slice() {
+            [index] => return Ok(*index),
+            [] => {}
+            _ => {
+                return Err(RunError::AmbiguousFile {
+                    file: file.to_string(),
+                    files: names(&list_ending),
+                });
+            }
+        }
+        let within = (0..program.list_sources.len())
+            .filter_map(|index| {
+                Machine::source_name(program, index)
+                    .filter(|name| file.ends_with(&format!("/{name}")))
+                    .map(|name| (name.len(), index))
+            })
+            .max();
+        if let Some((_, index)) = within {
+            return Ok(index);
+        }
+        program
+            .list_functions
+            .iter()
+            .find(|function| !function.module.is_empty() && function.module == file)
+            .map(|function| function.file)
+            .ok_or_else(|| RunError::NoFile {
+                file: file.to_string(),
+                files: names(&(0..program.list_sources.len()).collect::<Vec<usize>>()),
+            })
+    }
+
+    /// Where a line is, as the agent and the user are told it: `line 12` in the entry, and
+    /// `optimize/diagnose.runa line 12` in another file.
+    pub fn place_text(program: &RunaBin, file: Option<&str>, line: usize) -> String {
+        match file {
+            Some(file) if Machine::source_name(program, 0).as_deref() != Some(file) => {
+                format!("{file} line {line}")
+            }
+            _ => format!("line {line}"),
+        }
     }
 
     /// The line an instruction was compiled from; 0 when the source map does not say.
@@ -968,10 +1061,12 @@ impl Machine {
         let at = self.location_of(thread);
         self.state.debug.paused = Some(crate::debug::PausedAt {
             thread,
-            frame: at.map(|location| location.frame),
-            function: at.map(|location| location.function),
-            pc: at.map(|location| location.pc),
+            frame: at.as_ref().map(|location| location.frame),
+            function: at.as_ref().map(|location| location.function),
+            pc: at.as_ref().map(|location| location.pc),
+            file: at.as_ref().and_then(|location| location.file.clone()),
             line: at
+                .as_ref()
                 .map(|location| {
                     self.line_of(Place {
                         function: location.function,

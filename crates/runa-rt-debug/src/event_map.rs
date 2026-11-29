@@ -117,8 +117,14 @@ impl<'a> EventMapper<'a> {
                     breakpoint: Breakpoint {
                         id: Some(breakpoint.id),
                         verified: true,
-                        line: match breakpoint.target {
-                            BreakTarget::Line { line } => Some(line),
+                        line: match &breakpoint.target {
+                            BreakTarget::Line { line, .. } => Some(*line),
+                            BreakTarget::Ask
+                            | BreakTarget::Event { .. }
+                            | BreakTarget::Watch { .. } => None,
+                        },
+                        file: match &breakpoint.target {
+                            BreakTarget::Line { file, .. } => file.clone(),
                             BreakTarget::Ask
                             | BreakTarget::Event { .. }
                             | BreakTarget::Watch { .. } => None,
@@ -136,6 +142,7 @@ impl<'a> EventMapper<'a> {
                         id: Some(*id),
                         verified: false,
                         line: None,
+                        file: None,
                         message: None,
                     },
                     log_seq,
@@ -154,6 +161,7 @@ impl<'a> EventMapper<'a> {
                 category: category.to_string(),
                 output: format!("{text}\n"),
                 line: event.line(),
+                file: event.file().map(str::to_string),
                 data: serde_json::to_value(event).unwrap_or(Json::Null),
                 log_seq: event.seq,
             },
@@ -194,10 +202,11 @@ impl<'a> EventMapper<'a> {
             all_threads_stopped: true,
             list_hit_breakpoint_ids: Vec::new(),
             line,
+            file: event.file().map(str::to_string),
             line_text: line
-                .and_then(|line| self.listing.line(line))
+                .and_then(|line| self.listing.line_in(event.file(), line))
                 .map(str::to_string),
-            function: event.location.and_then(|location| {
+            function: event.location.as_ref().and_then(|location| {
                 self.program
                     .function(location.function)
                     .map(|function| function.name.clone())

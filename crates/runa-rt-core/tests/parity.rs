@@ -266,7 +266,10 @@ fn test_globs_match_within_and_across_directories() {
 fn test_a_breakpoint_pauses_a_debug_run() {
     let mut run = Driver::debug("task t\n  do \"One.\"\n  do \"Two.\"\nstart t\n");
     run.command(runa_rt_core::DebugCommand::Break {
-        target: runa_rt_core::BreakTarget::Line { line: 3 },
+        target: runa_rt_core::BreakTarget::Line {
+            line: 3,
+            file: None,
+        },
     })
     .unwrap();
     assert_step(run.stop(), "One.");

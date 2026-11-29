@@ -18,7 +18,7 @@ fn paused_line(run: &Driver) -> usize {
 
 fn break_line(run: &mut Driver, line: usize) {
     run.command(DebugCommand::Break {
-        target: BreakTarget::Line { line },
+        target: BreakTarget::Line { line, file: None },
     })
     .unwrap();
 }
@@ -49,7 +49,11 @@ fn a_line_breakpoint_stops_before_its_statement_and_step_and_continue_move_on() 
         (pause_reason(&run), paused_line(&run)),
         (PauseReason::Step, 4)
     );
-    run.command(DebugCommand::Clear { line: 3 }).unwrap();
+    run.command(DebugCommand::Clear {
+        line: 3,
+        file: None,
+    })
+    .unwrap();
     assert!(
         run.command(DebugCommand::Continue)
             .unwrap()
@@ -314,17 +318,26 @@ fn bad_commands_are_refused_and_written_nowhere() {
     let seq = run.machine.state().seq;
     assert_eq!(
         run.command(DebugCommand::Break {
-            target: BreakTarget::Line { line: 40 }
+            target: BreakTarget::Line {
+                line: 40,
+                file: None
+            }
         })
         .unwrap_err(),
-        RunError::NoStatementOnLine { line: 40 }
+        RunError::NoStatementOnLine {
+            line: 40,
+            file: None
+        }
     );
     assert!(matches!(
         run.command(DebugCommand::Delete { id: 3 }),
         Err(RunError::NoBreakpoint { .. })
     ));
     assert!(matches!(
-        run.command(DebugCommand::Clear { line: 2 }),
+        run.command(DebugCommand::Clear {
+            line: 2,
+            file: None
+        }),
         Err(RunError::NoBreakpoint { .. })
     ));
     assert!(matches!(

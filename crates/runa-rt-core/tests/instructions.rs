@@ -617,5 +617,5 @@ fn every_event_carries_its_place_and_a_gapless_sequence() {
         })
         .unwrap();
     assert_eq!(told.line(), Some(3));
-    assert_eq!(told.location.unwrap().pc.0, 1);
+    assert_eq!(told.location.as_ref().unwrap().pc.0, 1);
 }

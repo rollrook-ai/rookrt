@@ -237,6 +237,10 @@ pub enum Pending {
         text: String,
         /// The line it is on.
         line: usize,
+        /// The file of the line, as the runa-bin's `sources` name it; `None` for source from a
+        /// string, and in states saved before programs had many files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
         /// The job whose subagent the step starts, for a `spawn`'s step.
         job: Option<String>,
     },
@@ -248,6 +252,10 @@ pub enum Pending {
         question: String,
         /// The line it is on.
         line: usize,
+        /// The file of the line, as the runa-bin's `sources` name it; `None` for source from a
+        /// string, and in states saved before programs had many files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
         /// The answer given so far, taken as the agent ends its turn.
         answer: Option<GivenAnswer>,
     },
@@ -258,6 +266,10 @@ pub enum Pending {
         list_jobs: Vec<String>,
         /// The line it is on.
         line: usize,
+        /// The file of the line, as the runa-bin's `sources` name it; `None` for source from a
+        /// string, and in states saved before programs had many files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
     },
 }
 

@@ -253,7 +253,7 @@ pub struct ForkArgs {
 /// A debugger command.
 #[derive(Debug, Subcommand)]
 pub enum DebugArgs {
-    /// Set a breakpoint: `LINE`, `ask`, or `on EVENT [PATTERN]`.
+    /// Set a breakpoint: `LINE` (in the entry), `FILE:LINE`, `ask`, or `on EVENT [PATTERN]`.
     Break {
         /// What to stop on.
         #[arg(num_args = 1..=3, required = true)]
@@ -269,10 +269,10 @@ pub enum DebugArgs {
         /// The id.
         id: usize,
     },
-    /// Remove the breakpoints on a line.
+    /// Remove the breakpoints on a line: `LINE` (in the entry) or `FILE:LINE`.
     Clear {
         /// The line.
-        line: usize,
+        place: String,
     },
     /// Go on to the next statement, into calls.
     Step,

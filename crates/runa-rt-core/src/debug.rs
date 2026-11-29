@@ -44,10 +44,15 @@ pub struct Breakpoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BreakTarget {
-    /// Before the statements on a line.
+    /// Before the statements on a line of a file.
     Line {
         /// The line.
         line: usize,
+        /// The file, as the runa-bin's `sources` name it, or the end of its path
+        /// (`diagnose.runa`); the entry's when left out. A breakpoint set keeps the file's full
+        /// name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
     },
     /// Before every `ask`.
     Ask,
@@ -113,6 +118,10 @@ pub struct PausedAt {
     pub pc: Option<InstructionId>,
     /// The line of that instruction.
     pub line: usize,
+    /// The file of the line, as the runa-bin's `sources` name it; `None` for source from a string,
+    /// and in states saved before programs had many files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// Why it stopped.
     pub reason: PauseReason,
 }
@@ -161,10 +170,13 @@ pub enum DebugCommand {
         /// The id.
         id: usize,
     },
-    /// Remove the breakpoints on a line.
+    /// Remove the breakpoints on a line of a file.
     Clear {
         /// The line.
         line: usize,
+        /// The file, as a line breakpoint names it; the entry's when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
     },
     /// Go on to the next statement, into calls.
     Step,
@@ -214,9 +226,19 @@ impl Machine {
         }
         match command {
             DebugCommand::Break {
-                target: BreakTarget::Line { line },
-            } if self.places_on_line(*line).is_empty() => {
-                Err(RunError::NoStatementOnLine { line: *line })
+                target: BreakTarget::Line { line, file },
+            } => {
+                let index = Machine::source_index(&self.program, file.as_deref())?;
+                if self.places_on_line(index, *line).is_empty() {
+                    Err(RunError::NoStatementOnLine {
+                        line: *line,
+                        file: (index > 0)
+                            .then(|| Machine::source_name(&self.program, index))
+                            .flatten(),
+                    })
+                } else {
+                    Ok(())
+                }
             }
             DebugCommand::Delete { id }
                 if !self
@@ -230,17 +252,21 @@ impl Machine {
                     what: id.to_string(),
                 })
             }
-            DebugCommand::Clear { line }
-                if !self
-                    .state
-                    .debug
-                    .list_breakpoints
-                    .iter()
-                    .any(|breakpoint| breakpoint.target == BreakTarget::Line { line: *line }) =>
-            {
-                Err(RunError::NoBreakpoint {
-                    what: format!("on line {line}"),
-                })
+            DebugCommand::Clear { line, file } => {
+                let target = self.line_target(&BreakTarget::Line {
+                    line: *line,
+                    file: file.clone(),
+                })?;
+                if self.breakpoints_at(&target).is_empty() {
+                    Err(RunError::NoBreakpoint {
+                        what: format!(
+                            "on {}",
+                            Machine::place_text(&self.program, file.as_deref(), *line)
+                        ),
+                    })
+                } else {
+                    Ok(())
+                }
             }
             DebugCommand::Assign { name, job, .. } => {
                 self.variable_slot(name, job.as_deref()).map(|_| ())
@@ -256,8 +282,13 @@ impl Machine {
         match command {
             DebugCommand::Break { target } => {
                 self.state.debug.breakpoint_count += 1;
+                let target = self.line_target(&target).unwrap_or(target);
                 let list_places = match &target {
-                    BreakTarget::Line { line } => self.places_on_line(*line),
+                    BreakTarget::Line { line, file } => {
+                        Machine::source_index(&self.program, file.as_deref())
+                            .map(|index| self.places_on_line(index, *line))
+                            .unwrap_or_default()
+                    }
                     BreakTarget::Ask | BreakTarget::Event { .. } | BreakTarget::Watch { .. } => {
                         Vec::new()
                     }
@@ -278,15 +309,11 @@ impl Machine {
                     .retain(|breakpoint| breakpoint.id != id);
                 self.emit(0, EventBody::BreakpointCleared { id });
             }
-            DebugCommand::Clear { line } => {
-                let list_cleared: Vec<usize> = self
-                    .state
-                    .debug
-                    .list_breakpoints
-                    .iter()
-                    .filter(|breakpoint| breakpoint.target == BreakTarget::Line { line })
-                    .map(|breakpoint| breakpoint.id)
-                    .collect();
+            DebugCommand::Clear { line, file } => {
+                let list_cleared = self
+                    .line_target(&BreakTarget::Line { line, file })
+                    .map(|target| self.breakpoints_at(&target))
+                    .unwrap_or_default();
                 self.state
                     .debug
                     .list_breakpoints
@@ -521,10 +548,45 @@ impl Machine {
         }
     }
 
-    fn places_on_line(&self, line: usize) -> Vec<Place> {
+    /// A breakpoint's target with its file named as the program's sources name it, the entry's
+    /// when it names none; any other target as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::NoFile`] or [`RunError::AmbiguousFile`] when the file names no source, or more
+    /// than one.
+    pub fn line_target(&self, target: &BreakTarget) -> Result<BreakTarget, RunError> {
+        match target {
+            BreakTarget::Line { line, file } => {
+                let index = Machine::source_index(&self.program, file.as_deref())?;
+                Ok(BreakTarget::Line {
+                    line: *line,
+                    file: Machine::source_name(&self.program, index),
+                })
+            }
+            BreakTarget::Ask | BreakTarget::Event { .. } | BreakTarget::Watch { .. } => {
+                Ok(target.clone())
+            }
+        }
+    }
+
+    /// The ids of the line breakpoints on a line target, its file named in full.
+    fn breakpoints_at(&self, target: &BreakTarget) -> Vec<usize> {
+        self.state
+            .debug
+            .list_breakpoints
+            .iter()
+            .filter(|breakpoint| {
+                matches!(breakpoint.target, BreakTarget::Line { .. })
+                    && self.line_target(&breakpoint.target).as_ref() == Ok(target)
+            })
+            .map(|breakpoint| breakpoint.id)
+            .collect()
+    }
+
+    fn places_on_line(&self, file: usize, line: usize) -> Vec<Place> {
         self.program
-            .source_map
-            .statements_on_line(line)
+            .statements_on_file_line(file, line)
             .into_iter()
             .flat_map(|(function, statement)| {
                 statement

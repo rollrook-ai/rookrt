@@ -72,6 +72,9 @@ pub struct FrameView {
     pub pc: InstructionId,
     /// That instruction's line.
     pub line: usize,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// The variables that can be read there, with their values.
     #[serde(rename = "variables")]
     pub map_variables: BTreeMap<String, Value>,
@@ -144,8 +147,9 @@ impl Machine {
             .unwrap_or_default())
     }
 
-    /// The value of a name where a thread is: a variable of its innermost frame, a global, `error`,
-    /// `subject`, `agent.model` or `agent.harness`.
+    /// The value of a name where a thread is: a variable of its innermost frame, a global (of the
+    /// frame's own module by its bare name, of another by `module.name`), `error`, `subject`,
+    /// `agent.model` or `agent.harness`.
     ///
     /// # Errors
     ///
@@ -160,11 +164,19 @@ impl Machine {
                 return Ok(value.clone());
             }
         }
-        if let Some(global) = self
-            .program
-            .list_globals
+        let file = frame
+            .and_then(|frame| self.program.function(frame.function))
+            .map_or(0, |function| function.file);
+        let list_globals = &self.program.list_globals;
+        if let Some(global) = list_globals
             .iter()
-            .find(|global| global.name == name)
+            .find(|global| global.file == file && global.name == name)
+            .or_else(|| {
+                list_globals
+                    .iter()
+                    .find(|global| Machine::global_name(&self.program, global) == name)
+            })
+            .or_else(|| list_globals.iter().find(|global| global.name == name))
         {
             return Ok(Machine::global_value(&global.value));
         }
@@ -247,6 +259,7 @@ impl Machine {
                 function: frame.function,
                 pc,
             }),
+            file: self.file_of(frame.function),
             map_variables,
             error: frame.error.clone(),
             subject: frame.subject.clone(),

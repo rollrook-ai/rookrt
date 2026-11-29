@@ -38,11 +38,29 @@ pub enum RunError {
     /// The run is not stopped.
     #[error("the run is not paused")]
     NotPaused,
-    /// No statement begins on, or covers, a line.
-    #[error("no statement is on line {line}")]
+    /// No statement begins on, or covers, a line of a file.
+    #[error("no statement is on line {line}{}", RunError::of_file(.file.as_deref()))]
     NoStatementOnLine {
         /// The line.
         line: usize,
+        /// The file, as the program's sources name it; `None` for the entry.
+        file: Option<String>,
+    },
+    /// No source of the program has that name, or ends in it.
+    #[error("the program has no file {file}; its files are {files}")]
+    NoFile {
+        /// The file named.
+        file: String,
+        /// The program's files, joined by `, `.
+        files: String,
+    },
+    /// More than one source of the program ends in that name.
+    #[error("{file} names more than one file of the program: {files}; give its path")]
+    AmbiguousFile {
+        /// The file named.
+        file: String,
+        /// The files it names, joined by `, `.
+        files: String,
     },
     /// No breakpoint has that id, or is on that line.
     #[error("no breakpoint {what}")]
@@ -90,4 +108,11 @@ pub enum RunError {
     /// Arguments were given at launch to a program that starts no task.
     #[error("this program starts no task, so it takes no arguments")]
     ArgumentsWithoutStart,
+}
+
+impl RunError {
+    /// ` of FILE` for a file named, nothing for the entry.
+    fn of_file(file: Option<&str>) -> String {
+        file.map(|file| format!(" of {file}")).unwrap_or_default()
+    }
 }

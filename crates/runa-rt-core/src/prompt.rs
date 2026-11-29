@@ -31,16 +31,25 @@ impl Machine {
             format!("{notices}\n\n")
         };
         let cookbook = &self.state.cookbook;
+        let mark = |file: &Option<String>, line: usize| {
+            format!(
+                "[cookbook {cookbook}, {}]",
+                Machine::place_text(&self.program, file.as_deref(), line)
+            )
+        };
         match pending {
             Pending::Step {
                 text,
                 line,
+                file,
                 job: None,
             } => format!(
-                "{lead}[cookbook {cookbook}, line {line}] {text}\n\nWhen this is done, end your turn; rook hands you the cookbook's next step."
+                "{lead}{} {text}\n\nWhen this is done, end your turn; rook hands you the cookbook's next step.",
+                mark(&file, line)
             ),
             Pending::Step {
                 line,
+                file,
                 job: Some(job_id),
                 ..
             } => {
@@ -56,13 +65,15 @@ impl Machine {
                     Machine::MACHINE_JOB_MARK_END
                 );
                 format!(
-                    "{lead}[cookbook {cookbook}, line {line}] Start a subagent in the background (the Agent tool, run_in_background) for task {name}, with exactly this prompt:\n\n{prompt}\n\nDo not wait for it or do its work; once it is started, end your turn."
+                    "{lead}{} Start a subagent in the background (the Agent tool, run_in_background) for task {name}, with exactly this prompt:\n\n{prompt}\n\nDo not wait for it or do its work; once it is started, end your turn.",
+                    mark(&file, line)
                 )
             }
             Pending::Ask {
                 form,
                 question,
                 line,
+                file,
                 ..
             } => {
                 let again = if is_reminder {
@@ -71,12 +82,17 @@ impl Machine {
                     ""
                 };
                 format!(
-                    "{lead}[cookbook {cookbook}, line {line}] {again}{}, from what you know and can check now: {question}\n\nAnswer with: {}\nThen end your turn.",
+                    "{lead}{} {again}{}, from what you know and can check now: {question}\n\nAnswer with: {}\nThen end your turn.",
+                    mark(&file, line),
                     Machine::question_lead(form),
                     self.answer_hint(form, job.as_deref())
                 )
             }
-            Pending::Wait { list_jobs, line } => {
+            Pending::Wait {
+                list_jobs,
+                line,
+                file,
+            } => {
                 let names = list_jobs
                     .iter()
                     .filter_map(|job_id| self.state.map_jobs.get(job_id))
@@ -84,7 +100,8 @@ impl Machine {
                     .collect::<Vec<String>>()
                     .join(", ");
                 format!(
-                    "{lead}[cookbook {cookbook}, line {line}] Wait for the subagents running {names} to finish. Do nothing else meanwhile; end your turn now, and rook goes on as they finish."
+                    "{lead}{} Wait for the subagents running {names} to finish. Do nothing else meanwhile; end your turn now, and rook goes on as they finish.",
+                    mark(&file, line)
                 )
             }
         }

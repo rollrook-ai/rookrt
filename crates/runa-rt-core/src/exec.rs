@@ -48,6 +48,7 @@ impl Machine {
                 form,
                 question,
                 line,
+                file,
                 answer: None,
             }) => {
                 let reminders = self.thread(thread)?.reminders;
@@ -59,10 +60,8 @@ impl Machine {
                             question: question.clone(),
                         },
                     );
-                    self.fault(
-                        thread,
-                        format!("the question on line {line} went unanswered"),
-                    );
+                    let place = Machine::place_text(&self.program, file.as_deref(), line);
+                    self.fault(thread, format!("the question on {place} went unanswered"));
                 } else {
                     let waiting = self.thread_mut(thread)?;
                     waiting.reminders = reminders + 1;
@@ -70,6 +69,7 @@ impl Machine {
                         form,
                         question: question.clone(),
                         line,
+                        file,
                         answer: None,
                     });
                     let prompt = self.prompt_for(thread);
@@ -84,12 +84,17 @@ impl Machine {
                     return Some(prompt);
                 }
             }
-            Some(Pending::Wait { list_jobs, line }) => {
+            Some(Pending::Wait {
+                list_jobs,
+                line,
+                file,
+            }) => {
                 let list_waiting = self.unfinished(&list_jobs);
                 if !list_waiting.is_empty() {
                     self.thread_mut(thread)?.pending = Some(Pending::Wait {
                         list_jobs: list_waiting,
                         line,
+                        file,
                     });
                     return None;
                 }
@@ -194,12 +199,16 @@ impl Machine {
         shell: &mut dyn Shell,
     ) -> Result<Flow, String> {
         let line = self.place_of(thread).map_or(0, |place| self.line_of(place));
+        let file = self
+            .place_of(thread)
+            .and_then(|place| self.file_of(place.function));
         match op {
             Op::Do { text } => {
                 let text = self.fill(thread, text)?;
                 self.thread_mut(thread).ok_or_else(Machine::lost)?.pending = Some(Pending::Step {
                     text: text.clone(),
                     line,
+                    file,
                     job: None,
                 });
                 let prompt = self.prompt_for(thread);
@@ -221,6 +230,7 @@ impl Machine {
                     form: *form,
                     question: question.clone(),
                     line,
+                    file,
                     answer: None,
                 });
                 let prompt = self.prompt_for(thread);
@@ -599,11 +609,15 @@ impl Machine {
         }
         self.push_frame(job_thread, entry);
         let line = self.place_of(thread).map_or(0, |place| self.line_of(place));
+        let file = self
+            .place_of(thread)
+            .and_then(|place| self.file_of(place.function));
         let step = format!("start a subagent for task {name}");
         if let Some(entry) = self.thread_mut(thread) {
             entry.pending = Some(Pending::Step {
                 text: step.clone(),
                 line,
+                file,
                 job: Some(job_id),
             });
         }
@@ -626,10 +640,14 @@ impl Machine {
             return Flow::Next;
         }
         let line = self.place_of(thread).map_or(0, |place| self.line_of(place));
+        let file = self
+            .place_of(thread)
+            .and_then(|place| self.file_of(place.function));
         if let Some(entry) = self.thread_mut(thread) {
             entry.pending = Some(Pending::Wait {
                 list_jobs: list_waiting.clone(),
                 line,
+                file,
             });
         }
         let prompt = self.prompt_for(thread);
@@ -753,7 +771,15 @@ impl Machine {
             *slot = Some(value.clone());
         }
         let name = function.name.clone();
-        let has_rules = !function.list_rules.is_empty() && function.kind == FunctionKind::Task;
+        let list_held = self.stack_rules(thread);
+        let list_rules: Vec<String> = if function.kind == FunctionKind::Task {
+            self.task_rules(entry.function)
+                .into_iter()
+                .filter(|rule| !list_held.contains(rule))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.state.frame_count += 1;
         let frame = Frame {
             id: self.state.frame_count,
@@ -784,14 +810,13 @@ impl Machine {
                 subject: entry.subject,
             },
         );
-        if has_rules {
-            let list_rules = self.task_rules(entry.function);
-            if let Some(target) = self.thread_mut(thread) {
-                target.list_notices.push(format!(
-                    "Task {name} begins; until it ends, also keep to:\n{}",
-                    Machine::bullets(&list_rules)
-                ));
-            }
+        if !list_rules.is_empty()
+            && let Some(target) = self.thread_mut(thread)
+        {
+            target.list_notices.push(format!(
+                "Task {name} begins; until it ends, also keep to:\n{}",
+                Machine::bullets(&list_rules)
+            ));
         }
     }
 
@@ -802,7 +827,12 @@ impl Machine {
         else {
             return;
         };
-        let list_rules = self.task_rules(frame.function);
+        let list_held = self.stack_rules(thread);
+        let list_rules: Vec<String> = self
+            .task_rules(frame.function)
+            .into_iter()
+            .filter(|rule| !list_held.contains(rule))
+            .collect();
         if !list_rules.is_empty() {
             let name = self
                 .program

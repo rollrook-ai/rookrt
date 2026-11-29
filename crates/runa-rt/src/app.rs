@@ -313,16 +313,19 @@ impl App {
             if let Some(job) = &thread.job {
                 text.push_str(&format!("  job {job}:\n"));
             }
+            let program = run.machine.program();
             for frame in &thread.list_frames {
-                text.push_str(&format!("  {:<24} at line {}\n", frame.name, frame.line));
+                let place = Machine::place_text(program, frame.file.as_deref(), frame.line);
+                text.push_str(&format!("  {:<24} at {place}\n", frame.name));
             }
             if let Some(pending) = &thread.pending {
-                let (kind, line) = match pending {
-                    runa_rt_core::Pending::Step { line, .. } => ("a step", line),
-                    runa_rt_core::Pending::Ask { line, .. } => ("an answer", line),
-                    runa_rt_core::Pending::Wait { line, .. } => ("jobs", line),
+                let (kind, line, file) = match pending {
+                    runa_rt_core::Pending::Step { line, file, .. } => ("a step", line, file),
+                    runa_rt_core::Pending::Ask { line, file, .. } => ("an answer", line, file),
+                    runa_rt_core::Pending::Wait { line, file, .. } => ("jobs", line, file),
                 };
-                text.push_str(&format!("  waiting on {kind} at line {line}\n"));
+                let place = Machine::place_text(program, file.as_deref(), *line);
+                text.push_str(&format!("  waiting on {kind} at {place}\n"));
             }
         }
         Ok(text)
@@ -464,7 +467,10 @@ impl App {
                 target: BreakTarget::Watch { name },
             },
             DebugArgs::Delete { id } => DebugCommand::Delete { id },
-            DebugArgs::Clear { line } => DebugCommand::Clear { line },
+            DebugArgs::Clear { place } => {
+                let (file, line) = App::line_place(&place)?;
+                DebugCommand::Clear { line, file }
+            }
             DebugArgs::Step => DebugCommand::Step,
             DebugArgs::Next => DebugCommand::Next,
             DebugArgs::Finish => DebugCommand::Finish,
@@ -493,10 +499,9 @@ impl App {
         let words: Vec<&str> = list_words.iter().map(String::as_str).collect();
         match words.as_slice() {
             ["ask"] => Ok(BreakTarget::Ask),
-            [line] => line
-                .parse::<usize>()
-                .map(|line| BreakTarget::Line { line })
-                .map_err(|_| CliError::Usage(format!("not a line, ask or on: {line}"))),
+            [place] => App::line_place(place)
+                .map(|(file, line)| BreakTarget::Line { line, file })
+                .map_err(|_| CliError::Usage(format!("not a line, FILE:LINE, ask or on: {place}"))),
             ["on", event, rest @ ..] => {
                 let event = match *event {
                     "start" => HandlerEvent::Start,
@@ -512,8 +517,23 @@ impl App {
                 })
             }
             _ => Err(CliError::Usage(
-                "break takes LINE, ask, or on EVENT [PATTERN]".to_string(),
+                "break takes LINE, FILE:LINE, ask, or on EVENT [PATTERN]".to_string(),
             )),
+        }
+    }
+
+    /// A line as a breakpoint names it: `LINE` in the entry, or `FILE:LINE`.
+    fn line_place(place: &str) -> Result<(Option<String>, usize), CliError> {
+        let bad = || CliError::Usage(format!("not a line or FILE:LINE: {place}"));
+        match place.rsplit_once(':') {
+            Some((file, line)) if !file.is_empty() => line
+                .parse::<usize>()
+                .map(|line| (Some(file.to_string()), line))
+                .map_err(|_| bad()),
+            _ => place
+                .parse::<usize>()
+                .map(|line| (None, line))
+                .map_err(|_| bad()),
         }
     }
 

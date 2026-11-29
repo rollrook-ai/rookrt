@@ -1,6 +1,8 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use runa_bin::RunaBin;
 use runa_cc::compiler::Compiler;
+use runa_cc::cookbook::{Cookbook, DependencyPaths};
 use runa_cc::source::SourceFile;
 use serde_json::{Value as Json, json};
 use std::io::Write;
@@ -68,9 +70,22 @@ impl Rt {
         path.to_string_lossy().into_owned()
     }
 
+    /// Write a compiled program into the project, for a session, and give the runa-bin's path.
+    pub fn compiled(&self, runa_bin: &RunaBin, session: &str) -> String {
+        let path = self.project.path.join(format!("{session}.runabin"));
+        std::fs::write(&path, runa_bin.to_json().unwrap()).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
     /// Compile a program into the project and start a run of it for a session.
     pub fn start(&self, source: &str, session: &str, list_extra: &[&str]) -> String {
         let program = self.program(source, session);
+        self.start_compiled(&program, session, list_extra)
+    }
+
+    /// Start a run of a runa-bin for a session.
+    pub fn start_compiled(&self, program: &str, session: &str, list_extra: &[&str]) -> String {
+        let program = program.to_string();
         let project = self.project.path.to_string_lossy().into_owned();
         let mut list_args = vec![
             "run",
@@ -195,4 +210,33 @@ pub fn assert_has(text: &Option<String>, fragment: &str) {
 
 pub fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
+}
+
+/// Compile a cookbook of files held in memory.
+pub fn compile_cookbook(list_files: &[(&str, &str)]) -> RunaBin {
+    let map_files: std::collections::BTreeMap<&str, &str> = list_files.iter().copied().collect();
+    let json = json!({ "files": map_files }).to_string();
+    let build = Compiler::build_cookbook(&Cookbook::from_json(&json).unwrap());
+    build.runa_bin.unwrap_or_else(|| {
+        panic!(
+            "the cookbook does not compile: {:#?}",
+            build.unit.list_diagnostics
+        )
+    })
+}
+
+/// Compile a cookbook directory, its dependencies found as `runa-cc build` finds them.
+pub fn compile_cookbook_dir(root: &Path) -> RunaBin {
+    let paths = DependencyPaths {
+        map_given: Default::default(),
+        home: None,
+    };
+    let build = Compiler::build_cookbook(&Cookbook::from_directory(root, &paths).unwrap());
+    build.runa_bin.unwrap_or_else(|| {
+        panic!(
+            "{} does not compile: {:#?}",
+            root.display(),
+            build.unit.list_diagnostics
+        )
+    })
 }

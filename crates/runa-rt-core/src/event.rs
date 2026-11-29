@@ -25,9 +25,9 @@ pub struct Event {
     pub body: EventBody,
 }
 
-/// Where in the program an event happened: the frame running, its function, its instruction and
-/// that instruction's span in the source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Where in the program an event happened: the frame running, its function, its instruction, that
+/// instruction's span and the file the span is in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
     /// The frame.
     pub frame: u64,
@@ -37,6 +37,11 @@ pub struct Location {
     pub pc: InstructionId,
     /// The instruction's span; `None` when the source map has none.
     pub span: Option<Span>,
+    /// The file the function is written in, as the runa-bin's `sources` name it
+    /// (`optimize/diagnose.runa`); `None` for source from a string, and in logs written before
+    /// programs had many files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 /// What an event records.
@@ -433,7 +438,15 @@ impl Event {
     /// The line the event happened on, when it happened in a frame.
     pub fn line(&self) -> Option<usize> {
         self.location
+            .as_ref()
             .and_then(|location| location.span)
             .map(|span| span.start.line)
+    }
+
+    /// The file of the line the event happened on, when it happened in a frame of a named file.
+    pub fn file(&self) -> Option<&str> {
+        self.location
+            .as_ref()
+            .and_then(|location| location.file.as_deref())
     }
 }

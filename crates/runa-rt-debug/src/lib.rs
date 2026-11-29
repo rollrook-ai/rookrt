@@ -23,13 +23,13 @@ pub use protocol::{
     Capabilities, Command, ContextArguments, ContinuedBody, DataBreakpoint,
     DataBreakpointInfoArguments, DataBreakpointInfoBody, DiffArguments, EvaluateArguments,
     EvaluateBody, EventMessage, EventName, EventsArguments, EventsBody, ExceptionBreakpointsFilter,
-    ExceptionFilterOptions, Exchange, ForkArguments, ForkBody, InspectBody, Instruction, LineTexts,
-    Message, OutputBody, RemoveBreakpointArguments, Request, Response, ResumeBody, Scope,
-    ScopesArguments, ScopesBody, SetBreakpointsArguments, SetDataBreakpointsArguments,
-    SetExceptionBreakpointsArguments, SetVariableArguments, SetVariableBody, Source,
-    SourceArguments, SourceBody, SourceBreakpoint, StackFrame, StackTraceArguments, StackTraceBody,
-    StoppedBody, TerminatedBody, Thread, ThreadArguments, ThreadEventBody, ThreadsBody, Variable,
-    VariablesArguments, VariablesBody,
+    ExceptionFilterOptions, Exchange, FileLineTexts, ForkArguments, ForkBody, InspectBody,
+    Instruction, LineTexts, Message, OutputBody, RemoveBreakpointArguments, Request, Response,
+    ResumeBody, Scope, ScopesArguments, ScopesBody, SetBreakpointsArguments,
+    SetDataBreakpointsArguments, SetExceptionBreakpointsArguments, SetVariableArguments,
+    SetVariableBody, Source, SourceArguments, SourceBody, SourceBreakpoint, StackFrame,
+    StackTraceArguments, StackTraceBody, StoppedBody, TerminatedBody, Thread, ThreadArguments,
+    ThreadEventBody, ThreadsBody, Variable, VariablesArguments, VariablesBody,
 };
 pub use reference::{Reference, ScopeKind, ScopeRef};
 pub use server::{DebugServer, ServeError};

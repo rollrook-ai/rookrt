@@ -2,6 +2,7 @@
 
 use runa_bin::RunaBin;
 use runa_cc::compiler::Compiler;
+use runa_cc::cookbook::Cookbook;
 use runa_cc::source::SourceFile;
 use runa_rt_core::{
     AnswerValue, AnsweredBy, DebugCommand, Env, Event, EventBody, GivenAnswer, Input, Machine,
@@ -21,6 +22,46 @@ pub fn compile(source: &str) -> RunaBin {
             build.analysis.list_diagnostics
         ),
     }
+}
+
+/// A cookbook of three files: an entry that imports a module of a package by name and a module
+/// whole; the package's module has a global, a rule, and a task that runs another of its own.
+pub const COOKBOOK_MANIFEST: &str = "[cookbook]\nname = \"multi\"\nversion = \"0.1.0\"\ndescription = \"A cookbook of three files.\"\nentry = \"main.runa\"\n";
+pub const COOKBOOK_MAIN: &str = "from optimize.diagnose import diagnose\nimport notes\n\nrule \"Work in the project.\"\n\ntask main\n  do \"Prepare.\"\n  run diagnose(\"memory\")\n  run notes.write()\n  do \"Deliver.\"\n\nstart main\n";
+pub const COOKBOOK_DIAGNOSE: &str = "let threshold = \"0.8\"\n\nrule \"Save every report as pre_*.\"\n\ntask diagnose(signal)\n  let found = signal\n  do \"Diagnose {signal} above {threshold}.\"\n  run detail(found)\n  do \"Done diagnosing.\"\n\ntask detail(found)\n  do \"Look closer at {found}.\"\n";
+pub const COOKBOOK_NOTES: &str =
+    "task write\n  let written = ask \"Is the report written?\"\n  do \"Note it.\"\n";
+
+/// Compile a cookbook of files with runa-cc.
+pub fn compile_cookbook(list_files: &[(&str, &str)]) -> RunaBin {
+    let map_files: BTreeMap<&str, &str> = list_files.iter().copied().collect();
+    let json = serde_json::json!({ "files": map_files }).to_string();
+    let build = Compiler::build_cookbook(&Cookbook::from_json(&json).unwrap());
+    match build.runa_bin {
+        Some(runa_bin) => runa_bin,
+        None => panic!(
+            "the cookbook does not compile: {:#?}",
+            build.unit.list_diagnostics
+        ),
+    }
+}
+
+/// The three-file cookbook, compiled.
+pub fn multi_file_program() -> RunaBin {
+    compile_cookbook(&[
+        ("cookbook.toml", COOKBOOK_MANIFEST),
+        ("main.runa", COOKBOOK_MAIN),
+        ("optimize/diagnose.runa", COOKBOOK_DIAGNOSE),
+        ("notes.runa", COOKBOOK_NOTES),
+    ])
+}
+
+/// The line of a file's text a fragment is first on, from 1.
+pub fn line_with(text: &str, fragment: &str) -> usize {
+    text.lines()
+        .position(|line| line.contains(fragment))
+        .map(|index| index + 1)
+        .unwrap_or_else(|| panic!("{fragment:?} is on no line"))
 }
 
 /// A run driven as hooks would drive it, every event it writes kept.
@@ -93,6 +134,17 @@ impl Driver {
         shell: ScriptedShell,
         stops_on_entry: bool,
     ) -> Driver {
+        Driver::of_program(compile(source), harness, mode, shell, stops_on_entry)
+    }
+
+    /// A run of a compiled program, in use or debug mode.
+    pub fn of_program(
+        program: RunaBin,
+        harness: Option<&str>,
+        mode: Mode,
+        shell: ScriptedShell,
+        stops_on_entry: bool,
+    ) -> Driver {
         let mut shell = shell;
         let options = RunOptions {
             run_id: "r1".to_string(),
@@ -110,7 +162,7 @@ impl Driver {
             shell: &mut shell,
             now_ms: 1000,
         };
-        let mut machine = Machine::start(compile(source), options, &mut env).unwrap();
+        let mut machine = Machine::start(program, options, &mut env).unwrap();
         let list_log = machine.take_events();
         Driver {
             machine,

@@ -52,10 +52,14 @@ pub struct Context {
     pub location: Option<Location>,
     /// The line it happened on.
     pub line: Option<usize>,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// Each thread's frames, with their variables, and what it waited on.
     #[serde(rename = "threads")]
     pub list_threads: Vec<ThreadView>,
-    /// The globals.
+    /// The globals, by name; a global of a module other than the entry by its module's name, a
+    /// `.` and its own (`optimize.diagnose.threshold`).
     #[serde(rename = "globals")]
     pub map_globals: BTreeMap<String, Value>,
     /// The harness the agent ran in.
@@ -88,6 +92,9 @@ pub struct ToldRecord {
     pub thread: usize,
     /// Its line.
     pub line: Option<usize>,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// What it was.
     pub what: ToldKind,
     /// The step, question or rules as written.
@@ -105,6 +112,9 @@ pub struct AnswerRecord {
     pub thread: usize,
     /// The question's line.
     pub line: Option<usize>,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// The question.
     pub question: String,
     /// Its form.
@@ -122,6 +132,9 @@ pub struct CommandRecord {
     pub thread: usize,
     /// Its line.
     pub line: Option<usize>,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// The command.
     pub command: String,
     /// What it gave.
@@ -137,6 +150,9 @@ pub struct NoteRecord {
     pub thread: usize,
     /// Its line.
     pub line: Option<usize>,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// What it says.
     pub text: String,
 }
@@ -233,7 +249,7 @@ impl<'a> DataFlow<'a> {
                 .list_events
                 .iter()
                 .filter(|event| {
-                    event.location.is_some_and(|location| {
+                    event.location.as_ref().is_some_and(|location| {
                         location.function == place.function && location.pc == place.pc
                     })
                 })
@@ -268,14 +284,20 @@ impl<'a> DataFlow<'a> {
             seq,
             at_ms: event.map_or(0, |event| event.at_ms),
             status: state.status.clone(),
-            location: event.and_then(|event| event.location),
+            location: event.and_then(|event| event.location.clone()),
             line: event.and_then(Event::line),
+            file: event.and_then(Event::file).map(str::to_string),
             list_threads: machine.thread_views(),
             map_globals: self
                 .program
                 .list_globals
                 .iter()
-                .map(|global| (global.name.clone(), Machine::global_value(&global.value)))
+                .map(|global| {
+                    (
+                        Machine::global_name(self.program, global),
+                        Machine::global_value(&global.value),
+                    )
+                })
                 .collect(),
             harness: state.harness.clone(),
             model: state.model.clone(),
@@ -287,10 +309,12 @@ impl<'a> DataFlow<'a> {
         };
         for event in self.list_events.iter().filter(|event| event.seq <= seq) {
             let line = event.line();
+            let file = event.file().map(str::to_string);
             let note = |text: &str| NoteRecord {
                 seq: event.seq,
                 thread: event.thread,
                 line,
+                file: file.clone(),
                 text: text.to_string(),
             };
             match &event.body {
@@ -298,6 +322,7 @@ impl<'a> DataFlow<'a> {
                     seq: event.seq,
                     thread: event.thread,
                     line,
+                    file: file.clone(),
                     what: *what,
                     text: text.clone(),
                     prompt: prompt.clone(),
@@ -310,6 +335,7 @@ impl<'a> DataFlow<'a> {
                     seq: event.seq,
                     thread: event.thread,
                     line,
+                    file: file.clone(),
                     question: question.clone(),
                     form: *form,
                     answer: answer.clone(),
@@ -318,6 +344,7 @@ impl<'a> DataFlow<'a> {
                     seq: event.seq,
                     thread: event.thread,
                     line,
+                    file: file.clone(),
                     command: command.clone(),
                     result: result.clone(),
                 }),

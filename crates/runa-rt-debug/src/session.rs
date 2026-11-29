@@ -113,6 +113,12 @@ pub enum SessionError {
         /// What was given.
         at: String,
     },
+    /// A source reference that names none of the program's files.
+    #[error("the program has no source of reference {reference}")]
+    NoSource {
+        /// The reference.
+        reference: u64,
+    },
     /// An event breakpoint's condition that does not read.
     #[error(
         "an event breakpoint is EVENT [PATTERN], EVENT one of start, edit, command, prompt, idle; not {condition:?}"
@@ -124,7 +130,8 @@ pub enum SessionError {
 }
 
 impl DebugSession {
-    /// The reference the program's source is read by.
+    /// The reference the entry's source is read by; each file after it in the runa-bin's
+    /// `sources` is read by one more.
     pub const SESSION_SOURCE_REFERENCE: u64 = 1;
     /// The media type of the program's source.
     pub const SESSION_SOURCE_MIME: &'static str = "text/x-runa";
@@ -335,7 +342,9 @@ impl DebugSession {
                 let arguments: RemoveBreakpointArguments = DebugSession::arguments(request)?;
                 let debug_command = match arguments {
                     RemoveBreakpointArguments::Id { id } => DebugCommand::Delete { id },
-                    RemoveBreakpointArguments::Line { line } => DebugCommand::Clear { line },
+                    RemoveBreakpointArguments::Line { line, file } => {
+                        DebugCommand::Clear { line, file }
+                    }
                 };
                 self.change(request, |_, run| {
                     DebugSession::apply(&mut run.machine, debug_command.clone())?;
@@ -432,28 +441,53 @@ impl DebugSession {
             .function(frame.function)
             .and_then(|map| map.span_of(frame.pc));
         let line = span.map_or(frame.line, |span| span.start.line);
+        let file = program
+            .function(frame.function)
+            .map_or(0, |function| function.file);
         StackFrame {
             id: frame.id,
             name: frame.name.clone(),
-            source: Some(DebugSession::program_source(program)),
+            source: Some(DebugSession::file_source(program, file)),
             line,
+            file: frame.file.clone(),
             column: span.map_or(1, |span| span.start.column),
             end_line: span.map(|span| span.end.line),
             end_column: span.map(|span| span.end.column),
             instruction_pointer_reference: format!("{}:{}", frame.function.0, frame.pc.0),
-            line_text: listing.line(line).unwrap_or_default().to_string(),
+            line_text: listing
+                .line_in(frame.file.as_deref(), line)
+                .unwrap_or_default()
+                .to_string(),
         }
     }
 
-    fn program_source(program: &RunaBin) -> Source {
+    /// One of the program's files, by its index in the runa-bin's `sources`, as a source.
+    fn file_source(program: &RunaBin, file: usize) -> Source {
         Source {
-            name: program
-                .list_sources
-                .first()
-                .and_then(|source| source.name.clone()),
+            name: Machine::source_name(program, file),
             path: None,
-            source_reference: Some(DebugSession::SESSION_SOURCE_REFERENCE),
+            source_reference: Some(DebugSession::SESSION_SOURCE_REFERENCE + file as u64),
         }
+    }
+
+    /// The index of the file a source names: by its reference, else its name or path; the entry's
+    /// for none.
+    fn file_index(
+        program: &RunaBin,
+        source_reference: Option<u64>,
+        source: Option<&Source>,
+    ) -> Result<usize, SessionError> {
+        let reference = source_reference
+            .or_else(|| source.and_then(|source| source.source_reference))
+            .filter(|reference| *reference > 0);
+        if let Some(reference) = reference {
+            let index = usize::try_from(reference - DebugSession::SESSION_SOURCE_REFERENCE)
+                .ok()
+                .filter(|index| *index < program.list_sources.len());
+            return index.ok_or(SessionError::NoSource { reference });
+        }
+        let named = source.and_then(|source| source.name.as_deref().or(source.path.as_deref()));
+        Ok(Machine::source_index(program, named)?)
     }
 
     fn scopes(&self, request: &Request) -> Result<Exchange, SessionError> {
@@ -572,14 +606,19 @@ impl DebugSession {
     }
 
     fn source(&self, request: &Request) -> Result<Exchange, SessionError> {
-        let _: SourceArguments = DebugSession::arguments(request)?;
+        let arguments: SourceArguments = DebugSession::arguments(request)?;
         let program = self.store.program(&self.run_id()?)?;
+        let file = DebugSession::file_index(
+            &program,
+            arguments.source_reference,
+            arguments.source.as_ref(),
+        )?;
         Ok(DebugSession::done(
             request,
             &SourceBody {
                 content: program
                     .list_sources
-                    .first()
+                    .get(file)
                     .map(|source| source.text.clone())
                     .unwrap_or_default(),
                 mime_type: DebugSession::SESSION_SOURCE_MIME.to_string(),
@@ -590,16 +629,20 @@ impl DebugSession {
 
     fn set_breakpoints(&self, request: &Request) -> Result<Exchange, SessionError> {
         let arguments: SetBreakpointsArguments = DebugSession::arguments(request)?;
+        let program = self.store.program(&self.run_id()?)?;
+        let index = DebugSession::file_index(&program, None, arguments.source.as_ref())?;
+        let file = Machine::source_name(&program, index);
         let list_targets = arguments
             .list_breakpoints
             .iter()
             .map(|breakpoint| BreakTarget::Line {
                 line: breakpoint.line,
+                file: file.clone(),
             })
             .collect();
         self.replace_breakpoints(
             request,
-            |target| matches!(target, BreakTarget::Line { .. }),
+            &|target| matches!(target, BreakTarget::Line { file: of_file, .. } if *of_file == file),
             list_targets,
         )
     }
@@ -626,7 +669,7 @@ impl DebugSession {
         list_targets.dedup();
         self.replace_breakpoints(
             request,
-            |target| matches!(target, BreakTarget::Ask | BreakTarget::Event { .. }),
+            &|target| matches!(target, BreakTarget::Ask | BreakTarget::Event { .. }),
             list_targets,
         )
     }
@@ -642,28 +685,32 @@ impl DebugSession {
             .collect();
         self.replace_breakpoints(
             request,
-            |target| matches!(target, BreakTarget::Watch { .. }),
+            &|target| matches!(target, BreakTarget::Watch { .. }),
             list_targets,
         )
     }
 
     /// Make the breakpoints of one kind those asked for: remove the others of the kind, keep those
-    /// already set, and set the rest, each as its own debugger input.
+    /// already set, and set the rest, each as its own debugger input. A line breakpoint is of the
+    /// kind, and kept, by its file named in full.
     fn replace_breakpoints(
         &self,
         request: &Request,
-        is_of_kind: fn(&BreakTarget) -> bool,
+        is_of_kind: &dyn Fn(&BreakTarget) -> bool,
         list_targets: Vec<BreakTarget>,
     ) -> Result<Exchange, SessionError> {
         self.change(request, |_, run| {
-            let list_stale: Vec<usize> = run
-                .machine
+            let machine = &run.machine;
+            let in_full =
+                |target: &BreakTarget| machine.line_target(target).unwrap_or(target.clone());
+            let list_stale: Vec<usize> = machine
                 .state()
                 .debug
                 .list_breakpoints
                 .iter()
                 .filter(|breakpoint| {
-                    is_of_kind(&breakpoint.target) && !list_targets.contains(&breakpoint.target)
+                    let target = in_full(&breakpoint.target);
+                    is_of_kind(&target) && !list_targets.contains(&target)
                 })
                 .map(|breakpoint| breakpoint.id)
                 .collect();
@@ -672,19 +719,24 @@ impl DebugSession {
             }
             let mut list_breakpoints = Vec::new();
             for target in &list_targets {
-                let line = match target {
-                    BreakTarget::Line { line } => Some(*line),
+                let (line, file) = match target {
+                    BreakTarget::Line { line, file } => (Some(*line), file.clone()),
                     BreakTarget::Ask | BreakTarget::Event { .. } | BreakTarget::Watch { .. } => {
-                        None
+                        (None, None)
                     }
                 };
-                let kept = run
-                    .machine
+                let machine = &run.machine;
+                let kept = machine
                     .state()
                     .debug
                     .list_breakpoints
                     .iter()
-                    .find(|breakpoint| breakpoint.target == *target)
+                    .find(|breakpoint| {
+                        machine
+                            .line_target(&breakpoint.target)
+                            .unwrap_or(breakpoint.target.clone())
+                            == *target
+                    })
                     .map(|breakpoint| breakpoint.id);
                 let set = match kept {
                     Some(id) => Ok(id),
@@ -701,12 +753,14 @@ impl DebugSession {
                         id: Some(id),
                         verified: true,
                         line,
+                        file,
                         message: None,
                     },
                     Err(error) => Breakpoint {
                         id: None,
                         verified: false,
                         line,
+                        file,
                         message: Some(error.to_string()),
                     },
                 });
@@ -873,6 +927,19 @@ impl DebugSession {
 
     fn lookup(machine: &Machine, frame: Option<&FrameView>, name: &str) -> Option<Value> {
         let frame_id = frame.map(|frame| frame.id);
+        let module = frame
+            .and_then(|frame| machine.program().function(frame.function))
+            .map(|function| function.module.as_str())
+            .filter(|module| !module.is_empty());
+        if let Some(module) = module {
+            let in_module = DebugSession::scope_values(machine, ScopeRef::GLOBALS, frame)
+                .get(&format!("{module}.{name}"))
+                .cloned();
+            let is_local = frame.is_some_and(|frame| frame.map_variables.contains_key(name));
+            if in_module.is_some() && !is_local {
+                return in_module;
+            }
+        }
         [
             ScopeRef {
                 frame: frame_id,
@@ -899,25 +966,43 @@ impl DebugSession {
     fn inspect(&self, request: &Request) -> Result<Exchange, SessionError> {
         let run = self.store.open(&self.run_id()?)?;
         let inspection = run.machine.inspect(&run.list_log);
-        let mut list_lines: Vec<usize> = inspection
+        let mut list_places: Vec<(Option<&str>, usize)> = inspection
             .list_threads
             .iter()
-            .flat_map(|thread| thread.list_frames.iter().map(|frame| frame.line))
+            .flat_map(|thread| {
+                thread
+                    .list_frames
+                    .iter()
+                    .map(|frame| (frame.file.as_deref(), frame.line))
+            })
             .collect();
-        list_lines.extend(inspection.paused.iter().map(|paused| paused.line));
-        list_lines.extend(
+        list_places.extend(
+            inspection
+                .paused
+                .iter()
+                .map(|paused| (paused.file.as_deref(), paused.line)),
+        );
+        list_places.extend(
             inspection
                 .list_trace
                 .iter()
-                .filter_map(|event| event.line()),
+                .filter_map(|event| event.line().map(|line| (event.file(), line))),
         );
-        list_lines.extend(DebugSession::breakpoint_lines(&run.machine));
-        let map_lines = Listing::new(run.machine.program()).lines(list_lines);
+        let list_breakpoints = DebugSession::breakpoint_places(&run.machine);
+        list_places.extend(
+            list_breakpoints
+                .iter()
+                .map(|(file, line)| (file.as_deref(), *line)),
+        );
+        let listing = Listing::new(run.machine.program());
+        let map_lines = listing.entry_lines(list_places.iter().copied());
+        let map_files = listing.file_lines(list_places.iter().copied());
         Ok(DebugSession::done(
             request,
             &InspectBody {
                 run: inspection,
                 map_lines,
+                map_files,
             },
             Vec::new(),
         ))
@@ -927,24 +1012,36 @@ impl DebugSession {
         machine: &Machine,
         added: Option<runa_rt_core::Breakpoint>,
     ) -> BreakpointListBody {
+        let list_places = DebugSession::breakpoint_places(machine);
+        let listing = Listing::new(machine.program());
+        let places = || {
+            list_places
+                .iter()
+                .map(|(file, line)| (file.as_deref(), *line))
+        };
         BreakpointListBody {
             list_breakpoints: machine.state().debug.list_breakpoints.clone(),
             added,
-            map_lines: Listing::new(machine.program())
-                .lines(DebugSession::breakpoint_lines(machine)),
+            map_lines: listing.entry_lines(places()),
+            map_files: listing.file_lines(places()),
         }
     }
 
-    fn breakpoint_lines(machine: &Machine) -> Vec<usize> {
+    /// The file and line of each line breakpoint, its file named in full.
+    fn breakpoint_places(machine: &Machine) -> Vec<(Option<String>, usize)> {
         machine
             .state()
             .debug
             .list_breakpoints
             .iter()
-            .filter_map(|breakpoint| match breakpoint.target {
-                BreakTarget::Line { line } => Some(line),
-                BreakTarget::Ask | BreakTarget::Event { .. } | BreakTarget::Watch { .. } => None,
-            })
+            .filter_map(
+                |breakpoint| match machine.line_target(&breakpoint.target).ok()? {
+                    BreakTarget::Line { line, file } => Some((file, line)),
+                    BreakTarget::Ask | BreakTarget::Event { .. } | BreakTarget::Watch { .. } => {
+                        None
+                    }
+                },
+            )
             .collect()
     }
 
@@ -1265,7 +1362,7 @@ impl DebugSession {
                             list_items: list_items.clone(),
                         },
                     };
-                    (global.name.clone(), value)
+                    (Machine::global_name(program, global), value)
                 })
                 .collect(),
         }
