@@ -371,7 +371,7 @@ cmd_install() {
     esac
   done
   json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
-  load_connection || die "not connected; run: rook connect <host> <port> --token <token>"
+  load_connection || die "not connected; run: rook login"
   [ -n "$_in_project" ] || _in_project="$PWD"
   _in_project="$(project_root_of "$_in_project")"
   [ -n "$_in_agents" ] || _in_agents="$ROOK_AGENTS"
@@ -582,7 +582,7 @@ cmd_current() {
 
 cmd_list() {
   json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
-  load_connection || die "not connected; run: rook connect <host> <port> --token <token>"
+  load_connection || die "not connected; run: rook login"
   _li_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-playbook.XXXXXX")" || die "no temp dir"
   trap 'rm -rf "$_li_work"' EXIT HUP INT TERM
   api_get "/v1/playbooks" "$_li_work/playbooks.json" ||
@@ -594,7 +594,7 @@ cmd_list() {
 cmd_resolve() {
   [ $# -ge 1 ] || usage
   json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
-  load_connection || die "not connected; run: rook connect <host> <port> --token <token>"
+  load_connection || die "not connected; run: rook login"
   _re_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-playbook.XXXXXX")" || die "no temp dir"
   trap 'rm -rf "$_re_work"' EXIT HUP INT TERM
   api_get "/v1/playbooks/$1/resolve" "$_re_work/resolved.json" ||
@@ -693,7 +693,7 @@ cmd_pick() {
     exit 0
   fi
   if ! load_connection; then
-    printf 'Not connected to a session server.\n  rook connect <host> <port> --token <token>\n'
+    printf 'Not connected to a session server.\n  rook login\n'
     pick_pause
     exit 0
   fi

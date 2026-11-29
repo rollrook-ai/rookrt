@@ -1,6 +1,6 @@
 # Session history
 
-`rook connect` makes every Claude Code and codex session in your panes upload its
+Connecting a machine to roost, with `rook login` or `rook connect`, makes every Claude Code and codex session in your panes upload its
 own JSON transcript to a [roost](https://github.com/rollrook-ai/rollrook/blob/main/server/) server as you work.
 
 Only agents rook started count: those in a tmux session `rook new` opened, or in a window rook opened to launch an agent, which rook marks with the `@rook-session` option (a launch also sets `ROOK_SESSION=1` in the agent's environment, which counts anywhere). Claude Code or codex run anywhere else, in another tmux session, a plain terminal or VS Code, is neither uploaded nor reported, and its pane's status is left alone. Upgrading marks the sessions and windows an older rook opened, by their names (`<user>-<name>` and `rook`), so agents running in them keep reporting; catching up on sessions under way (`rook-session adopt`) takes only those rook noted the pane of when they started. Of rook's agents, only the sessions you run count: Claude Code started in a terminal (`cli`) or in VS Code (`claude-vscode`), and codex. A session another program starts for itself, as an agent framework such as Raft (`raft`) or a script's `claude -p` (`sdk-cli`), is neither uploaded nor reported, and no playbook is put into it; Claude Code names how a session was started in `CLAUDE_CODE_ENTRYPOINT` and in its transcript. To count others too, list every start to count in `~/.config/rook/config.json`, as `"entrypoints": ["cli", "claude-vscode", "sdk-cli"]`.
@@ -9,7 +9,10 @@ Only agents rook started count: those in a tmux session `rook new` opened, or in
 # on the server
 curl -fsSL -H 'Accept: application/vnd.github.v3.raw' https://api.github.com/repos/rollrook-ai/rollrook/contents/server/setup.sh | bash
 
-# on each client, with the token the server printed
+# on each client, signing in through rollrook.com (or --roost <url> for your own roost)
+rook login
+
+# or with a token already in hand, as the one the server printed
 rook connect <host> <port> --token <token>
 
 # don't send the login email address along with the account id
@@ -51,7 +54,7 @@ because neither agent offers anything better: there is no reliable way back from
 a running process to its session id. A session you have had open and idle since
 this morning still counts, and one that just ended is picked up too.
 
-Without a `rook connect`, none of this does anything at all — no files, no hooks,
+Without a `rook login` or `rook connect`, none of this does anything at all — no files, no hooks,
 no requests.
 
 ## What is uploaded

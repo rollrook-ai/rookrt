@@ -575,7 +575,7 @@ cmd_disconnect() {
 
 cmd_status() {
   if ! load_connection; then
-    printf 'Not connected. Run: rook connect <host> <port> --token <token>\n'
+    printf 'Not connected. Run: rook login\n'
     exit 0
   fi
   printf 'server:  %s\n' "$ROOK_BASE_URL"

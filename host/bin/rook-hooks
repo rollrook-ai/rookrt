@@ -95,7 +95,7 @@ JSON
 }
 
 # ─── session upload ───────────────────────────────────────────────────
-# These only go in once `rook connect` has recorded a server, so an
+# These only go in once `rook login` or `rook connect` has recorded a server, so an
 # install that never connects to one keeps the agents' config free of
 # upload hooks entirely.
 #

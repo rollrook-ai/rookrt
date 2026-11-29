@@ -1866,7 +1866,7 @@ class AutoUpdate:
 
 class RookLink:
     """The rook's end of the live link: holds a WebSocket to roost, sends the event queue over it, and takes
-    the deliveries for this machine's agents. Reconnects on its own, and follows `rook connect` and
+    the deliveries for this machine's agents. Reconnects on its own, and follows `rook login`, `rook connect` and
     `rook disconnect` by watching the connection file."""
 
     LINK_PATH = "/v1/link"
@@ -1908,7 +1908,7 @@ class RookLink:
         while not self._is_stopping:
             connection = rook_client.Connection.load()
             if connection is None:
-                self._write_status(False, "not connected; run rook connect")
+                self._write_status(False, "not connected; run rook login")
                 time.sleep(self.LINK_IDLE_SECONDS)
                 continue
             try:

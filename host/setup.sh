@@ -687,7 +687,7 @@ $("$HOME/.local/bin/rook-hooks" install)
 EOF
 
 # ─── live link ───────────────────────────────────────────────────────
-# rook-link holds a WebSocket to roost once `rook connect` names one: it
+# rook-link holds a WebSocket to roost once `rook login` names one: it
 # sends the agents' events and types prompts from RollRook and from other
 # agents into their panes. It needs the websockets package, installed into
 # a virtual environment of rook's own, and runs as a user service that
@@ -888,6 +888,32 @@ if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json" ]; then
   info "Pushing agent sessions already under way to the session server"
 fi
 
+# ─── roost ───────────────────────────────────────────────────────────
+# A machine with no roost yet is signed in with `rook login` when someone is
+# at a terminal to approve it. RollRook's install hands its token on
+# standard input and connects with it once setup is done, and an update
+# runs with no terminal: neither is asked anything, and both stay quiet
+# past one line.
+if [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json" ]; then
+  if [ -t 0 ] || ( : < /dev/tty ) 2>/dev/null; then
+    echo ""
+    echo "── roost ─────────────────────────────────────────"
+    printf '  Sign this machine in to roost now? [Y/n]: ' > /dev/tty
+    ROOK_DO_LOGIN=""
+    read -r ROOK_DO_LOGIN < /dev/tty || ROOK_DO_LOGIN="n"
+    case "$ROOK_DO_LOGIN" in
+      n|N|no|No|NO) info "Not connected to roost; run rook login to sign this machine in" ;;
+      *)
+        if ! "$HOME/.local/bin/rook-client" login --name "$ROOK_NAME" < /dev/tty; then
+          warn "Not connected to roost; run rook login to sign this machine in"
+        fi
+        ;;
+    esac
+  else
+    info "Not connected to roost; run rook login to sign this machine in"
+  fi
+fi
+
 # ─── done ─────────────────────────────────────────────────────────────
 echo ""
 echo "══════════════════════════════════════════════════"
@@ -899,8 +925,7 @@ echo "    rook attach <name>       Attach to existing session"
 echo "    rook ls                  List all sessions"
 echo "    rook kill <name>         Kill a session"
 echo "    rook exit                Kill current session"
-echo "    rook connect <host> <port> --token <token>"
-echo "                             Upload session history to a roost server"
+echo "    rook login               Sign this machine in to roost"
 echo ""
 echo "  Tabs (Ctrl+t):          Panes (Ctrl+p):"
 echo "    n   new tab              d   split down"

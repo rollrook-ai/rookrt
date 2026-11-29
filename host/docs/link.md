@@ -1,12 +1,24 @@
 # The live link
 
-Once `rook connect` names a server, `rook-link` holds a WebSocket open to it. Setup installs it as a user service (a launchd agent on macOS, a systemd user unit on Linux) that idles until the machine is connected, and follows `rook connect` and `rook disconnect` on its own. Over the link it sends the agents' events, and it takes the prompts and messages meant for this machine's agents.
+Once `rook login` or `rook connect` names a server, `rook-link` holds a WebSocket open to it. Setup installs it as a user service (a launchd agent on macOS, a systemd user unit on Linux) that idles until the machine is connected, and follows `rook login`, `rook connect` and `rook disconnect` on its own, reconnecting whenever `~/.config/rook/connect.json` changes. Over the link it sends the agents' events, and it takes the prompts and messages meant for this machine's agents.
 
 ```bash
 rook link                    # is the link up, and to where
 rook link prompts off        # stop prompts reaching agents here; `on` again to allow them
 rook message <agent> <text>  # send another agent a message, as the agent in this pane
 ```
+
+## Signing in
+
+`rook login` signs a machine in to roost with the device flow ([accounts](https://github.com/rollrook-ai/rollrook/blob/main/docs/accounts.md)). It asks roost for a code for this machine's rook (`POST /v1/device`), prints the page to approve it on with the code filled in, and the page and code apart, then asks roost every `interval` seconds whether it was approved (`POST /v1/device/token`). Once someone signed in to rollrook.com approves the code for one of their organizations, roost hands over a machine token for that rook, which acts in that organization alone. rook writes it, with the roost and the organization, into `connect.json`, readable by the user alone, keeping the file's other settings; then it puts in the upload hooks and pushes the sessions already under way, as `rook connect` does, and rook-link reconnects with the new token. A code that expires (after ten minutes) or is denied ends it with an error and changes nothing, as Ctrl-C does. The token is never printed.
+
+```bash
+rook login                                   # sign in to roost.rollrook.com as this machine's rook
+rook login --name studio                     # as another rook name, which becomes this machine's
+rook login --roost https://roost.example.com # to another roost
+```
+
+Setup, and so the installer, runs `rook login` at its end, after asking, when the machine has no connection yet and someone is at a terminal. With no terminal, as an update or RollRook's install runs it, it only says in one line to run `rook login`; RollRook hands its own token on standard input and connects with `rook connect` once setup is done. `rook connect <host> <port> --token <token>` still connects with a token already in hand, a machine token or a self-hosted roost's server token.
 
 ## Accounts
 

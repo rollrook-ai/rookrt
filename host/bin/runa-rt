@@ -14,8 +14,10 @@ usage() {
   echo "  runa-rt kill <name>            Kill a session by name"
   echo "  runa-rt exit                   Kill current session"
   echo ""
+  echo "  runa-rt login [--roost <url>] [--name <rook>]"
+  echo "                                Sign this machine in to roost (roost.rollrook.com by default)"
   echo "  runa-rt connect <host> <port> --token <token>"
-  echo "                                Upload agent session history to a roost server"
+  echo "                                Connect to a roost with a token you already hold"
   echo "  runa-rt disconnect             Stop uploading session history"
   echo "  runa-rt sessions               Show the upload connection and its backlog"
   echo "  runa-rt resource <command>     Read and change roost's agents, skills, playbooks and memories"
@@ -156,6 +158,9 @@ case "$CMD" in
     ;;
   update)
     exec "$HOME/.local/bin/rook-client" update "$@"
+    ;;
+  login)
+    exec "$HOME/.local/bin/rook-client" login "$@"
     ;;
   version)
     cat "$HOME/.local/lib/runa-rt/VERSION" 2>/dev/null || echo "rook was installed with no version recorded"

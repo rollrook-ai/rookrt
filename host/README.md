@@ -16,7 +16,8 @@ curl -fsSL https://rollrook.com/install.sh | bash -s -- --name studio
 ```
 
 This installs the latest rook for macOS on Apple silicon or Linux (x86_64, aarch64): the `runa-rt` command and
-its host scripts, the Runa runtime, runa-gdb and runa-cc. From then on it keeps itself up to date: rook-link
+its host scripts, the Runa runtime, runa-gdb and runa-cc, and on a machine not yet connected offers to sign it
+in to roost with `runa-rt login` ([signing in](docs/link.md#signing-in)). From then on it keeps itself up to date: rook-link
 checks rollrook.com every hour and installs a newer release, keeping the machine's name and its roost
 connection ([updates](docs/link.md#updates); `"auto_update": false` in `~/.config/rook/config.json` turns
 this off). `runa-rt update` installs a newer one now, `runa-rt update --check` only says whether there is
@@ -44,7 +45,10 @@ runa-rt kill <name>
 # kill the session you're in
 runa-rt exit
 
-# report agents and upload their sessions to a roost server (--tls for HTTPS)
+# sign this machine in to roost, approving it in the browser (--roost <url> for another roost)
+runa-rt login
+
+# or connect with a token already in hand (--tls for HTTPS)
 runa-rt connect <host> <port> --token <token> --tls
 
 # stop uploading

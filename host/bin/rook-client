@@ -56,7 +56,8 @@ class RookPaths:
 
     @classmethod
     def connect_file(cls) -> Path:
-        """The roost server this machine reports to, written by `rook connect`."""
+        """The roost server this machine reports to and the token it reports with, written by `rook login`
+        or `rook connect`."""
         return cls.config_dir() / "connect.json"
 
     @classmethod
@@ -275,7 +276,7 @@ class Connection:
 
     @classmethod
     def load(cls) -> "Connection | None":
-        """Read the connection `rook connect` wrote.
+        """Read the connection `rook login` or `rook connect` wrote.
 
         Returns:
             the connection, or None when this machine is not connected
@@ -290,7 +291,11 @@ class Connection:
         token = str(map_connect.get("token") or "")
         if not base_url or not token:
             return None
-        return cls(base_url, token, map_connect.get("insecure") in (True, "true", 1))
+        return cls(
+            base_url=base_url,
+            token=token,
+            is_insecure=map_connect.get("insecure") in (True, "true", 1),
+        )
 
     def request(
         self,
@@ -342,7 +347,7 @@ class Connection:
             RookClientError: if roost cannot be reached or refuses the request
         """
         request = urllib.request.Request(self.base_url + path, method=method)
-        request.add_header("Authorization", f"Bearer {self.token}")
+        self._authorize(request)
         try:
             with urllib.request.urlopen(request, timeout=self.CONNECTION_TIMEOUT_SECONDS, context=self._context()) as response:
                 return response.headers.get(header)
@@ -351,6 +356,12 @@ class Connection:
             raise RookClientError(f"roost answered {err.code}: {detail}") from err
         except (urllib.error.URLError, OSError) as err:
             raise RookClientError(f"cannot reach roost at {self.base_url}: {err}") from err
+
+    def _authorize(self, request: urllib.request.Request) -> None:
+        """Name the caller by the connection's token; a connection made only for roost's open routes, as
+        signing in, has none."""
+        if self.token:
+            request.add_header("Authorization", f"Bearer {self.token}")
 
     def _context(self) -> ssl.SSLContext | None:
         if not self.is_insecure:
@@ -374,7 +385,7 @@ class Connection:
         """
         data = None if map_body is None else json.dumps(map_body).encode("utf-8")
         request = urllib.request.Request(self.base_url + path, data=data, method=method)
-        request.add_header("Authorization", f"Bearer {self.token}")
+        self._authorize(request)
         if data is not None:
             request.add_header("Content-Type", "application/json")
         try:
@@ -1903,7 +1914,7 @@ class ProposeCommands:
         workdir_parser.add_argument("--harness", choices=ProposeCommands.PROPOSE_HARNESSES, default="claude")
         install_parser = commands.add_parser(
             "install-rook",
-            help="propose setting rook up on one of the user's hosts, which RollRook does over ssh with the user's roost token",
+            help="propose setting rook up on one of the user's hosts, which RollRook does over ssh with a machine token it makes for the host's rook",
         )
         install_parser.add_argument("host", help="the host's alias, as rook-client host list names it")
         install_parser.add_argument("--name", default="", help="the name its rook goes by on roost; the host's alias by default")
@@ -3440,6 +3451,186 @@ class UpdateCommands:
         return 0
 
 
+class LoginCommands:
+    """`rook login`: sign this machine in to roost with the device flow. roost hands out a code the user
+    approves in a browser, signed in to rollrook.com, and then a machine token for this machine's rook in the
+    organization they approved it for, which goes into the connection file as `rook connect` writes it."""
+
+    LOGIN_DEFAULT_ROOST = "https://roost.rollrook.com"
+    LOGIN_DEVICE_PATH = "/v1/device"
+    LOGIN_TOKEN_PATH = "/v1/device/token"
+    LOGIN_STATUS_PENDING = "pending"
+    LOGIN_STATUS_APPROVED = "approved"
+    LOGIN_STATUS_EXPIRED = "expired"
+    LOGIN_STATUS_DENIED = "denied"
+    LOGIN_DEFAULT_INTERVAL_SECONDS = 5
+    LOGIN_DEFAULT_EXPIRES_SECONDS = 600
+    """How many polls in a row may fail to reach roost before signing in gives up."""
+    LOGIN_POLL_FAILURES_MAX = 3
+    LOGIN_URL_SCHEMES = ("http", "https")
+    LOGIN_CANCELLED_STATUS = 130
+    LOGIN_FILE_MODE = 0o600
+
+    @classmethod
+    def build_parser(cls, parser: argparse.ArgumentParser) -> None:
+        """Add the login options to a parser."""
+        parser.add_argument("--roost", default=cls.LOGIN_DEFAULT_ROOST, help=f"the roost to sign in to; {cls.LOGIN_DEFAULT_ROOST} by default")
+        parser.add_argument("--name", help="the name this machine's rook goes by; the one set up before otherwise")
+
+    @classmethod
+    def run(cls, args: argparse.Namespace) -> int:
+        """Sign this machine in, wait for the user to approve it, and connect it.
+
+        Returns:
+            the process exit status: 0 once connected, 1 when the code expired, was denied or roost failed,
+            130 when cancelled
+        """
+        try:
+            base_url = cls.base_url_of(str(args.roost))
+            name = str(args.name or RookConfig.name())
+            if not RookConfig.CONFIG_NAME_PATTERN.match(name):
+                raise RookClientError(f"{name!r} is not a usable rook name (letters, digits, . _ -)")
+            map_connect = cls._read_connect()
+            is_insecure = map_connect.get("base_url") == base_url and map_connect.get("insecure") in (True, "true", 1)
+            connection = Connection(
+                base_url=base_url,
+                token="",
+                is_insecure=is_insecure,
+            )
+            map_approved = cls.sign_in(connection, name)
+        except KeyboardInterrupt:
+            sys.stderr.write("\nrook login: cancelled; nothing was changed\n")
+            return cls.LOGIN_CANCELLED_STATUS
+        except RookClientError as err:
+            sys.stderr.write(f"rook login: {err.message}\n")
+            return 1
+        if args.name and args.name != RookConfig.name():
+            RookConfig.update({"name": name})
+        map_connect.update({
+            "base_url": base_url,
+            "token": str(map_approved["token"]),
+            "org": str(map_approved.get("org") or ""),
+            "insecure": is_insecure,
+        })
+        map_connect.setdefault("send_email", True)
+        cls.write_connect(map_connect)
+        org = f" in organization {map_approved['org']}" if map_approved.get("org") else ""
+        print(f"Signed in as {name} to {base_url}{org}.")
+        cls._follow_connect()
+        return 0
+
+    @classmethod
+    def base_url_of(cls, roost: str) -> str:
+        """The roost's base URL as the connection file keeps it.
+
+        Raises:
+            RookClientError: if it is no http or https URL
+        """
+        parts = urllib.parse.urlsplit(roost.strip())
+        if parts.scheme not in cls.LOGIN_URL_SCHEMES or not parts.netloc:
+            raise RookClientError(f"--roost takes an http or https URL, not {roost!r}")
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+    @classmethod
+    def sign_in(cls, connection: Connection, name: str) -> dict[str, object]:
+        """Begin the device flow for a rook, tell the user where to approve it, and poll until they do.
+
+        Args:
+            connection: the roost, with no token
+            name: the rook the machine token is for
+
+        Returns:
+            roost's approval: the token and the organization
+
+        Raises:
+            RookClientError: if the code expired or was denied, or roost could not be reached
+            KeyboardInterrupt: if the user cancelled
+        """
+        map_device = connection.request("POST", cls.LOGIN_DEVICE_PATH, {"rook": name})
+        device_code = str(map_device.get("device_code") or "")
+        user_code = str(map_device.get("user_code") or "")
+        verify_url = str(map_device.get("verify_url") or "")
+        if not device_code or not user_code or not verify_url:
+            raise RookClientError(f"roost did not begin signing in: {map_device}")
+        interval_seconds = cls._positive(map_device.get("interval"), cls.LOGIN_DEFAULT_INTERVAL_SECONDS)
+        expires_seconds = cls._positive(map_device.get("expires_in"), cls.LOGIN_DEFAULT_EXPIRES_SECONDS)
+        print(f"Sign this machine in to {connection.base_url} as {name}. Open")
+        print("")
+        print(f"    {cls.link_of(verify_url, user_code)}")
+        print("")
+        print(f"or go to {verify_url} and enter the code {user_code}.")
+        print("Waiting for approval; Ctrl-C cancels.", flush=True)
+        deadline = time.monotonic() + expires_seconds
+        nb_failures = 0
+        while True:
+            time.sleep(interval_seconds)
+            try:
+                map_status = connection.request("POST", cls.LOGIN_TOKEN_PATH, {"device_code": device_code})
+            except RookClientError:
+                nb_failures += 1
+                if nb_failures >= cls.LOGIN_POLL_FAILURES_MAX:
+                    raise
+                continue
+            nb_failures = 0
+            status = map_status.get("status")
+            if status == cls.LOGIN_STATUS_APPROVED and map_status.get("token"):
+                return map_status
+            if status == cls.LOGIN_STATUS_DENIED:
+                raise RookClientError("the sign-in was denied; nothing was changed")
+            if status == cls.LOGIN_STATUS_EXPIRED or time.monotonic() >= deadline:
+                raise RookClientError(f"the code {user_code} expired before it was approved; run rook login again")
+            if status != cls.LOGIN_STATUS_PENDING:
+                raise RookClientError(f"roost answered the sign-in with {status!r}")
+
+    @staticmethod
+    def link_of(verify_url: str, user_code: str) -> str:
+        """The address that opens the approval with the code filled in."""
+        separator = "&" if "?" in verify_url else "?"
+        return f"{verify_url}{separator}code={urllib.parse.quote(user_code, safe='-')}"
+
+    @classmethod
+    def write_connect(cls, map_connect: dict[str, object]) -> None:
+        """Replace the connection file, readable by this user alone; rook-link follows it to the new token."""
+        path = RookPaths.connect_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=".connect.", suffix=".json")
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(map_connect, indent=2) + "\n")
+            os.chmod(temporary, cls.LOGIN_FILE_MODE)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    @staticmethod
+    def _read_connect() -> dict[str, object]:
+        try:
+            map_connect = json.loads(RookPaths.connect_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return map_connect if isinstance(map_connect, dict) else {}
+
+    @staticmethod
+    def _positive(value: object, default: int) -> int:
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
+
+    @staticmethod
+    def _follow_connect() -> None:
+        """What `rook connect` does once connected: put in the upload hooks, which go in only for a machine
+        with a roost, and push the sessions already under way."""
+        bin_dir = Path.home() / ".local" / "bin"
+        hooks = bin_dir / "rook-hooks"
+        if hooks.is_file():
+            if subprocess.run([str(hooks), "install"], capture_output=True).returncode != 0:
+                sys.stderr.write("rook login: could not install the upload hooks\n")
+            if shutil.which("codex"):
+                print("codex: run /hooks and trust them again, or codex tabs will not upload.")
+        session = bin_dir / "rook-session"
+        if session.is_file():
+            subprocess.run([str(session), "adopt"])
+
+
 class RookClient:
     """The entry points: the hooks' `event hook`, the background `event flush`, `resource` and `message`."""
 
@@ -3788,6 +3979,7 @@ def main(list_argv: list[str] | None = None) -> int:
     HostCommands.build_parser(commands.add_parser("host"))
     GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's playbook runs"))
     UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook when it is newer"))
+    LoginCommands.build_parser(commands.add_parser("login", help="sign this machine in to roost"))
     args = parser.parse_args(list_argv)
     if args.command == "event":
         if args.event_command == "hook":
@@ -3806,6 +3998,8 @@ def main(list_argv: list[str] | None = None) -> int:
         return RookClient.flush()
     if args.command == "update":
         return UpdateCommands.run(args)
+    if args.command == "login":
+        return LoginCommands.run(args)
     if args.command == "host":
         try:
             return HostCommands.run(args)
@@ -3814,7 +4008,7 @@ def main(list_argv: list[str] | None = None) -> int:
             return 1
     connection = Connection.load()
     if connection is None:
-        sys.stderr.write("rook: not connected; run: rook connect <host> <port> --token <token>\n")
+        sys.stderr.write("rook: not connected; run: rook login\n")
         return 1
     try:
         if args.command == "message":
