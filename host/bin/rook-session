@@ -157,6 +157,7 @@ load_connection() {
   ROOK_TOKEN="$(json_get "$ROOK_CONNECT_FILE" token)"
   ROOK_INSECURE="$(json_bool "$(json_get "$ROOK_CONNECT_FILE" insecure)" 0)"
   ROOK_SEND_EMAIL="$(json_bool "$(json_get "$ROOK_CONNECT_FILE" send_email)" 1)"
+  ROOK_ORG="$(json_get "$ROOK_CONNECT_FILE" org)"
   [ -n "$ROOK_BASE_URL" ] && [ -n "$ROOK_TOKEN" ]
 }
 
@@ -171,6 +172,7 @@ api() {
     -o "$ROOK_RESPONSE" -w '%{http_code}' \
     --max-time "$ROOK_HTTP_TIMEOUT"
   [ "$ROOK_INSECURE" = 1 ] && set -- "$@" -k
+  [ -n "$ROOK_ORG" ] && set -- "$@" -H "X-Roost-Org: $ROOK_ORG"
   if [ -n "$_ab" ]; then
     # A temp file, not a pipe: piping makes curl send a chunked body with
     # no Content-Length, which the server refuses.

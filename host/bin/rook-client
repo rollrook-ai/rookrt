@@ -268,11 +268,14 @@ class Connection:
     """The roost server this machine reports to."""
 
     CONNECTION_TIMEOUT_SECONDS = 30
+    """The header naming the organization a request acts in, for a token that may act in several."""
+    CONNECTION_ORG_HEADER = "X-Roost-Org"
 
-    def __init__(self, base_url: str, token: str, is_insecure: bool) -> None:
+    def __init__(self, base_url: str, token: str, is_insecure: bool, org: str = "") -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.is_insecure = is_insecure
+        self.org = org
 
     @classmethod
     def load(cls) -> "Connection | None":
@@ -295,6 +298,7 @@ class Connection:
             base_url=base_url,
             token=token,
             is_insecure=map_connect.get("insecure") in (True, "true", 1),
+            org=str(map_connect.get("org") or ""),
         )
 
     def request(
@@ -357,11 +361,24 @@ class Connection:
         except (urllib.error.URLError, OSError) as err:
             raise RookClientError(f"cannot reach roost at {self.base_url}: {err}") from err
 
-    def _authorize(self, request: urllib.request.Request) -> None:
-        """Name the caller by the connection's token; a connection made only for roost's open routes, as
-        signing in, has none."""
+    def headers(self) -> dict[str, str]:
+        """The headers that say who calls and in which organization: the token, when the connection has
+        one, which a connection made only for roost's open routes, as signing in, has not; and the
+        organization, when the connection file names one.
+
+        Returns:
+            the headers, by name
+        """
+        map_headers: dict[str, str] = {}
         if self.token:
-            request.add_header("Authorization", f"Bearer {self.token}")
+            map_headers["Authorization"] = f"Bearer {self.token}"
+        if self.org:
+            map_headers[self.CONNECTION_ORG_HEADER] = self.org
+        return map_headers
+
+    def _authorize(self, request: urllib.request.Request) -> None:
+        for header, value in self.headers().items():
+            request.add_header(header, value)
 
     def _context(self) -> ssl.SSLContext | None:
         if not self.is_insecure:

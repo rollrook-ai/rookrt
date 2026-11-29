@@ -722,6 +722,26 @@ class RookLinkTest(QueueAndSendTest):
 
 
 
+class LinkHandshakeTest(RookHomeTest):
+    def open_with(self, map_connect: dict[str, object]) -> dict[str, str]:
+        """The headers rook-link opens its WebSocket with, for a connection file."""
+        (self.home / "config" / "rook" / "connect.json").write_text(json.dumps(map_connect))
+        connection = rook_client.Connection.load()
+        link = rook_link.RookLink(rook_link.DeliveryDesk(RecordingTyper()))
+        with mock.patch.object(connection, "request", return_value={"link_port": 1}):
+            with mock.patch.object(rook_link, "connect") as connect:
+                link._open(connection)
+        return connect.call_args.kwargs["additional_headers"]
+
+    def test_the_link_names_the_connection_files_organization(self) -> None:
+        map_headers = self.open_with({"base_url": "http://roost:8", "token": "rrk_m_x", "org": "o-abcdefghijklmnop"})
+        self.assertEqual(map_headers, {"Authorization": "Bearer rrk_m_x", "X-Roost-Org": "o-abcdefghijklmnop"})
+
+    def test_with_no_organization_the_link_sends_none(self) -> None:
+        map_headers = self.open_with({"base_url": "http://roost:8", "token": "rrk_m_x", "org": ""})
+        self.assertEqual(map_headers, {"Authorization": "Bearer rrk_m_x"})
+
+
 class RunaRtDebugTest(FakeRunaRtTest):
     """runa-gdb's commands reaching the session's runa-rt run, the step it hands over typed into the pane."""
 

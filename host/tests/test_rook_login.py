@@ -219,6 +219,61 @@ class LoginTest(FakeRoostTest):
         )
 
 
+class OrganizationHeaderTest(FakeRoostTest):
+    def connect(self, org: str | None) -> None:
+        map_connect: dict[str, object] = {"base_url": self.roost.url, "token": MACHINE_TOKEN}
+        if org is not None:
+            map_connect["org"] = org
+        self.connect_file.write_text(json.dumps(map_connect))
+
+    def test_rook_client_names_the_connection_files_organization(self) -> None:
+        self.connect(ORG_ID)
+        connection = rook_client.Connection.load()
+        connection.request("GET", "/v1/kinds")
+        [request] = self.roost.list_requests
+        self.assertEqual(request["headers"]["x-roost-org"], ORG_ID)
+        self.assertEqual(request["headers"]["authorization"], f"Bearer {MACHINE_TOKEN}")
+        self.assertEqual(connection.headers()["X-Roost-Org"], ORG_ID)
+
+    def test_with_no_organization_or_an_empty_one_no_header_is_sent(self) -> None:
+        for org in (None, ""):
+            self.roost.list_requests.clear()
+            self.connect(org)
+            rook_client.Connection.load().request("GET", "/v1/kinds")
+            [request] = self.roost.list_requests
+            self.assertNotIn("x-roost-org", request["headers"])
+
+    def test_uploads_and_playbook_reads_name_the_organization(self) -> None:
+        if shutil.which("curl") is None:
+            self.skipTest("needs curl")
+        self.connect(ORG_ID)
+        transcript = self.home / "claude" / "projects" / "-work" / "a07f54b5-e80e-467c-a551-073b8b330911.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({"type": "user", "cwd": str(self.home)}) + "\n")
+        environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
+        with tempfile.TemporaryDirectory() as work:
+            environment["TMPDIR"] = work
+            subprocess.run(
+                [str(HOST_ROOT / "bin" / "rook-session"), "adopt", "--all", "--quiet"],
+                env=environment,
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+            subprocess.run(
+                [str(HOST_ROOT / "bin" / "rook-playbook"), "list"],
+                env=environment,
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+        list_uploads = self.roost.requests_to("/v1/sessions/")
+        self.assertTrue(list_uploads)
+        self.assertTrue(self.roost.requests_to("/v1/playbooks"))
+        for map_request in list_uploads + self.roost.requests_to("/v1/playbooks"):
+            self.assertEqual(map_request["headers"].get("x-roost-org"), ORG_ID, map_request["path"])
+
+
 class SetupLoginTest(unittest.TestCase):
     """setup.sh, run against a fake home with no terminal, as an update or RollRook's install runs it."""
 

@@ -1970,7 +1970,7 @@ class RookLink:
                 context.verify_mode = ssl.CERT_NONE
         return connect(
             f"{'wss' if is_tls else 'ws'}://{parts.hostname}:{link_port}{self.LINK_PATH}",
-            additional_headers={"Authorization": f"Bearer {connection.token}"},
+            additional_headers=connection.headers(),
             ssl=context,
             open_timeout=self.LINK_ANSWER_TIMEOUT_SECONDS,
         )

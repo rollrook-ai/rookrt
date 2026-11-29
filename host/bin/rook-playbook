@@ -170,6 +170,7 @@ load_connection() {
     true|True|1) ROOK_INSECURE=1 ;;
     *)           ROOK_INSECURE=0 ;;
   esac
+  ROOK_ORG="$(json_scalar "$ROOK_CONNECT_FILE" org)"
   [ -n "$ROOK_BASE_URL" ] && [ -n "$ROOK_TOKEN" ]
 }
 
@@ -186,6 +187,7 @@ api_get() {
   set -- -sS -H "Authorization: Bearer $ROOK_TOKEN" \
     -o "$2" -w '%{http_code}' --max-time "$ROOK_HTTP_TIMEOUT" "$ROOK_BASE_URL$1"
   [ "$ROOK_INSECURE" = 1 ] && set -- -k "$@"
+  [ -n "$ROOK_ORG" ] && set -- -H "X-Roost-Org: $ROOK_ORG" "$@"
   ROOK_STATUS="$(curl "$@" 2>>"$ROOK_LOG")" || ROOK_STATUS=0
   [ "$ROOK_STATUS" = 200 ]
 }
