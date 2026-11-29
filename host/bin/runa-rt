@@ -13,6 +13,8 @@ usage() {
   echo "  runa-rt ls                     List all rook sessions"
   echo "  runa-rt kill <name>            Kill a session by name"
   echo "  runa-rt exit                   Kill current session"
+  echo "  runa-rt claude|codex [args]    Start Claude Code or Codex here as one of rook's agents, with"
+  echo "                                rook's hooks; one started as plain claude or codex has none"
   echo ""
   echo "  runa-rt login [--roost <url>] [--name <rook>]"
   echo "                                Sign this machine in to roost (roost.rollrook.com by default)"
@@ -135,6 +137,9 @@ case "$CMD" in
     # Only agents in a session or window rook opened are rook's to report.
     tmux set-option -t "$SESSION_NAME" @rook-session 1
     tmux attach-session -t "$SESSION_NAME"
+    ;;
+  claude|codex)
+    exec "$HOME/.local/bin/rook-client" launch "$CMD" "$@"
     ;;
   connect|disconnect)
     exec "$HOME/.local/bin/rook-session" "$CMD" "$@"

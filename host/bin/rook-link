@@ -613,7 +613,8 @@ class SessionResume:
 
     @classmethod
     def command(cls, agent_pane: "rook_client.AgentPane", prompt: str) -> str:
-        """The shell command that starts a session again as it was, telling it a prompt if any.
+        """The shell command that starts a session again as it was, with rook's hooks, telling it a prompt
+        if any.
 
         Args:
             agent_pane: the session's record
@@ -629,7 +630,8 @@ class SessionResume:
         if list_words is None:
             raise RookLinkError(f"rook does not start {agent_pane.harness} sessions again")
         list_parts = [f"{name}={shlex.quote(folder)}" for name, folder in sorted(agent_pane.map_account_env.items())]
-        list_parts += [*list_words, shlex.quote(agent_pane.session_id)]
+        list_hooks = rook_client.RookHooks.arguments(agent_pane.harness, agent_pane.map_account_env)
+        list_parts += [list_words[0], *map(shlex.quote, list_hooks), *list_words[1:], shlex.quote(agent_pane.session_id)]
         if prompt:
             list_parts += [DeliveryDesk.DESK_END_OF_OPTIONS, shlex.quote(prompt)]
         return " ".join(list_parts)
@@ -1075,7 +1077,6 @@ class DeliveryDesk:
     DESK_AGENT_ASK = "agentAsk"
     DESK_ASKING_REASON = "asking a copy of the agent"
     DESK_COOKBOOK_TOOL = ".local/bin/rook-cookbook"
-    DESK_HOOKS_TOOL = ".local/bin/rook-hooks"
     DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
     """What ends a harness's options, so a first prompt that starts with a dash is read as text."""
     DESK_END_OF_OPTIONS = "--"
@@ -1548,7 +1549,7 @@ class DeliveryDesk:
             return
         folder_assignment = " ".join(f"{name}={shlex.quote(folder)}" for name, folder in map_folder.items())
         model = str(map_options.get("model") or "")
-        list_words = [harness]
+        list_words = [harness, *map(shlex.quote, rook_client.RookHooks.arguments(harness, map_folder))]
         if model:
             list_words += [self.DESK_MODEL_FLAGS[harness], shlex.quote(model)]
         if prompt:
@@ -1568,9 +1569,6 @@ class DeliveryDesk:
             command = f"{folder_assignment} {command}"
         if launch_id and (map_options.get("cookbook") or map_options.get("skills")):
             command = f"{self._install_command(launch_id, harness, map_options)}; {command}"
-        if folder_assignment:
-            hooks = shlex.quote(str(Path.home() / self.DESK_HOOKS_TOOL))
-            command = f"{folder_assignment} {hooks} install >/dev/null 2>&1; {command}"
         FolderTrust.grant(harness, cwd, CodeAgentAccounts.own_or_folder(harness, account))
         if harness == CodeAgentAccounts.ACCOUNTS_CLAUDE:
             claude_home = Path(map_folder.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())

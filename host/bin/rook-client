@@ -285,6 +285,229 @@ class RookConfig:
         return map_config if isinstance(map_config, dict) else {}
 
 
+class RookHooks:
+    """The hooks rook gives the code agents it starts, and no other: kept in files of rook's own, which
+    `rook-hooks install` writes, and handed to each agent as rook starts it. Claude Code takes its file as
+    `--settings`; Codex takes each event's hooks as an override of its configuration (`-c hooks.<event>=`),
+    which it trusts once its account's `config.toml` holds each hook's hash under `hooks.state`, as Codex's
+    `/hooks` writes it when the user trusts one. A Claude Code or Codex the user starts by hand has none of
+    them."""
+
+    HOOKS_CLAUDE_FILE = "claude-settings.json"
+    HOOKS_CODEX_FILE = "codex-hooks.json"
+    HOOKS_TOOL = ".local/bin/rook-hooks"
+    HOOKS_TOOL_TIMEOUT_SECONDS = 30
+    HOOKS_CLAUDE_FLAG = "--settings"
+    HOOKS_CODEX_FLAG = "-c"
+    """Where Codex says hooks given as `-c` come from, the start of each one's key under `hooks.state`."""
+    HOOKS_CODEX_FLAGS_SOURCE = "/<session-flags>/config.toml"
+    HOOKS_CODEX_CONFIG = "config.toml"
+    HOOKS_CODEX_HOME = ".codex"
+    """How long Codex lets a command hook run when it names no timeout: SessionEnd's is short, so that
+    closing Codex does not wait on it."""
+    HOOKS_CODEX_TIMEOUT_SECONDS = 600
+    HOOKS_CODEX_SESSION_END_TIMEOUT_SECONDS = 1
+    HOOKS_CODEX_SESSION_END = "SessionEnd"
+
+    @classmethod
+    def claude_file(cls) -> Path:
+        """Claude Code's settings file of rook's hooks."""
+        return RookPaths.config_dir() / cls.HOOKS_CLAUDE_FILE
+
+    @classmethod
+    def codex_file(cls) -> Path:
+        """Codex's file of rook's hooks, in the shape of its `hooks.json`."""
+        return RookPaths.config_dir() / cls.HOOKS_CODEX_FILE
+
+    @classmethod
+    def arguments(cls, harness: str, map_account_env: dict[str, str] | None = None) -> list[str]:
+        """The options that give a harness rook starts rook's hooks, writing the files first when they are
+        missing.
+
+        Args:
+            harness: `claude` or `codex`
+            map_account_env: the account folder it starts with, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`;
+                none for the one this process names, else the harness's own
+
+        Returns:
+            the options, to come right after the harness's name, before any subcommand of its own; empty
+            for another harness, or when rook has no hooks for it
+        """
+        cls.ensure()
+        if harness == "claude":
+            path = cls.claude_file()
+            return [cls.HOOKS_CLAUDE_FLAG, str(path)] if path.is_file() else []
+        if harness == "codex":
+            folder = (map_account_env or {}).get("CODEX_HOME") or os.environ.get("CODEX_HOME")
+            codex_home = Path(os.path.expanduser(folder)) if folder else Path.home() / cls.HOOKS_CODEX_HOME
+            return cls.codex_arguments(codex_home)
+        return []
+
+    @classmethod
+    def ensure(cls) -> None:
+        """Write rook's hook files when either is missing, as an install from before rook kept them did not."""
+        if cls.claude_file().is_file() and cls.codex_file().is_file():
+            return
+        tool = Path.home() / cls.HOOKS_TOOL
+        if not tool.is_file():
+            return
+        try:
+            subprocess.run(
+                [str(tool), "install"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=cls.HOOKS_TOOL_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+
+    @classmethod
+    def codex_arguments(cls, codex_home: Path) -> list[str]:
+        """The `-c` options that give Codex rook's hooks, each event's in one, trusted in the account's
+        configuration first.
+
+        Args:
+            codex_home: the account's folder, which Codex reads its trusted hooks from
+
+        Returns:
+            the options; empty when rook has no hooks for Codex
+        """
+        try:
+            map_file = json.loads(cls.codex_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        map_events = map_file.get("hooks") if isinstance(map_file, dict) else None
+        if not isinstance(map_events, dict):
+            return []
+        list_arguments: list[str] = []
+        map_trusted: dict[str, str] = {}
+        for event, list_groups in map_events.items():
+            if not isinstance(list_groups, list) or not list_groups:
+                continue
+            list_arguments += [cls.HOOKS_CODEX_FLAG, f"hooks.{event}={cls._toml_inline(list_groups)}"]
+            for group_index, map_group in enumerate(list_groups):
+                for handler_index, map_handler in enumerate(map_group.get("hooks") or []):
+                    key = f"{cls.HOOKS_CODEX_FLAGS_SOURCE}:{cls.codex_event_label(event)}:{group_index}:{handler_index}"
+                    map_trusted[key] = cls.codex_hash(event, map_group.get("matcher"), map_handler)
+        cls.trust_codex(codex_home / cls.HOOKS_CODEX_CONFIG, map_trusted)
+        return list_arguments
+
+    @staticmethod
+    def codex_event_label(event: str) -> str:
+        """An event as Codex names it in a hook's key: `SessionStart` as `session_start`."""
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+
+    @classmethod
+    def codex_hash(cls, event: str, matcher: object, map_handler: dict[str, object]) -> str:
+        """The hash Codex keeps for a command hook it trusts: of the hook as it reads it, its timeout filled
+        in, with its event and matcher, as sorted compact JSON.
+
+        Args:
+            event: the hook's event, as `SessionStart`
+            matcher: the group's matcher, or None
+            map_handler: the hook, as in a `hooks.json`
+
+        Returns:
+            the hash, as `sha256:<hex>`
+        """
+        default_timeout = (
+            cls.HOOKS_CODEX_SESSION_END_TIMEOUT_SECONDS
+            if event == cls.HOOKS_CODEX_SESSION_END
+            else cls.HOOKS_CODEX_TIMEOUT_SECONDS
+        )
+        map_normalized = {key: value for key, value in map_handler.items() if value is not None}
+        map_normalized["async"] = bool(map_handler.get("async"))
+        map_normalized["timeout"] = map_handler.get("timeout") or default_timeout
+        map_identity: dict[str, object] = {"event_name": cls.codex_event_label(event), "hooks": [map_normalized]}
+        if isinstance(matcher, str):
+            map_identity["matcher"] = matcher
+        serialized = json.dumps(map_identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return "sha256:" + hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def trust_codex(cls, config: Path, map_trusted: dict[str, str]) -> None:
+        """Mark hooks trusted in a Codex configuration, as `/hooks` does: each key's `trusted_hash` under
+        `hooks.state`, added or brought up to date, leaving the rest of the file as it is.
+
+        Args:
+            config: the account's `config.toml`
+            map_trusted: each hook's key and hash
+        """
+        try:
+            text = config.read_text(encoding="utf-8") if config.exists() else ""
+        except OSError:
+            return
+        list_lines = text.splitlines()
+        is_changed = False
+        for key, trusted_hash in map_trusted.items():
+            header = f"[hooks.state.{json.dumps(key)}]"
+            line = f"trusted_hash = {json.dumps(trusted_hash)}"
+            if header not in list_lines:
+                if list_lines and list_lines[-1].strip():
+                    list_lines.append("")
+                list_lines += [header, line]
+                is_changed = True
+                continue
+            index = list_lines.index(header) + 1
+            while index < len(list_lines) and not list_lines[index].lstrip().startswith("["):
+                if list_lines[index].split("=")[0].strip() == "trusted_hash":
+                    if list_lines[index] != line:
+                        list_lines[index] = line
+                        is_changed = True
+                    break
+                index += 1
+            else:
+                list_lines.insert(list_lines.index(header) + 1, line)
+                is_changed = True
+        if not is_changed:
+            return
+        try:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            mode = config.stat().st_mode & 0o777 if config.exists() else 0o600
+            descriptor, staging = tempfile.mkstemp(dir=str(config.parent), prefix=f".{config.name}.rook-")
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(list_lines) + "\n")
+            os.chmod(staging, mode)
+            os.replace(staging, config)
+        except OSError:
+            return
+
+    @classmethod
+    def _toml_inline(cls, value: object) -> str:
+        """A JSON value as a TOML inline value, as `-c` reads one."""
+        if isinstance(value, dict):
+            return "{" + ",".join(f"{json.dumps(key)}={cls._toml_inline(item)}" for key, item in value.items()) + "}"
+        if isinstance(value, list):
+            return "[" + ",".join(cls._toml_inline(item) for item in value) + "]"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return json.dumps(value)
+
+    @classmethod
+    def launch(cls, harness: str, list_args: list[str]) -> int:
+        """Start a harness here, in this process's place, as an agent of rook's with rook's hooks: what
+        `runa-rt claude` and `runa-rt codex` do.
+
+        Args:
+            harness: `claude` or `codex`
+            list_args: its own arguments, after rook's
+
+        Returns:
+            1 when it cannot start; otherwise it does not return
+        """
+        executable = shutil.which(harness)
+        if executable is None:
+            sys.stderr.write(f"rook: {harness} is not installed\n")
+            return 1
+        os.environ[RookConfig.CONFIG_SESSION_ENV] = "1"
+        try:
+            os.execv(executable, [executable, *cls.arguments(harness), *list_args])
+        except OSError as err:
+            sys.stderr.write(f"rook: could not start {harness}: {err}\n")
+        return 1
+
+
 class Connection:
     """The roost server this machine reports to."""
 
@@ -3669,15 +3892,13 @@ class LoginCommands:
 
     @staticmethod
     def _follow_connect() -> None:
-        """What `rook connect` does once connected: put in the upload hooks, which go in only for a machine
-        with a roost, and push the sessions already under way."""
+        """What `rook connect` does once connected: add the upload hooks to rook's hook files, which hold them
+        only for a machine with a roost, and push the sessions already under way."""
         bin_dir = Path.home() / ".local" / "bin"
         hooks = bin_dir / "rook-hooks"
         if hooks.is_file():
             if subprocess.run([str(hooks), "install"], capture_output=True).returncode != 0:
                 sys.stderr.write("rook login: could not install the upload hooks\n")
-            if shutil.which("codex"):
-                print("codex: run /hooks and trust them again, or codex tabs will not upload.")
         session = bin_dir / "rook-session"
         if session.is_file():
             subprocess.run([str(session), "adopt"])
@@ -4032,6 +4253,9 @@ def main(list_argv: list[str] | None = None) -> int:
     GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's cookbook runs"))
     UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook when it is newer"))
     LoginCommands.build_parser(commands.add_parser("login", help="sign this machine in to roost"))
+    launch_parser = commands.add_parser("launch", help="start Claude Code or Codex here with rook's hooks")
+    launch_parser.add_argument("harness", choices=("claude", "codex"))
+    launch_parser.add_argument("harness_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(list_argv)
     if args.command == "event":
         if args.event_command == "hook":
@@ -4052,6 +4276,8 @@ def main(list_argv: list[str] | None = None) -> int:
         return UpdateCommands.run(args)
     if args.command == "login":
         return LoginCommands.run(args)
+    if args.command == "launch":
+        return RookHooks.launch(args.harness, args.harness_args)
     if args.command == "host":
         try:
             return HostCommands.run(args)

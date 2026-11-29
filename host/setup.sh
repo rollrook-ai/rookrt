@@ -670,18 +670,16 @@ info "Agents here go by $ROOK_NAME/<tab>"
 echo ""
 echo "── code-agent hooks ──────────────────────────────"
 
-ROOK_CODEX_NEEDS_TRUST=0
-while IFS=: read -r ROOK_HOOK_AGENT ROOK_HOOK_RESULT; do
-  ROOK_HOOK_RESULT="${ROOK_HOOK_RESULT# }"
-  case "$ROOK_HOOK_AGENT:$ROOK_HOOK_RESULT" in
-    claude:merged) info "Merged Claude Code hooks into ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" ;;
-    codex:merged)  info "Merged Codex hooks into ${CODEX_HOME:-$HOME/.codex}/hooks.json"
-                   ROOK_CODEX_NEEDS_TRUST=1 ;;
-    codex:absent)  ;;
-    *:no-json-tool)
-      warn "Neither jq nor python3 found; skipped $ROOK_HOOK_AGENT hook setup." ;;
-    *:failed)
-      err "Could not merge $ROOK_HOOK_AGENT hooks — its config is not valid JSON. Left it untouched." ;;
+# rook keeps the hooks it gives the agents it starts in files of its own,
+# handed to each agent as rook starts it; an agent started by hand gets
+# none. An older rook merged them into the agents' own config, so every
+# agent the user started anywhere ran them: rook-hooks takes them back out,
+# keeping a copy of each file it changes.
+while read -r ROOK_HOOK_RESULT ROOK_HOOK_FILE ROOK_HOOK_BACKUP; do
+  case "$ROOK_HOOK_RESULT" in
+    written) info "Wrote rook's code-agent hooks to $ROOK_HOOK_FILE" ;;
+    cleaned) info "Removed rook's hooks from $ROOK_HOOK_FILE (the old file is at $ROOK_HOOK_BACKUP)" ;;
+    failed)  err "Could not update $ROOK_HOOK_FILE — it is not valid JSON, or not writable. Left it untouched." ;;
   esac
 done <<EOF
 $("$HOME/.local/bin/rook-hooks" install)
@@ -838,8 +836,10 @@ echo "── reload ────────────────────
 # holds an indirection (`#{E:@rook-row-...}`) rather than the template
 # itself, so live sessions pick up new row rendering for free.
 #
-# Code-agent hooks need nothing here: both Claude Code and codex re-read
-# their hook config mid-session (codex asks you to re-trust it first).
+# Code-agent hooks need nothing here: an agent reads rook's hook files as
+# rook starts it. One an older rook started reads the agents' own config,
+# which no longer holds them, so its pane's state stays where it last was
+# until it is started again.
 if command -v tmux >/dev/null 2>&1 && tmux list-sessions >/dev/null 2>&1; then
   ROOK_LIVE="$(tmux list-sessions 2>/dev/null | wc -l | tr -d ' ')"
   if tmux source-file "$TMUX_CONF" 2>/dev/null; then
@@ -879,10 +879,8 @@ EOF_WINDOWS
   info "Marked $ROOK_MARKED running rook session(s) and window(s) as rook's"
 fi
 
-# Agents that were already running when this ran have just been given the
-# upload hooks, but nothing would push them until their next turn — and
-# codex will not fire a hook at all until its new config is trusted. Push
-# what is already under way instead of waiting. Nothing happens here if
+# Agents that were already running when this ran may have turns no hook
+# has pushed yet. Push what is already under way instead of waiting. Nothing happens here if
 # this machine was never connected to a session server.
 if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json" ]; then
   nohup "$HOME/.local/bin/rook-session" adopt --quiet >/dev/null 2>&1 &
@@ -926,6 +924,7 @@ echo "    rook attach <name>       Attach to existing session"
 echo "    rook ls                  List all sessions"
 echo "    rook kill <name>         Kill a session"
 echo "    rook exit                Kill current session"
+echo "    rook claude / rook codex Start an agent with rook's hooks"
 echo "    rook login               Sign this machine in to roost"
 echo ""
 echo "  Tabs (Ctrl+t):          Panes (Ctrl+p):"
@@ -942,14 +941,5 @@ echo "  Alt+left/right:   panes first, then along the status bar,"
 echo "                    walking the READY row then the BUSY row."
 echo "  Alt+up/down:      panes only."
 echo ""
-if [ "$ROOK_CODEX_NEEDS_TRUST" -eq 1 ]; then
-  echo ""
-  echo "  ─────────────────────────────────────────────"
-  echo "  ONE MANUAL STEP for codex:"
-  echo "    Codex will not run a newly written hook until you have"
-  echo "    reviewed it. Open codex and run  /hooks  to trust them,"
-  echo "    or the BUSY row will stay empty for codex tabs."
-  echo "  ─────────────────────────────────────────────"
-fi
 echo "══════════════════════════════════════════════════"
 echo ""

@@ -1,31 +1,41 @@
 #!/bin/sh
-# [rook] rook-hooks — own the code-agent hook entries rook installs
-# into Claude Code and codex.
+# [rook] rook-hooks — own the code-agent hooks rook gives the agents it
+# starts, kept in files of rook's own rather than in the agents' config.
 #
-#   rook-hooks install    merge rook's hooks into both agents' config
-#   rook-hooks remove     strip rook's hooks back out
+#   rook-hooks install    write rook's hook files, and strip rook's hooks
+#                         out of every agent config an older rook put them in
+#   rook-hooks remove     strip them out, and delete rook's hook files
 #
-# One line per agent is printed to stdout so a caller can report what
-# happened: "<agent>: merged", "<agent>: absent", "<agent>: failed".
+# Claude Code's hooks go in ~/.config/rook/claude-settings.json, which rook
+# passes to each Claude Code it starts as `claude --settings <file>`; Codex's
+# go in ~/.config/rook/codex-hooks.json, which rook passes to each Codex it
+# starts as `codex -c hooks.<event>=...` (rook-client's RookHooks). A Claude
+# Code or Codex the user starts by hand reads neither.
 #
-# Every rook hook invokes $HOME/.local/bin/rook-<something>, and the
-# merge strips every entry matching that marker before re-adding the
-# current set. That keeps re-runs idempotent and cleans up hooks left
-# behind by older installs (the long-dead rook-music ones among them,
-# and any `rookrt hook` entry, a name the runtime has dropped).
+# One line per file is printed to stdout so a caller can report what
+# happened: "written <file>", "removed <file>", "cleaned <file> <backup>",
+# "failed <file>".
+#
+# Older installs merged the hooks into ~/.claude/settings.json, each
+# ~/.claude-<name>/settings.json and Codex's hooks.json. Every entry there
+# whose command runs one of rook's tools, runa-rt's hook, or vibebox's
+# tools from before rook, is stripped back out, keeping the user's own
+# entries and every other key, after a copy of the file is kept beside it
+# as <file>.rook-backup-<time>.
 
 set -u
 
-ROOK_OWNED_MARKER='rook-(agent|music|session|cookbook|client)|rookrt hook'
-ROOK_CONNECT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json"
-CLAUDE_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
-CODEX_HOOKS="${CODEX_HOME:-$HOME/.codex}/hooks.json"
+ROOK_OWNED_MARKER='\.local/bin/(rook-(agent|music|session|cookbook|playbook|client)|vbox-[a-z-]+|vibebox[a-z-]*)|(rookrt|runa-rt)"? hook (claude|codex)'
+ROOK_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rook"
+ROOK_CONNECT_FILE="$ROOK_CONFIG_DIR/connect.json"
+ROOK_CLAUDE_FILE="$ROOK_CONFIG_DIR/claude-settings.json"
+ROOK_CODEX_FILE="$ROOK_CONFIG_DIR/codex-hooks.json"
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  rook-hooks install    merge rook's code-agent hooks into place
-  rook-hooks remove     strip rook's code-agent hooks back out
+  rook-hooks install    write rook's code-agent hook files, and clean the agents' own config
+  rook-hooks remove     clean the agents' own config, and delete rook's hook files
 EOF
   exit 1
 }
@@ -51,7 +61,7 @@ EOF
 #     against each other is what actually matters.
 #
 # Quoted heredoc on purpose: $HOME and $TMUX_PANE must survive into the
-# settings file and be expanded by the hook's own shell at fire time.
+# hook file and be expanded by the hook's own shell at fire time.
 rook_claude_hooks() {
   cat <<'JSON'
 {
@@ -69,9 +79,8 @@ JSON
 }
 
 # ─── codex ────────────────────────────────────────────────────────────
-# codex has its own hook engine and its hooks.json uses the same shape as
-# Claude's "hooks" key, so the same merge works on both files. The event
-# set differs though:
+# codex has its own hook engine, whose hooks take the same shape as
+# Claude's "hooks" key. The event set differs though:
 #   * PermissionRequest replaces Claude's Notification as the "blocked on
 #     you" signal — it is the event codex fires when a tool call needs a
 #     decision, which is exactly what `wait` means.
@@ -96,8 +105,7 @@ JSON
 
 # ─── session upload ───────────────────────────────────────────────────
 # These only go in once `rook login` or `rook connect` has recorded a server, so an
-# install that never connects to one keeps the agents' config free of
-# upload hooks entirely.
+# install that never connects to one starts its agents with no upload hooks.
 #
 # The chosen events are the turn boundaries, never the tool hooks: a
 # transcript is only worth shipping once a turn has finished writing to
@@ -194,153 +202,144 @@ rook_codex_cookbook_hooks() {
 JSON
 }
 
-# ─── combine two hook sets ────────────────────────────────────────────
-# Both sets are keyed by event, and an event that appears in both keeps
+# ─── combine hook sets ────────────────────────────────────────────────
+# Each set is keyed by event, and an event that appears in several keeps
 # the entries of each, in order.
-rook_json_union() {
-  # rook_json_union <json-a> <json-b>
-  if command -v jq >/dev/null 2>&1; then
-    jq -n --argjson a "$1" --argjson b "$2" '
-      reduce ($b | to_entries)[] as $e ($a; .[$e.key] = ((.[$e.key] // []) + $e.value))
-    ' 2>/dev/null
-    return $?
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -I -c '
+rook_hook_file() {
+  # rook_hook_file <json-set>... — print {"hooks": <the sets combined>}
+  python3 -I -c '
 import json, sys
-map_merged = json.loads(sys.argv[1])
-for event, list_groups in json.loads(sys.argv[2]).items():
-    map_merged[event] = map_merged.get(event, []) + list_groups
-sys.stdout.write(json.dumps(map_merged))
-' "$1" "$2" 2>/dev/null
-    return $?
-  fi
-  return 2
+map_merged = {}
+for text in sys.argv[1:]:
+    for event, list_groups in json.loads(text).items():
+        map_merged[event] = map_merged.get(event, []) + list_groups
+sys.stdout.write(json.dumps({"hooks": map_merged}, indent=2))
+' "$@"
 }
 
 rook_hook_set() {
-  # rook_hook_set <claude|codex> — the hooks rook should own right now
-  case "$1" in
-    claude)
-      _bar="$(rook_claude_hooks)"
-      _up="$(rook_claude_upload_hooks)"
-      _pb="$(rook_claude_cookbook_hooks)"
-      _ev="$(rook_claude_event_hooks)"
-      ;;
-    codex)
-      _bar="$(rook_codex_hooks)"
-      _up="$(rook_codex_upload_hooks)"
-      _pb="$(rook_codex_cookbook_hooks)"
-      _ev="$(rook_codex_event_hooks)"
-      ;;
-    *) return 1 ;;
-  esac
+  # rook_hook_set <claude|codex> — the hook file rook gives that agent right now
   if [ -f "$ROOK_CONNECT_FILE" ]; then
-    _merged="$(rook_json_union "$_bar" "$_up")" || return 1
-    _merged="$(rook_json_union "$_merged" "$_pb")" || return 1
-    rook_json_union "$_merged" "$_ev" && return 0
-    return 1
+    rook_hook_file "$("rook_$1_hooks")" "$("rook_$1_upload_hooks")" "$("rook_$1_cookbook_hooks")" "$("rook_$1_event_hooks")"
+  else
+    rook_hook_file "$("rook_$1_hooks")"
   fi
-  printf '%s' "$_bar"
 }
 
-# ─── merge ────────────────────────────────────────────────────────────
-# No backup copy is kept. The merge is already all-or-nothing: it is
-# built in a temp file and only swapped in once it has been produced
-# cleanly and is non-empty, so a failed or malformed merge leaves the
-# original in place untouched rather than needing to be restored.
-rook_merge_hooks() {
-  # rook_merge_hooks <file> <json-to-add>
-  _file="$1"
-  _add="$2"
-  mkdir -p "$(dirname "$_file")" || return 3
-  [ -f "$_file" ] || printf '{}\n' > "$_file"
-  _tmp="$(mktemp)" || return 3
+rook_write_set() {
+  # rook_write_set <claude|codex> <file> — replace the file whole, readable by this user alone
+  if ! _content="$(rook_hook_set "$1")" || [ -z "$_content" ] || ! mkdir -p "$(dirname "$2")"; then
+    printf 'failed %s\n' "$2"
+    return
+  fi
+  if _tmp="$(mktemp "$(dirname "$2")/.rook-hooks.XXXXXX")"; then
+    if printf '%s\n' "$_content" > "$_tmp" && chmod 600 "$_tmp" && mv "$_tmp" "$2"; then
+      printf 'written %s\n' "$2"
+      return
+    fi
+    rm -f "$_tmp"
+  fi
+  printf 'failed %s\n' "$2"
+}
 
-  if command -v jq >/dev/null 2>&1; then
-    jq --arg marker "$ROOK_OWNED_MARKER" --argjson add "$_add" '
-      def strip:
-        with_entries(
-          .value |= ( map(.hooks |= map(select((.command // "") | test($marker) | not)))
-                    | map(select((.hooks | length) > 0)) )
-        )
-        | with_entries(select((.value | length) > 0));
-      .hooks = ((.hooks // {}) | strip)
-      | reduce ($add | to_entries)[] as $e (.; .hooks[$e.key] = ((.hooks[$e.key] // []) + $e.value))
-    ' "$_file" > "$_tmp" 2>/dev/null
-    _rc=$?
-  elif command -v python3 >/dev/null 2>&1; then
-    ROOK_OWNED_MARKER="$ROOK_OWNED_MARKER" python3 - "$_file" "$_add" "$_tmp" <<'PY'
-import json, os, re, sys
-src, add, dest = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
-with open(src) as f:
-    doc = json.load(f)
+# ─── clean the agents' own config ─────────────────────────────────────
+# Every config an older rook merged its hooks into: Claude Code's own and
+# each account folder's settings.json, Codex's own and each account
+# folder's hooks.json. A file whose hooks change is backed up first; one
+# holding nothing of rook's is left as it is, so a re-run changes nothing.
+# A Codex hooks.json left with nothing in it at all is removed, as rook
+# wrote it.
+rook_clean() {
+  set -- "claude:${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "claude:$HOME/.claude"
+  for _folder in "$HOME"/.claude-*; do
+    [ -d "$_folder" ] && set -- "$@" "claude:$_folder"
+  done
+  set -- "$@" "codex:${CODEX_HOME:-$HOME/.codex}" "codex:$HOME/.codex"
+  for _folder in "$HOME"/.codex-*; do
+    [ -d "$_folder" ] && set -- "$@" "codex:$_folder"
+  done
+  ROOK_OWNED_MARKER="$ROOK_OWNED_MARKER" python3 -I - "$@" <<'PY'
+import json, os, re, shutil, sys, tempfile, time
 owned = re.compile(os.environ["ROOK_OWNED_MARKER"])
-kept = {}
-for event, groups in (doc.get("hooks") or {}).items():
-    survivors = []
-    for group in groups:
-        handlers = [h for h in group.get("hooks", []) if not owned.search(h.get("command", ""))]
-        if handlers:
-            group = dict(group, hooks=handlers)
-            survivors.append(group)
-    if survivors:
-        kept[event] = survivors
-for event, groups in add.items():
-    kept[event] = kept.get(event, []) + groups
-doc["hooks"] = kept
-with open(dest, "w") as f:
-    json.dump(doc, f, indent=2)
-    f.write("\n")
+stamp = time.strftime("%Y%m%d-%H%M%S")
+set_seen = set()
+for spec in sys.argv[1:]:
+    harness, _, folder = spec.partition(":")
+    path = os.path.join(folder, "settings.json" if harness == "claude" else "hooks.json")
+    real = os.path.realpath(path)
+    if real in set_seen or not os.path.isfile(path):
+        continue
+    set_seen.add(real)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, ValueError):
+        print(f"failed {path}")
+        continue
+    if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
+        continue
+    map_kept = {}
+    for event, list_groups in doc["hooks"].items():
+        if not isinstance(list_groups, list):
+            map_kept[event] = list_groups
+            continue
+        list_survivors = []
+        is_event_changed = False
+        for group in list_groups:
+            list_handlers = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(list_handlers, list):
+                list_survivors.append(group)
+                continue
+            list_left = [
+                handler
+                for handler in list_handlers
+                if not (isinstance(handler, dict) and owned.search(str(handler.get("command") or "")))
+            ]
+            if len(list_left) == len(list_handlers):
+                list_survivors.append(group)
+                continue
+            is_event_changed = True
+            if list_left:
+                list_survivors.append(dict(group, hooks=list_left))
+        if list_survivors or not is_event_changed:
+            map_kept[event] = list_survivors
+    if map_kept == doc["hooks"]:
+        continue
+    if map_kept:
+        doc["hooks"] = map_kept
+    else:
+        del doc["hooks"]
+    backup = f"{path}.rook-backup-{stamp}"
+    try:
+        shutil.copy2(path, backup)
+        if harness == "codex" and not doc:
+            os.unlink(path)
+        else:
+            descriptor, staging = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".rook-hooks.")
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+            os.chmod(staging, os.stat(path).st_mode & 0o777)
+            os.replace(staging, path)
+    except OSError:
+        print(f"failed {path}")
+        continue
+    print(f"cleaned {path} {backup}")
 PY
-    _rc=$?
-  else
-    rm -f "$_tmp"
-    return 2
-  fi
-
-  if [ "$_rc" -ne 0 ] || [ ! -s "$_tmp" ]; then
-    rm -f "$_tmp"
-    return 1
-  fi
-  # mktemp is 0600; settings.json holds credentials-adjacent config, so
-  # keep it that way rather than inheriting the umask.
-  chmod 600 "$_tmp" 2>/dev/null || true
-  mv "$_tmp" "$_file"
-  return 0
-}
-
-rook_apply() {
-  # rook_apply <label> <file> <json-to-add>
-  _label="$1"
-  if rook_merge_hooks "$2" "$3"; then
-    printf '%s: merged\n' "$_label"
-  else
-    case $? in
-      2) printf '%s: no-json-tool\n' "$_label" ;;
-      *) printf '%s: failed\n' "$_label" ;;
-    esac
-  fi
 }
 
 cmd_install() {
-  rook_apply claude "$CLAUDE_SETTINGS" "$(rook_hook_set claude)"
-  # Only wire up codex if it is actually installed, rather than creating
-  # config for a tool that isn't there.
-  if command -v codex >/dev/null 2>&1; then
-    rook_apply codex "$CODEX_HOOKS" "$(rook_hook_set codex)"
-  else
-    printf 'codex: absent\n'
-  fi
+  rook_write_set claude "$ROOK_CLAUDE_FILE"
+  rook_write_set codex "$ROOK_CODEX_FILE"
+  rook_clean
 }
 
 cmd_remove() {
-  rook_apply claude "$CLAUDE_SETTINGS" '{}'
-  if [ -f "$CODEX_HOOKS" ]; then
-    rook_apply codex "$CODEX_HOOKS" '{}'
-  else
-    printf 'codex: absent\n'
-  fi
+  rook_clean
+  for _file in "$ROOK_CLAUDE_FILE" "$ROOK_CODEX_FILE"; do
+    if [ -f "$_file" ] && rm -f "$_file"; then
+      printf 'removed %s\n' "$_file"
+    fi
+  done
 }
 
 [ $# -ge 1 ] || usage

@@ -101,6 +101,14 @@ class AgentInPaneTest(RookHomeTest):
             "options": options or {},
         }
 
+    def install_hooks(self) -> None:
+        """Put rook-hooks where rook-link runs it, and write rook's hook files as for a connected machine."""
+        tool = self.home / ".local" / "bin" / "rook-hooks"
+        tool.parent.mkdir(parents=True)
+        shutil.copy(HOST_ROOT / "bin" / "rook-hooks", tool)
+        (self.home / "config" / "rook" / "connect.json").write_text(json.dumps({"base_url": "http://127.0.0.1:9", "token": "t"}))
+        subprocess.run([str(tool), "install"], check=True, capture_output=True)
+
     def outcome(self, delivery_id: str) -> dict[str, object]:
         return {report["id"]: report for report in self.desk.unreported()}[delivery_id]
 
@@ -363,16 +371,41 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.process(accepts_prompts=True)
         codex_home = os.path.expanduser("~/.codex-team")
         config_dir = os.path.expanduser("~/.claude-work")
-        hooks = str(Path.home() / ".local/bin/rook-hooks")
         self.assertEqual(self.typer.list_opened, [
-            (directory, f"CLAUDE_CONFIG_DIR={config_dir} {hooks} install >/dev/null 2>&1; CLAUDE_CONFIG_DIR={config_dir} claude --model opus -- hi"),
+            (directory, f"CLAUDE_CONFIG_DIR={config_dir} claude --model opus -- hi"),
             (directory, "codex -m gpt-5.5"),
-            (directory, f"CODEX_HOME={codex_home} {hooks} install >/dev/null 2>&1; CODEX_HOME={codex_home} codex"),
+            (directory, f"CODEX_HOME={codex_home} codex"),
         ])
         self.assertEqual(self.outcome("d-4444")["status"], "failed")
         self.assertIn(f'[projects."{directory}"]', (Path(codex_home) / "config.toml").read_text())
         map_state = json.loads((Path(config_dir) / ".claude.json").read_text())
         self.assertIs(map_state["projects"][directory]["hasTrustDialogAccepted"], True)
+
+    def test_a_new_session_starts_with_rooks_hooks_given_on_its_command_line(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.install_hooks()
+        self.desk.accept(self.delivery("d-1", "hi", kind="spawn", options={"cwd": directory, "harness": "claude", "account": "~/.claude-work"}))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "codex", "account": "~/.codex-team"}))
+        self.desk.process(accepts_prompts=True)
+        [(_, claude_command), (_, codex_command)] = self.typer.list_opened
+        settings = self.home / "config" / "rook" / "claude-settings.json"
+        self.assertEqual(
+            shlex.split(claude_command),
+            [f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'}", "claude", "--settings", str(settings), "--", "hi"],
+        )
+        list_words = shlex.split(codex_command)
+        self.assertEqual(list_words[:2], [f"CODEX_HOME={self.home / '.codex-team'}", "codex"])
+        list_overrides = list_words[3::2]
+        self.assertEqual(set(list_words[2::2]), {"-c"})
+        map_codex = json.loads((self.home / "config" / "rook" / "codex-hooks.json").read_text())["hooks"]
+        self.assertEqual([override.split("=", 1)[0] for override in list_overrides], [f"hooks.{event}" for event in map_codex])
+        self.assertIn('"$HOME/.local/bin/rook-agent set \\"$TMUX_PANE\\" idle"', list_overrides[0])
+        config = (self.home / ".codex-team" / "config.toml").read_text()
+        self.assertIn('[hooks.state."/<session-flags>/config.toml:session_start:0:0"]', config)
+        self.assertEqual(config.count("trusted_hash"), sum(len(group["hooks"]) for groups in map_codex.values() for group in groups))
+        self.assertFalse((self.home / ".claude-work" / "settings.json").exists())
+        self.assertFalse((self.home / ".codex-team" / "hooks.json").exists())
 
     def test_a_new_session_naming_no_account_starts_as_the_default(self) -> None:
         directory = tempfile.mkdtemp()
@@ -382,9 +415,8 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "claude", "account": "~/.claude"}))
         self.desk.process(accepts_prompts=True)
         codex_home = os.path.expanduser("~/.codex-team")
-        hooks = str(Path.home() / ".local/bin/rook-hooks")
         self.assertEqual(self.typer.list_opened, [
-            (directory, f"CODEX_HOME={codex_home} {hooks} install >/dev/null 2>&1; CODEX_HOME={codex_home} codex"),
+            (directory, f"CODEX_HOME={codex_home} codex"),
             (directory, "claude"),
         ])
 
@@ -547,6 +579,31 @@ class SessionResumeTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-22", "", kind="resume"))
         self.desk.process(accepts_prompts=True)
         self.assertIn("still runs", self.outcome("d-22")["reason"])
+
+
+    def test_a_session_starts_again_with_rooks_hooks(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.install_hooks()
+        self.record_session(SESSION, None, directory)
+        command = rook_link.SessionResume.command(rook_client.AgentPane.of(SESSION), "")
+        settings = self.home / "config" / "rook" / "claude-settings.json"
+        self.assertEqual(
+            shlex.split(command),
+            [f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'}", "claude", "--settings", str(settings), "--resume", SESSION],
+        )
+        rook_client.AgentPane(
+            session_id="codex-one",
+            harness="codex",
+            tmux_socket=TMUX_SOCKET,
+            pane="%3",
+            cwd=directory,
+            map_account_env={"CODEX_HOME": str(self.home / ".codex-team")},
+        ).save()
+        list_words = shlex.split(rook_link.SessionResume.command(rook_client.AgentPane.of("codex-one"), ""))
+        self.assertEqual(list_words[:3], [f"CODEX_HOME={self.home / '.codex-team'}", "codex", "-c"])
+        self.assertEqual(list_words[-2:], ["resume", "codex-one"])
+        self.assertIn("trusted_hash", (self.home / ".codex-team" / "config.toml").read_text())
 
 
 class ClaudePromptsTest(AgentInPaneTest):
