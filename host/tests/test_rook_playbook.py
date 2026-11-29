@@ -54,7 +54,7 @@ class PlaybookPaneTest(RookHomeTest):
     def setUp(self) -> None:
         super().setUp()
         server = test_rook_client.QueueAndSendTest.start_server(self)
-        server.catalog.create("playbook", {"id": "review", "name": "Review", "prompt": "Check every diff twice.", "skills": []})
+        server.default_space().catalog.create("playbook", {"id": "review", "name": "Review", "prompt": "Check every diff twice.", "skills": []})
         test_rook_client.QueueAndSendTest.connect(self, server.server_address[1])
         self.socket_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="rk"))
         self.addCleanup(shutil.rmtree, self.socket_dir, True)

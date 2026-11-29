@@ -258,7 +258,7 @@ class QueueAndSendTest(RookHomeTest):
             tls_key=None,
         )
         server = RoostServer(config=config, store=SessionStore(root))
-        self.addCleanup(server.resources.database.close)
+        self.addCleanup(server.database.close)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 5)
@@ -311,7 +311,7 @@ class QueueAndSendTest(RookHomeTest):
         self.hook(self.payload("SessionStart", cwd=str(self.home)))
         self.assertTrue(self.spawned)
         self.assertEqual(rook_client.RookClient.flush(), 0)
-        agent = server.resources.get(ResourceRef("agent", SESSION))
+        agent = server.default_space().resources.get(ResourceRef("agent", SESSION))
         self.assertEqual(agent.name, "studio")
         self.assertEqual(self.queued(), [])
 
@@ -323,7 +323,7 @@ class QueueAndSendTest(RookHomeTest):
         server = self.start_server()
         self.connect(server.bound_port())
         self.assertEqual(rook_client.RookClient.flush(), 0)
-        agent = server.resources.get(ResourceRef("agent", SESSION))
+        agent = server.default_space().resources.get(ResourceRef("agent", SESSION))
         self.assertEqual(agent.map_attributes["state"], "thinking")
 
 
@@ -362,12 +362,12 @@ class SessionUploadTest(QueueAndSendTest):
         path_transcript.write_text("\n".join(list_lines) + "\n")
         self.assertGreater(path_transcript.stat().st_size, 2 * 1024 * 1024)
         self.upload(path_transcript)
-        chunk = server.store.read_transcript(session_id=SESSION, offset=0, limit=None)
+        chunk = server.default_space().store.read_transcript(session_id=SESSION, offset=0, limit=None)
         self.assertEqual(chunk.data, path_transcript.read_bytes())
         with path_transcript.open("a") as handle:
             handle.write(json.dumps({"type": "assistant", "text": "more"}) + "\n")
         self.upload(path_transcript)
-        chunk = server.store.read_transcript(session_id=SESSION, offset=0, limit=None)
+        chunk = server.default_space().store.read_transcript(session_id=SESSION, offset=0, limit=None)
         self.assertEqual(chunk.data, path_transcript.read_bytes())
 
 
@@ -380,7 +380,7 @@ class AgentCommandsTest(QueueAndSendTest):
         self.connect(self.server.bound_port())
 
     def report(self, list_events: list[dict[str, object]]) -> None:
-        self.server.events.record(list_events)
+        self.server.default_space().events.record(list_events)
 
     def run_client(self, list_argv: list[str]) -> str:
         stdout = io.StringIO()
@@ -409,7 +409,7 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertTrue(list_rows[1]["rook_online"])
         list_all = json.loads(self.run_client(["agent", "status", "--all", "--json"]))
         self.assertIn("gone", [row["id"] for row in list_all])
-        self.server.roster.dismiss("busy", True)
+        self.server.default_space().roster.dismiss("busy", True)
         self.assertEqual([row["id"] for row in json.loads(self.run_client(["agent", "status", "--json"]))], ["asking"])
         map_all = {row["id"]: row for row in json.loads(self.run_client(["agent", "status", "--all", "--json"]))}
         self.assertEqual(map_all["busy"]["state"], "dismissed")
@@ -420,9 +420,9 @@ class AgentCommandsTest(QueueAndSendTest):
 
         def answer_as_the_rook() -> None:
             for _ in range(100):
-                list_open = self.server.deliveries.open_for_rook("studio")
+                list_open = self.server.default_space().deliveries.open_for_rook("studio")
                 if list_open:
-                    self.server.deliveries.report("studio", list_open[0].id, "delivered", "ran inspect", None, {"state": {
+                    self.server.default_space().deliveries.report("studio", list_open[0].id, "delivered", "ran inspect", None, {"state": {
                         "playbook": "pb",
                         "mode": "debug",
                         "status": "paused",
@@ -445,12 +445,12 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertIn("answered: Ready? -> true because tests pass", output)
 
     def test_tail_reads_only_the_end_of_a_long_transcript(self) -> None:
-        self.server.store.begin(SessionMeta.from_request(session_id="agent-helper", map_body={"agent": "claude"}))
+        self.server.default_space().store.begin(SessionMeta.from_request(session_id="agent-helper", map_body={"agent": "claude"}))
         list_lines = [
             json.dumps({"type": "user", "message": {"role": "user", "content": f"step {index}"}})
             for index in range(5000)
         ]
-        self.server.store.append("agent-helper", 0, ("\n".join(list_lines) + "\n").encode(), do_reset=False)
+        self.server.default_space().store.append("agent-helper", 0, ("\n".join(list_lines) + "\n").encode(), do_reset=False)
         with mock.patch.object(rook_client.AgentCommands, "AGENT_TAIL_BYTES", 2000):
             output = self.run_client(["agent", "tail", "busy~helper", "--steps", "3"])
         self.assertEqual(output.splitlines(), ["[user] step 4997", "[user] step 4998", "[user] step 4999"])
@@ -463,7 +463,7 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertEqual(proposal["agent_title"], "Payments")
         self.assertEqual(proposal["text"], "run the tests")
         self.assertTrue(proposal["id"].startswith("p-"))
-        self.assertEqual(self.server.deliveries.list_recent(agent_id="busy", limit=10), [])
+        self.assertEqual(self.server.default_space().deliveries.list_recent(agent_id="busy", limit=10), [])
 
     def test_an_approval_is_proposed_only_while_the_agent_waits_on_one(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00")
@@ -490,7 +490,7 @@ class AgentCommandsTest(QueueAndSendTest):
 
     def test_a_new_session_is_proposed_with_values_for_its_playbooks_start_task(self) -> None:
         self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
-        self.server.catalog.create("playbook", {"id": "release", "name": "Release"})
+        self.server.default_space().catalog.create("playbook", {"id": "release", "name": "Release"})
         output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src", "--playbook", "release", "--arg", "version=2.4"])
         proposal = json.loads(output.splitlines()[0])["proposal"]
         self.assertEqual(proposal["args"], {"version": "2.4"})
@@ -520,18 +520,18 @@ class AgentCommandsTest(QueueAndSendTest):
         with mock.patch.object(sys, "stderr", stderr):
             self.assertEqual(rook_client.main(["propose", "playbook", "busy", "review"]), 1)
         self.assertIn("no such playbook", stderr.getvalue())
-        self.server.catalog.create("playbook", {"id": "review", "name": "Review", "skills": []})
+        self.server.default_space().catalog.create("playbook", {"id": "review", "name": "Review", "skills": []})
         output = self.run_client(["propose", "playbook", "busy", "review", "review", "the", "diff"])
         proposal = json.loads(output.splitlines()[0])["proposal"]
         self.assertEqual((proposal["action"], proposal["playbook"], proposal["text"]), ("playbook", "review", "review the diff"))
-        self.assertEqual(self.server.deliveries.list_recent(agent_id="busy", limit=10), [])
+        self.assertEqual(self.server.default_space().deliveries.list_recent(agent_id="busy", limit=10), [])
         self.run_client(["playbook", "busy", "review", "--as-person"])
-        list_sent = self.server.deliveries.list_recent(agent_id="busy", limit=10)
+        list_sent = self.server.default_space().deliveries.list_recent(agent_id="busy", limit=10)
         self.assertEqual([(delivery.kind, delivery.map_options) for delivery in list_sent], [("playbook", {"playbook": "review"})])
 
     def test_an_edit_to_a_playbook_is_proposed_only_when_the_program_still_parses(self) -> None:
         source = 'rule "be brief"\ntask go\n  do "Go."\nstart go\n'
-        self.server.catalog.create("playbook", {"id": "review", "name": "Review", "source": source})
+        self.server.default_space().catalog.create("playbook", {"id": "review", "name": "Review", "source": source})
         output = self.run_client([
             "propose", "edit-playbook", "review", "--lines", "3",
             "--text", '  do "Read the diff."\n  do "Go."', "--summary", "read first",
@@ -544,7 +544,7 @@ class AgentCommandsTest(QueueAndSendTest):
             "original": '  do "Go."\n',
             "replacement": '  do "Read the diff."\n  do "Go."\n',
         })
-        self.assertEqual(self.server.playbooks.get("review").source, source)
+        self.assertEqual(self.server.default_space().playbooks.get("review").source, source)
         stderr = io.StringIO()
         with mock.patch.object(sys, "stderr", stderr):
             self.assertEqual(rook_client.main(["propose", "edit-playbook", "review", "--lines", "3", "--text", "  dance"]), 1)
@@ -821,9 +821,9 @@ class TeamCommandsTest(QueueAndSendTest):
         self.connect(self.server.bound_port())
         for agent_id in ("a", "b", "c"):
             self.start_agent(agent_id, "idle", "2026-11-17T10:00:00.000+00:00", {"title": f"agent {agent_id}"})
-        self.server.catalog.create("team", {"id": "api", "name": "API", "attributes": {"goal": "ship v2"}})
-        self.server.roster.join("api", "a", "server", None)
-        self.server.roster.join("api", "b", "tests", None)
+        self.server.default_space().catalog.create("team", {"id": "api", "name": "API", "attributes": {"goal": "ship v2"}})
+        self.server.default_space().roster.join("api", "a", "server", None)
+        self.server.default_space().roster.join("api", "b", "tests", None)
         patcher = mock.patch.object(rook_client.AgentPane, "session_here", return_value="a")
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -852,7 +852,7 @@ class TeamCommandsTest(QueueAndSendTest):
 
     def test_a_launched_session_joins_its_teams_before_it_is_told_them(self) -> None:
         self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
-        self.server.link.spawn_on_rook(
+        self.server.default_space().link.spawn_on_rook(
             ResourceRef("person", "user"),
             "studio",
             "",
@@ -861,12 +861,12 @@ class TeamCommandsTest(QueueAndSendTest):
         with mock.patch.dict(os.environ, {"ROOK_LAUNCH": "l-new"}):
             output = self.hook_output({"session_id": "d", "hook_event_name": "SessionStart"})
         self.assertIn("- you, agent d", output["hookSpecificOutput"]["additionalContext"])
-        self.assertEqual(self.server.roster.members_of(self.server.roster.teams()[0])["d"]["duty"], "docs")
+        self.assertEqual(self.server.default_space().roster.members_of(self.server.default_space().roster.teams()[0])["d"]["duty"], "docs")
 
     def test_a_prompt_is_told_what_changed_in_its_teams(self) -> None:
         self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"})
-        self.server.roster.join("api", "c", "docs", None)
-        self.server.roster.leave("api", "b", None)
+        self.server.default_space().roster.join("api", "c", "docs", None)
+        self.server.default_space().roster.leave("api", "b", None)
         with mock.patch.object(rook_client.TeamBriefing, "BRIEFING_CHECK_SECONDS", 0):
             output = self.hook_output({"session_id": "a", "hook_event_name": "UserPromptSubmit"})
             context = output["hookSpecificOutput"]["additionalContext"]
@@ -876,7 +876,7 @@ class TeamCommandsTest(QueueAndSendTest):
 
     def test_a_prompt_is_told_of_a_team_it_joined_after_it_started(self) -> None:
         self.assertIsNone(self.hook_output({"session_id": "c", "hook_event_name": "SessionStart"}))
-        self.server.roster.join("api", "c", "docs", None)
+        self.server.default_space().roster.join("api", "c", "docs", None)
         with mock.patch.object(rook_client.TeamBriefing, "BRIEFING_CHECK_SECONDS", 0):
             output = self.hook_output({"session_id": "c", "hook_event_name": "UserPromptSubmit"})
         self.assertIn("You joined team API (api) as: docs.", output["hookSpecificOutput"]["additionalContext"])
@@ -885,18 +885,18 @@ class TeamCommandsTest(QueueAndSendTest):
         first = self.run_client(["message", "b", "does", "the", "schema", "hold?"]).split()
         thread = first[first.index("thread") + 1]
         self.run_client(["message", "b", "--thread", thread, "--no-reply", "never", "mind"])
-        list_sent = self.server.deliveries.list_recent(agent_id="b", limit=10)
+        list_sent = self.server.default_space().deliveries.list_recent(agent_id="b", limit=10)
         self.assertEqual({delivery.map_options["thread"] for delivery in list_sent}, {thread})
         self.assertTrue(list_sent[0].map_options["no_reply"])
         self.run_client(["team", "send", "api", "v2", "is", "tagged"])
-        self.assertEqual(self.server.deliveries.list_recent(agent_id="b", limit=10)[0].map_options["team"], "api")
+        self.assertEqual(self.server.default_space().deliveries.list_recent(agent_id="b", limit=10)[0].map_options["team"], "api")
         inbox = self.run_client(["inbox"])
         self.assertIn("to b", inbox)
         self.assertIn("v2 is tagged", inbox)
 
     def test_raven_in_a_team_is_named_for_what_it_is(self) -> None:
         self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
-        self.server.roster.join("api", "raven", "directs the release", None)
+        self.server.default_space().roster.join("api", "raven", "directs the release", None)
         output = self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"})
         context = output["hookSpecificOutput"]["additionalContext"]
         self.assertIn('agent raven "Release check" is Raven, the user\'s assistant in RollRook', context)
@@ -904,22 +904,22 @@ class TeamCommandsTest(QueueAndSendTest):
 
     def test_raven_messages_its_teammates_as_itself(self) -> None:
         self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
-        self.server.roster.join("api", "raven", "directs the release", None)
+        self.server.default_space().roster.join("api", "raven", "directs the release", None)
         with mock.patch.object(rook_client.AgentPane, "session_here", return_value="raven"):
             self.run_client(["message", "a", "is", "v2", "tagged?"])
-        [delivery] = self.server.deliveries.list_recent(agent_id="a", limit=1)
+        [delivery] = self.server.default_space().deliveries.list_recent(agent_id="a", limit=1)
         self.assertEqual(delivery.sender, ResourceRef("agent", "raven"))
         self.assertEqual(delivery.map_options["sender_rook"], "rollrook")
 
     def test_raven_interrupts_a_teammate_with_a_message_and_an_agent_cannot(self) -> None:
         self.start_agent("raven", "idle", "2026-11-17T10:00:00.000+00:00", {"title": "Release check", "rook_name": "rollrook"})
-        self.server.roster.join("api", "raven", "directs the release", None)
+        self.server.default_space().roster.join("api", "raven", "directs the release", None)
         with mock.patch.object(rook_client.AgentPane, "session_here", return_value="raven"):
             self.run_client(["message", "a", "--interrupt", "stop,", "the", "schema", "changed"])
             self.run_client(["team", "send", "api", "--interrupt", "hold", "the", "release"])
         self.assertTrue(all(
             delivery.map_options["interrupt"]
-            for delivery in self.server.deliveries.list_recent(agent_id="a", limit=2)
+            for delivery in self.server.default_space().deliveries.list_recent(agent_id="a", limit=2)
         ))
         with mock.patch.object(sys, "stderr", io.StringIO()):
             self.assertEqual(rook_client.main(["message", "b", "--as-agent", "a", "--interrupt", "stop"]), 1)
@@ -927,7 +927,7 @@ class TeamCommandsTest(QueueAndSendTest):
     def test_role_and_focus_go_on_the_agents_card(self) -> None:
         self.run_client(["me", "role", "API", "owner"])
         self.run_client(["me", "focus", "auth", "tokens"])
-        map_attributes = self.server.resources.get(ResourceRef("agent", "a")).map_attributes
+        map_attributes = self.server.default_space().resources.get(ResourceRef("agent", "a")).map_attributes
         self.assertEqual((map_attributes["role"], map_attributes["focus"]), ("API owner", "auth tokens"))
         self.assertEqual((map_attributes["role_source"], map_attributes["focus_source"]), ("agent", "agent"))
         self.assertIn("role: API owner", self.run_client(["me"]))
@@ -955,7 +955,7 @@ class TeamCommandsTest(QueueAndSendTest):
         with mock.patch.object(sys, "stderr", stderr):
             self.assertEqual(rook_client.main(["propose", "leave", "api", "c"]), 1)
             self.assertEqual(rook_client.main(["propose", "create-team", "api", "--name", "API"]), 1)
-        self.assertEqual(self.server.roster.members_of(self.server.roster.teams()[0]).keys(), {"a", "b"})
+        self.assertEqual(self.server.default_space().roster.members_of(self.server.default_space().roster.teams()[0]).keys(), {"a", "b"})
 
     def test_hosts_are_read_as_rollrook_wrote_them(self) -> None:
         (self.home / "config" / "rook" / "hosts.json").write_text(json.dumps({
