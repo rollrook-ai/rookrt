@@ -754,12 +754,18 @@ PLIST
   launchctl bootout "gui/$(id -u)/io.github.zobinhuang.rookery.rook-link" 2>/dev/null || true
   rm -f "$HOME/Library/LaunchAgents/io.github.zobinhuang.rookery.rook-link.plist"
   launchctl bootout "gui/$(id -u)/$ROOK_LINK_LABEL" 2>/dev/null || true
-  # bootout returns before the old agent is gone; bootstrap fails with 5 until it is
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    launchctl print "gui/$(id -u)/$ROOK_LINK_LABEL" >/dev/null 2>&1 || break
+  # bootout returns before the old agent is gone, which may take a few seconds to leave its link; bootstrap
+  # fails with 5 until it has, so it is tried again for a while, as an update has no one to run it by hand
+  ROOK_LINK_STARTED=0
+  for _ in $(seq 1 40); do
+    if ! launchctl print "gui/$(id -u)/$ROOK_LINK_LABEL" >/dev/null 2>&1 &&
+      launchctl bootstrap "gui/$(id -u)" "$ROOK_LINK_PLIST" 2>/dev/null; then
+      ROOK_LINK_STARTED=1
+      break
+    fi
     sleep 0.5
   done
-  if launchctl bootstrap "gui/$(id -u)" "$ROOK_LINK_PLIST"; then
+  if [ "$ROOK_LINK_STARTED" -eq 1 ]; then
     info "Started launchd agent $ROOK_LINK_LABEL"
   else
     warn "Could not start launchd agent $ROOK_LINK_LABEL; run: launchctl bootstrap gui/$(id -u) $ROOK_LINK_PLIST"
@@ -778,6 +784,9 @@ Environment=PATH=$PATH
 Environment=HOME=$HOME
 Restart=always
 RestartSec=2
+# Only rook-link itself stops with it: the tmux server it may have started, with the agents in it, and an
+# update's setup, which restarts this unit, carry on.
+KillMode=process
 
 [Install]
 WantedBy=default.target
