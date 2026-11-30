@@ -30,7 +30,8 @@ cannot start, as one missing a value, is shown to the user as the next turn star
 
 The same works from anywhere roost reaches: `rook cookbook <agent> <cookbook> [text]`
 asks the agent's rook to load the cookbook into the agent's project in place of the
-one its pane follows, then types the text, if any, as a prompt; inside an agent's
+one its pane follows, then types the text, if any, as a prompt, which the cookbook's
+run takes as its own prompt ([runa.md](runa.md#running-a-program)); inside an agent's
 pane it goes as that agent, which may do it only to a teammate. Raven proposes it
 (`rook-client propose cookbook`) for the user to approve in RollRook. The load runs on
 the rook in the background, so fetching skills never holds up other deliveries.

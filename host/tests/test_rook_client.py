@@ -611,7 +611,7 @@ class AgentCommandsTest(QueueAndSendTest):
 FAKE_RUNA_RT = r"""#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ["FAKE_RUNA_RT_LOG"], "a") as log:
-    log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\n")
+    log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "prompt_env": os.environ.get("RUNA_RT_PROMPT")}) + "\n")
 if sys.argv[1:3] == ["run", "start"] and os.environ.get("FAKE_RUNA_RT_REFUSE"):
     sys.stderr.write("runa-rt: " + os.environ["FAKE_RUNA_RT_REFUSE"] + "\n")
     sys.exit(1)
@@ -741,6 +741,16 @@ class CookbookRunTest(FakeRunaRtTest):
         self.assertEqual(len(list_starts), 2)
         self.assertEqual([start[start.index("--mode") + 1] for start in list_starts], ["debug", "debug"])
         self.assertEqual(list_starts[1][list_starts[1].index("--cookbook") + 1], "other")
+
+    def test_the_launch_s_prompt_goes_to_the_session_s_first_run_alone(self) -> None:
+        with mock.patch.dict(os.environ, {"RUNA_RT_PROMPT": "fix issue 42"}):
+            self.hook({"hook_event_name": "SessionStart", "source": "startup"})
+            self.write_cookbook("other")
+            self.pane_cookbook = "other"
+            self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "now the docs"})
+        list_starts = [call for call in self.list_calls() if call["argv"][:2] == ["run", "start"]]
+        self.assertEqual([start["prompt_env"] for start in list_starts], ["fix issue 42", None])
+        self.assertEqual(os.environ.get("RUNA_RT_PROMPT"), None)
 
     def test_a_pane_without_a_cookbook_or_a_program_drives_no_run(self) -> None:
         self.pane_cookbook = ""

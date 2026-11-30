@@ -1069,6 +1069,8 @@ class DeliveryDesk:
     DESK_STOP_ON_ENTRY_ENV = "RUNA_RT_STOP_ON_ENTRY"
     """Holds, as JSON, the values a session's launch gives the parameters of its cookbook's start task."""
     DESK_ARGS_ENV = "RUNA_RT_ARGS"
+    """Holds the run's prompt, the words a session's launch starts its cookbook's program from."""
+    DESK_PROMPT_ENV = "RUNA_RT_PROMPT"
     """A runa-gdb protocol request, which runa-rt answers with an exchange, and the thread of the session's own
     agent in it."""
     DESK_DEBUG_REQUEST = "request"
@@ -1565,6 +1567,9 @@ class DeliveryDesk:
         map_args = map_options.get("args")
         if isinstance(map_args, dict) and map_args:
             command = f"{self.DESK_ARGS_ENV}={shlex.quote(json.dumps(map_args))} {command}"
+        run_prompt = self.run_prompt(map_options, prompt)
+        if run_prompt:
+            command = f"{self.DESK_PROMPT_ENV}={shlex.quote(run_prompt)} {command}"
         if folder_assignment:
             command = f"{folder_assignment} {command}"
         if launch_id and (map_options.get("cookbook") or map_options.get("skills")):
@@ -1580,6 +1585,20 @@ class DeliveryDesk:
             return
         where = f"{cwd}, created for it" if is_created else cwd
         self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
+
+    @staticmethod
+    def run_prompt(map_options: dict[str, object], text: str) -> str:
+        """The prompt a spawn gives its cookbook's run: its `prompt` when it names one, else, for a spawn that
+        installs a cookbook, its first prompt; empty for none, when the run takes the first prompt typed.
+
+        Args:
+            map_options: the spawn's options
+            text: its first prompt, typed as the harness starts
+        """
+        named = map_options.get("prompt")
+        if isinstance(named, str) and named:
+            return named
+        return text if map_options.get("cookbook") else ""
 
     @classmethod
     def _install_command(cls, launch_id: str, harness: str, map_options: dict[str, object]) -> str:

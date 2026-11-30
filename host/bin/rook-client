@@ -1148,6 +1148,8 @@ class RookRuntime:
     RUNTIME_HARNESSES = frozenset({"claude", "codex"})
     """Holds, as JSON, the values a session's launch gives the parameters of its cookbook's start task."""
     RUNTIME_ARGS_ENV = "RUNA_RT_ARGS"
+    """Holds the run's prompt a session's launch gives the first run of its cookbook's program."""
+    RUNTIME_PROMPT_ENV = "RUNA_RT_PROMPT"
 
     @staticmethod
     def arguments_of(list_specs: list[str]) -> dict[str, str]:
@@ -1229,12 +1231,13 @@ class RookRuntime:
         return [str(binary), *list_args]
 
     @classmethod
-    def call(cls, list_args: list[str], stdin: str = "") -> str:
+    def call(cls, list_args: list[str], stdin: str = "", list_unset: tuple[str, ...] = ()) -> str:
         """Run one runa-rt command and return what it printed.
 
         Args:
             list_args: its arguments, after `runa-rt`
             stdin: what to feed it
+            list_unset: environment variables it is run without
 
         Returns:
             its standard output
@@ -1243,6 +1246,7 @@ class RookRuntime:
             RookClientError: if runa-rt is not installed, fails or takes too long
         """
         list_command = cls.command(list_args)
+        map_env = {name: value for name, value in os.environ.items() if name not in list_unset}
         try:
             completed = subprocess.run(
                 list_command,
@@ -1251,6 +1255,7 @@ class RookRuntime:
                 text=True,
                 timeout=cls.RUNTIME_TIMEOUT_SECONDS,
                 check=False,
+                env=map_env,
             )
         except (OSError, subprocess.SubprocessError) as err:
             raise RookClientError(f"runa-rt {list_args[0]} did not run: {err}") from err
@@ -1388,7 +1393,9 @@ class CookbookRun:
     @classmethod
     def drive(cls, session_id: str, project: str, harness: str, model: str = "") -> bool:
         """Make sure a run drives the session when its pane follows a cookbook with a program, starting one
-        when none does yet or the pane took another cookbook since.
+        when none does yet or the pane took another cookbook since. The prompt a launch gave the session
+        (`RUNA_RT_PROMPT`) goes to its first run alone; a run started when the pane takes another cookbook
+        takes the next prompt typed.
 
         Args:
             session_id: the session a hook fires in
@@ -1436,7 +1443,8 @@ class CookbookRun:
         args_json = cls.args_of_pane(agent_pane.tmux_socket, agent_pane.pane)
         if args_json:
             list_args += ["--args", args_json]
-        map_started = json.loads(RookRuntime.call(list_args))
+        list_unset = (RookRuntime.RUNTIME_PROMPT_ENV,) if map_noted is not None else ()
+        map_started = json.loads(RookRuntime.call(list_args, list_unset=list_unset))
         directory = cls.runs_dir()
         directory.mkdir(parents=True, exist_ok=True)
         (directory / RookPaths.key_of(session_id)).write_text(
@@ -2586,6 +2594,7 @@ class GdbCommands:
         "info",
         "backtrace",
         "print",
+        "prompt",
     )
     GDB_WAIT_SECONDS = 30.0
     GDB_POLL_SECONDS = 0.5
@@ -2605,6 +2614,12 @@ class GdbCommands:
             action="append",
             default=[],
             help="NAME=VALUE: a value, as text, for a parameter of the task the cookbook starts; repeatable",
+        )
+        start_parser.add_argument(
+            "--prompt",
+            dest="run_prompt",
+            default="",
+            help="the run's prompt, which its program reads as prompt; the first prompt when left out",
         )
         start_parser.add_argument("prompt", nargs="*", help="the session's first prompt")
         for name in GdbCommands.GDB_COMMANDS:
@@ -2630,6 +2645,8 @@ class GdbCommands:
             map_args = RookRuntime.arguments_of(args.arg)
             if map_args:
                 map_options["args"] = map_args
+            if args.run_prompt:
+                map_options["prompt"] = args.run_prompt
             map_delivery = connection.request("POST", "/v1/messages", {
                 "kind": "spawn",
                 "rook": args.rook,

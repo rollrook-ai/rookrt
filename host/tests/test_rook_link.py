@@ -486,6 +486,22 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertEqual(name, "RUNA_RT_ARGS")
         self.assertEqual(json.loads(value), map_args)
 
+    def test_a_cookbook_spawn_hands_its_prompt_to_the_run_in_the_environment(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        map_options = {"cwd": directory, "harness": "claude", "debug": True, "cookbook": "review"}
+        self.desk.accept(self.delivery("d-1", "fix issue 42", kind="spawn", options=map_options))
+        self.desk.accept(self.delivery("d-2", "hello", kind="spawn", options={**map_options, "prompt": "it's the run's"}))
+        self.desk.accept(self.delivery("d-3", "hello", kind="spawn", options={"cwd": directory, "harness": "claude"}))
+        self.desk.accept(self.delivery("d-4", "", kind="spawn", options=map_options))
+        self.desk.process(accepts_prompts=True)
+        list_words = [shlex.split(command.partition("; ")[2] or command) for _, command in self.typer.list_opened]
+        self.assertEqual(list_words[0][0], "RUNA_RT_PROMPT=fix issue 42")
+        self.assertEqual(list_words[0][-2:], ["--", "fix issue 42"])
+        self.assertEqual(list_words[1][0], "RUNA_RT_PROMPT=it's the run's")
+        self.assertEqual(list_words[1][-1], "hello")
+        self.assertFalse(any(word.startswith("RUNA_RT_PROMPT=") for word in list_words[2] + list_words[3]))
+
     def test_an_ended_session_cannot_be_reached(self) -> None:
         self.start_session()
         rook_client.AgentStateMemo.forget(SESSION)
