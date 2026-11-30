@@ -108,6 +108,7 @@ impl Driver {
             fork: None,
             stops_on_entry: false,
             map_args,
+            prompt: None,
         };
         let mut env = Env {
             shell: &mut shell,
@@ -145,7 +146,6 @@ impl Driver {
         shell: ScriptedShell,
         stops_on_entry: bool,
     ) -> Driver {
-        let mut shell = shell;
         let options = RunOptions {
             run_id: "r1".to_string(),
             session_id: Some(SESSION.to_string()),
@@ -157,7 +157,31 @@ impl Driver {
             fork: None,
             stops_on_entry,
             map_args: Default::default(),
+            prompt: None,
         };
+        Driver::of_options(program, options, shell)
+    }
+
+    /// A run of a program launched with a prompt, in use or debug mode.
+    pub fn prompted(source: &str, prompt: &str, mode: Mode, stops_on_entry: bool) -> Driver {
+        let options = RunOptions {
+            run_id: "r1".to_string(),
+            session_id: Some(SESSION.to_string()),
+            cookbook: "pb".to_string(),
+            project: "/project".to_string(),
+            mode,
+            harness: Some("claude".to_string()),
+            model: None,
+            fork: None,
+            stops_on_entry,
+            map_args: Default::default(),
+            prompt: Some(prompt.to_string()),
+        };
+        Driver::of_options(compile(source), options, ScriptedShell::new())
+    }
+
+    fn of_options(program: RunaBin, options: RunOptions, shell: ScriptedShell) -> Driver {
+        let mut shell = shell;
         let mut env = Env {
             shell: &mut shell,
             now_ms: 1000,
@@ -345,6 +369,7 @@ pub fn started(source: &str, harness: Option<&str>) -> Machine {
         fork: None,
         stops_on_entry: false,
         map_args: Default::default(),
+        prompt: None,
     };
     let mut shell = ScriptedShell::new();
     let mut env = Env {

@@ -153,6 +153,14 @@ pub struct StartArgs {
     /// value, a string, an array of strings or a boolean; from `RUNA_RT_ARGS` when not given.
     #[arg(long)]
     pub args: Option<String>,
+    /// The run's prompt, the words it starts from, which the program reads as `prompt`; from
+    /// `RUNA_RT_PROMPT` when neither this nor `--prompt-file` is given. Without one, the run takes
+    /// the session's first prompt.
+    #[arg(long, conflicts_with = "prompt_file")]
+    pub prompt: Option<String>,
+    /// A file holding the run's prompt, `-` for standard input, for a long one.
+    #[arg(long)]
+    pub prompt_file: Option<PathBuf>,
 }
 
 /// The run a command acts on: else the session `RUNA_RT_SESSION` names, else the one the hooks last
@@ -304,6 +312,11 @@ pub enum DebugArgs {
         /// The job the question is from.
         #[arg(long)]
         job: Option<String>,
+    },
+    /// Give the run its prompt, or another, before it begins: while it is stopped at entry.
+    Prompt {
+        /// The prompt.
+        prompt: String,
     },
     /// Show everything: frames, pending, breakpoints, jobs, the latest trace.
     Inspect,

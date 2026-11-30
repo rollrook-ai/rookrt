@@ -129,6 +129,7 @@ impl Machine {
             if self.thread(thread)?.pending.is_some() {
                 return None;
             }
+            self.begin_running();
             if !self.thread(thread)?.list_queue.is_empty() && !self.is_in_handler(thread) {
                 self.start_handler(thread);
                 continue;

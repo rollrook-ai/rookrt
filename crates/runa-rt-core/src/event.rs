@@ -1,5 +1,5 @@
 use crate::debug::{Breakpoint, DebugCommand, PauseReason};
-use crate::state::{Caller, EndHow, GivenAnswer, RunOptions, SlotValue};
+use crate::state::{Caller, EndHow, GivenAnswer, PromptSource, RunOptions, SlotValue};
 use crate::value::Value;
 use runa_bin::{AskForm, Event as HandlerEvent, FunctionId, InstructionId, RegionId, Slot, Span};
 use serde::{Deserialize, Serialize};
@@ -277,6 +277,14 @@ pub enum EventBody {
         /// Why.
         error: String,
     },
+    /// The run's prompt was set: from the session's first prompt, by the debugger, or empty as the
+    /// run began with none.
+    PromptSet {
+        /// The prompt.
+        prompt: String,
+        /// Where it came from.
+        by: PromptSource,
+    },
 }
 
 /// What was handed to the agent.
@@ -295,6 +303,9 @@ pub enum ToldKind {
     Spawn,
     /// The standing rules, or what changed in them, as a turn began.
     Rules,
+    /// The run's prompt, which the program does not read itself, or that the cookbook takes the
+    /// prompt just given as its own and leads from it.
+    Prompt,
 }
 
 /// What wrote a slot.

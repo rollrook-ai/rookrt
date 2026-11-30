@@ -115,6 +115,7 @@ impl Rt {
             .env_remove("ROOK_CAW_MODE")
             .env_remove("RUNA_RT_STOP_ON_ENTRY")
             .env_remove("RUNA_RT_ARGS")
+            .env_remove("RUNA_RT_PROMPT")
             .env_remove("RUNA_RT_STATE_DIR")
             .env_remove("RUNA_RT_SESSION")
             .env_remove("ROOK_AGENT_ID")

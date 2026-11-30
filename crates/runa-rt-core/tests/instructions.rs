@@ -278,13 +278,18 @@ fn rules_come_once_with_the_first_prompt_and_again_as_the_session_starts_over() 
     let mut run = Driver::new(
         "let who = \"brief\"\nrule \"be {who}, model {agent.model}\"\ntask t\n  do \"x\"\nstart t\n",
     );
-    assert_eq!(
-        run.prompt("go").unwrap(),
-        "Standing rules of cookbook pb:\n- be brief, model claude-test"
+    let context = run.prompt("go").unwrap();
+    assert!(
+        context.starts_with("Standing rules of cookbook pb:\n- be brief, model claude-test\n\n"),
+        "{context}"
+    );
+    assert!(
+        context.contains("Cookbook pb takes this prompt"),
+        "{context}"
     );
     assert_eq!(run.prompt("again"), None);
     assert!(run.session_start().unwrap().contains("- be brief"));
-    assert_eq!(run.count("told"), 2);
+    assert_eq!(run.count("told"), 3);
 }
 
 #[test]

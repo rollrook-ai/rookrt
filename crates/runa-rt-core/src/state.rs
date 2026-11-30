@@ -49,8 +49,35 @@ pub struct RunState {
     pub is_ruled: bool,
     /// Whether `on idle` has fired since the user's last prompt.
     pub is_idle_fired: bool,
+    /// The run's prompt, the words it was started with, which the program reads as `prompt`; `None`
+    /// while the run waits for the session's first prompt to take as its own.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Where the prompt came from; `None` while the run waits for it.
+    #[serde(default)]
+    pub prompt_by: Option<PromptSource>,
+    /// Whether the agent has the prompt: told it, or given it as its own first message.
+    #[serde(default)]
+    pub is_prompt_told: bool,
+    /// Whether the run has begun running instructions, after which its prompt is fixed.
+    #[serde(default)]
+    pub is_begun: bool,
     /// Breakpoints, stepping and what a pause stopped at.
     pub debug: DebugState,
+}
+
+/// Where a run's prompt came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSource {
+    /// Given as the run started: `runa-rt run start --prompt`, or `RUNA_RT_PROMPT` from a spawn.
+    Launch,
+    /// The first prompt the session's user submitted before the run began.
+    FirstPrompt,
+    /// Set by the debugger before the run began.
+    Debugger,
+    /// None was given before the run began: the prompt is empty.
+    None,
 }
 
 /// Whether a run runs under the debugger.
@@ -370,6 +397,10 @@ pub struct RunOptions {
     /// when the run is launched; runs started before there were arguments took none.
     #[serde(default, rename = "args", skip_serializing_if = "BTreeMap::is_empty")]
     pub map_args: BTreeMap<String, RunArgument>,
+    /// The run's prompt, given as it is launched; `None` when it takes the session's first prompt,
+    /// as runs started before there were prompts did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 /// A value given at launch for a parameter of the task `start` names, written as JSON: a string
@@ -460,6 +491,10 @@ impl RunState {
             frame_count: 0,
             is_ruled: false,
             is_idle_fired: false,
+            prompt: options.prompt.clone(),
+            prompt_by: options.prompt.as_ref().map(|_| PromptSource::Launch),
+            is_prompt_told: false,
+            is_begun: false,
             debug: DebugState::default(),
         }
     }

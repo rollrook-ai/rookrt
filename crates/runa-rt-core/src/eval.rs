@@ -94,6 +94,7 @@ impl Machine {
                     .map(|frame| frame.subject.as_str())
                     .unwrap_or_default(),
             )),
+            Operand::Prompt => Ok(Value::text(self.prompt_text())),
             Operand::Agent { field } => Ok(Value::text(match field {
                 AgentField::Model => self.state.model.as_deref().unwrap_or_default(),
                 AgentField::Harness => self.state.harness.as_deref().unwrap_or_default(),

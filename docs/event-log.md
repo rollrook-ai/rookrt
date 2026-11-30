@@ -26,14 +26,14 @@ A span is runa-bin's: lines and columns from 1, columns in characters, byte offs
 
 | `type` | Fields | Comes from |
 |---|---|---|
-| `start` | `options`: `run_id`, `session_id`, `cookbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false), `args` (the run's arguments: each parameter of the task `start` names, mapped to a string, an array of strings or a boolean, given by `runa-rt run start --args` or `RUNA_RT_ARGS`; absent when there are none) | `runa-rt run start`, or `runa-rt fork` |
+| `start` | `options`: `run_id`, `session_id`, `cookbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false), `args` (the run's arguments: each parameter of the task `start` names, mapped to a string, an array of strings or a boolean, given by `runa-rt run start --args` or `RUNA_RT_ARGS`; absent when there are none), `prompt` (the run's prompt, given by `runa-rt run start --prompt`, `--prompt-file` or `RUNA_RT_PROMPT`; absent when none was, and the run takes the session's first prompt) | `runa-rt run start`, or `runa-rt fork` |
 | `harness` | `harness`, `model` | a hook from a harness or model the run has not seen yet |
 | `context` | `is_session_start`, `prompt` | `SessionStart` (`prompt` null) and `UserPromptSubmit` |
 | `tool` | `tool_name`, `tool_input`, `agent_id` | `PostToolUse` |
 | `turn_ended` | `tokens` (null unless the payload says) | `Stop` |
 | `subagent_turn_ended` | `agent_id`, `job` (the job its transcript names, the first time), `last_message` | Claude Code's `SubagentStop` |
 | `answer` | `job`, `answer`: `value` (`true`/`false`, a list of text, or text), `why`, `by` (`agent`, `debugger`, `fork`) | `runa-rt answer` |
-| `debug` | `command`, tagged by `command`: `break` (`target`; a line's is `{"type": "line", "line", "file"}`, `file` the entry's when left out), `delete` (`id`), `clear` (`line`, and `file` when not the entry's), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`, `job`), `answer` (`value`, `why`, `job`) | `runa-rt debug …` |
+| `debug` | `command`, tagged by `command`: `break` (`target`; a line's is `{"type": "line", "line", "file"}`, `file` the entry's when left out), `delete` (`id`), `clear` (`line`, and `file` when not the entry's), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`, `job`), `answer` (`value`, `why`, `job`), `prompt` (`prompt`) | `runa-rt debug …` |
 | `resume` | | going on from where a fork stopped its run |
 
 An input the run refuses (an answer of the wrong form, a debugger command in use mode, …) is not written: it changed nothing.
@@ -42,7 +42,7 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 
 | `kind` | Fields | Written when |
 |---|---|---|
-| `told` | `what` (`step`, `question`, `reminder`, `wait`, `spawn`, `rules`), `text` (as the program wrote it), `prompt` (everything handed over) | the agent is handed something |
+| `told` | `what` (`step`, `question`, `reminder`, `wait`, `spawn`, `rules`, `prompt`), `text` (as the program wrote it; for `prompt`, the run's prompt), `prompt` (everything handed over) | the agent is handed something; `prompt` when it is told the run's prompt, which its program does not read, or that the cookbook leads from the prompt just submitted |
 | `step_done` | `text` | the agent ends the turn it was handed a step for |
 | `answered` | `question`, `form`, `answer` | an answer is taken for the pending question |
 | `unanswered` | `question` | a question goes unanswered past its third reminder |
@@ -70,6 +70,7 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 | `breakpoint_set` / `breakpoint_cleared` | `breakpoint` / `id` | `break`, `watch` / `delete`, `clear` |
 | `finished` | | nothing is left to run until a handler is set off again |
 | `run_failed` | `error` | more than 1,000 instructions ran without a yield |
+| `prompt_set` | `prompt`, `by` (`first_prompt`, `debugger`, `none`) | the run takes the session's first prompt as its own, the debugger gives it one before it begins, or it begins with none and its prompt is empty; a prompt given at launch is the `start` input's |
 
 ## Replaying
 

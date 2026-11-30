@@ -15,6 +15,11 @@ pub enum RunError {
         /// The hash of the program given.
         found: String,
     },
+    /// The run has begun, so its prompt can no longer change.
+    #[error(
+        "the run has begun, and its prompt is fixed; give the prompt before anything runs, as while it is stopped at entry"
+    )]
+    PromptFixed,
     /// No question is waiting on an answer.
     #[error("the cookbook is not waiting on an answer from you now")]
     NotWaitingOnAnswer,

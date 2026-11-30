@@ -12,7 +12,7 @@ use runa_rt_core::{
 use runa_rt_debug::{DebugServer, DebugSession, Message, RunTarget, ServeError};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -71,6 +71,10 @@ impl App {
     pub const APP_OFF_VALUES: [&'static str; 3] = ["0", "false", "no"];
     /// The environment variable holding a run's arguments, as `--args` does, when it is not given.
     pub const APP_ARGS_ENV: &'static str = "RUNA_RT_ARGS";
+    /// The environment variable holding a run's prompt, as `--prompt` does, when it is not given.
+    pub const APP_PROMPT_ENV: &'static str = "RUNA_RT_PROMPT";
+    /// What `--prompt-file` names to read the prompt from standard input.
+    pub const APP_STDIN_PATH: &'static str = "-";
     /// The log a hook's failures are written to, in the state directory.
     pub const APP_LOG_FILE: &'static str = "runa-rt.log";
     /// The environment variable naming the session a command acts on, before the pane's.
@@ -203,6 +207,7 @@ impl App {
     fn start(&self, args: StartArgs) -> Result<String, CliError> {
         let program = App::read_program(&args.program)?;
         let map_args = App::run_arguments(&program, args.args)?;
+        let prompt = App::run_prompt(args.prompt, args.prompt_file.as_deref())?;
         let is_debug_env = App::APP_MODE_ENVS
             .iter()
             .any(|name| std::env::var(name).is_ok_and(|value| value == "debug"));
@@ -242,6 +247,7 @@ impl App {
                 && !std::env::var(App::APP_STOP_ON_ENTRY_ENV)
                     .is_ok_and(|value| App::APP_OFF_VALUES.contains(&value.trim())),
             map_args,
+            prompt,
         };
         let mut shell = SystemShell::new();
         let mut env = Env {
@@ -309,6 +315,12 @@ impl App {
             "run {run_id}, cookbook {}, {mode} mode, {status}\n",
             inspection.cookbook
         );
+        let prompt = match inspection.prompt.as_deref() {
+            None => "waiting for the session's first prompt".to_string(),
+            Some("") => "none".to_string(),
+            Some(prompt) => format!("{prompt:?}"),
+        };
+        text.push_str(&format!("  prompt: {prompt}\n"));
         for thread in &inspection.list_threads {
             if let Some(job) = &thread.job {
                 text.push_str(&format!("  job {job}:\n"));
@@ -486,6 +498,7 @@ impl App {
                 why,
                 job,
             },
+            DebugArgs::Prompt { prompt } => DebugCommand::Prompt { prompt },
             DebugArgs::Inspect
             | DebugArgs::Info
             | DebugArgs::Backtrace { .. }
@@ -679,6 +692,34 @@ impl App {
             ));
         };
         Ok(Machine::arguments_from_json(program, map_json)?)
+    }
+
+    /// The run's prompt from `--prompt`, else the file `--prompt-file` names (standard input for
+    /// `-`), else `RUNA_RT_PROMPT`; none when none is given, and the run takes the session's first
+    /// prompt.
+    fn run_prompt(prompt: Option<String>, file: Option<&Path>) -> Result<Option<String>, CliError> {
+        if prompt.is_some() {
+            return Ok(prompt);
+        }
+        let Some(file) = file else {
+            return Ok(std::env::var(App::APP_PROMPT_ENV).ok());
+        };
+        let text = if file == Path::new(App::APP_STDIN_PATH) {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|source| CliError::Read {
+                    path: file.to_path_buf(),
+                    source,
+                })?;
+            text
+        } else {
+            std::fs::read_to_string(file).map_err(|source| CliError::Read {
+                path: file.to_path_buf(),
+                source,
+            })?
+        };
+        Ok(Some(text))
     }
 
     fn read_program(path: &Path) -> Result<RunaBin, CliError> {

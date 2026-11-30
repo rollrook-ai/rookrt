@@ -3,7 +3,7 @@ use crate::event::{EventBody, ToldKind, WrittenBy};
 use crate::glob::Glob;
 use crate::machine::{Machine, Reply};
 use crate::shell::Shell;
-use crate::state::{AnswerValue, Mode, Pending, Place, RunStatus};
+use crate::state::{AnswerValue, Mode, Pending, Place, PromptSource, RunStatus};
 use crate::value::Value;
 use runa_bin::{Event as HandlerEvent, FunctionId, Handler, InstructionId, Op};
 use serde::{Deserialize, Serialize};
@@ -206,6 +206,11 @@ pub enum DebugCommand {
         /// The job the question is from; `None` for the session's own agent.
         job: Option<String>,
     },
+    /// Give the run its prompt, or another, before it begins.
+    Prompt {
+        /// The prompt.
+        prompt: String,
+    },
 }
 
 impl Machine {
@@ -274,6 +279,7 @@ impl Machine {
             DebugCommand::Answer { value, job, .. } => {
                 self.debugger_answer(value, job.as_deref()).map(|_| ())
             }
+            DebugCommand::Prompt { .. } if self.state.is_begun => Err(RunError::PromptFixed),
             _ => Ok(()),
         }
     }
@@ -364,6 +370,10 @@ impl Machine {
                     let given = Machine::answered_by_debugger(answer, &why);
                     self.take_answer(job.as_deref(), given);
                 }
+            }
+            DebugCommand::Prompt { prompt } => {
+                self.set_prompt(prompt, PromptSource::Debugger);
+                self.state.is_prompt_told = false;
             }
         }
         Reply::default()

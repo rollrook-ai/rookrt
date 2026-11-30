@@ -2,7 +2,9 @@ use crate::debug::{Breakpoint, PausedAt, StepMode};
 use crate::error::RunError;
 use crate::event::Event;
 use crate::machine::Machine;
-use crate::state::{Caller, Ending, Frame, Job, Mode, Pending, Place, QueuedHandler, RunStatus};
+use crate::state::{
+    Caller, Ending, Frame, Job, Mode, Pending, Place, PromptSource, QueuedHandler, RunStatus,
+};
 use crate::value::Value;
 use runa_bin::{AgentField, FunctionId, InstructionId};
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,11 @@ pub struct Inspection {
     pub entry: Option<String>,
     /// Use or debug.
     pub mode: Mode,
+    /// The run's prompt, the words it started from; `None` while it waits for the session's first
+    /// prompt.
+    pub prompt: Option<String>,
+    /// Where the prompt came from; `None` while the run waits for it.
+    pub prompt_by: Option<PromptSource>,
     /// Where it stands.
     pub status: RunStatus,
     /// The last event's number.
@@ -109,6 +116,8 @@ impl Machine {
             cookbook: self.state.cookbook.clone(),
             entry: Machine::source_name(&self.program, 0),
             mode: self.state.mode,
+            prompt: self.state.prompt.clone(),
+            prompt_by: self.state.prompt_by,
             status: self.state.status.clone(),
             seq: self.state.seq,
             list_threads: self.thread_views(),
@@ -154,7 +163,7 @@ impl Machine {
 
     /// The value of a name where a thread is: a variable of its innermost frame, a global (of the
     /// frame's own module by its bare name, of another by `module.name`), `error`, `subject`,
-    /// `agent.model` or `agent.harness`.
+    /// `prompt`, `agent.model` or `agent.harness`.
     ///
     /// # Errors
     ///
@@ -198,6 +207,7 @@ impl Machine {
                     .map(|frame| frame.subject.as_str())
                     .unwrap_or_default(),
             )),
+            Machine::MACHINE_PROMPT_NAME => Ok(Value::text(self.prompt_text())),
             "agent.model" => Ok(Value::text(&agent(AgentField::Model))),
             "agent.harness" => Ok(Value::text(&agent(AgentField::Harness))),
             _ => Err(RunError::NoVariable {

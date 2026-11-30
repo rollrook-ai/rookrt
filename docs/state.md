@@ -35,6 +35,10 @@
   "frame_count": 1,
   "is_ruled": false,
   "is_idle_fired": false,
+  "prompt": "Ship version 2.4.",
+  "prompt_by": "launch",
+  "is_prompt_told": false,
+  "is_begun": true,
   "debug": { "breakpoints": [], "breakpoint_count": 0, "step": null, "skip": null,
              "paused": null, "pause_request": null }
 }
@@ -57,6 +61,10 @@
 | `job_count`, `frame_count` | counters for the next job and frame ids |
 | `is_ruled` | whether the rules have been told this session |
 | `is_idle_fired` | whether `on idle` has fired since the last prompt |
+| `prompt` | the run's prompt, the words it started from, which the program reads as `prompt`; `null` while the run waits for the session's first prompt to take as its own ([hooks.md](hooks.md#the-runs-prompt)) |
+| `prompt_by` | where the prompt came from: `launch` (`--prompt`, `--prompt-file` or `RUNA_RT_PROMPT`), `first_prompt` (the session's first prompt), `debugger` (set before the run began), `none` (none came before the run began, so it is empty); `null` while it waits |
+| `is_prompt_told` | whether the agent has the prompt: told it, or given it as its own first message |
+| `is_begun` | whether the run has run an instruction; from then its prompt is fixed |
 
 ## Threads
 

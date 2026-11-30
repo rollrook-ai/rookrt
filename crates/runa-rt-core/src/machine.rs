@@ -78,6 +78,8 @@ impl Machine {
     pub const MACHINE_HASH_JOIN: &'static str = "+";
     /// What a Runa source file's name ends in.
     pub const MACHINE_SOURCE_SUFFIX: &'static str = ".runa";
+    /// What separates the parts of what the agent is told at once: the rules, the prompt, a step.
+    pub const MACHINE_PART_SEPARATOR: &'static str = "\n\n";
 
     /// Start a run: write its start, and queue its start task and `on start` handlers. Nothing runs
     /// until the agent's next turn ends; a run in debug mode that stops on entry stops first, and
@@ -221,6 +223,14 @@ impl Machine {
             Input::Answer { job, answer } => self.take_answer(job.as_deref(), answer),
             Input::Debug { command } => reply = self.debug(command, shell),
             Input::Resume => reply = self.resume_paused(shell, "resume"),
+        }
+        if reply.thread == 0
+            && let Some(text) = reply.text.take()
+        {
+            reply.text = Some(match self.tell_prompt() {
+                Some(notice) => format!("{notice}{}{text}", Machine::MACHINE_PART_SEPARATOR),
+                None => text,
+            });
         }
         if self.is_halted && !self.is_stopped {
             let thread = self.list_events.last().map_or(0, |event| event.thread);
@@ -385,7 +395,9 @@ impl Machine {
     }
 
     fn tell_context(&mut self, is_session_start: bool, prompt: Option<&str>) -> Option<String> {
+        let mut is_opening = false;
         if let Some(prompt) = prompt.filter(|_| !is_session_start) {
+            is_opening = self.take_submitted(prompt);
             self.state.is_idle_fired = false;
             let list_matching: Vec<usize> = self
                 .program
@@ -427,18 +439,28 @@ impl Machine {
                 )
             }
         };
-        if text.is_empty() {
+        let mut list_parts = Vec::new();
+        if !text.is_empty() {
+            self.emit(
+                0,
+                EventBody::Told {
+                    what: ToldKind::Rules,
+                    text: text.clone(),
+                    prompt: text.clone(),
+                },
+            );
+            list_parts.push(text);
+        }
+        if !is_session_start {
+            list_parts.extend(self.tell_prompt());
+        }
+        if is_opening {
+            list_parts.push(self.tell_opening());
+        }
+        if list_parts.is_empty() {
             return None;
         }
-        self.emit(
-            0,
-            EventBody::Told {
-                what: ToldKind::Rules,
-                text: text.clone(),
-                prompt: text.clone(),
-            },
-        );
-        Some(text)
+        Some(list_parts.join(Machine::MACHINE_PART_SEPARATOR))
     }
 
     fn note_tool(
