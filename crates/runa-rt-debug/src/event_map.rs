@@ -4,7 +4,9 @@ use crate::protocol::{
     StoppedBody, TerminatedBody, ThreadEventBody,
 };
 use runa_bin::RunaBin;
-use runa_rt_core::{AnswerValue, BreakTarget, Event, EventBody, Job, Machine, PauseReason};
+use runa_rt_core::{
+    AnswerValue, BreakTarget, Event, EventBody, Job, Machine, PauseReason, PromptSource,
+};
 use serde::Serialize;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -108,6 +110,18 @@ impl<'a> EventMapper<'a> {
                 );
                 list_messages.push(EventMapper::terminated("failed", log_seq));
                 list_messages
+            }
+            EventBody::PromptSet {
+                by: PromptSource::None,
+                ..
+            } => Vec::new(),
+            EventBody::PromptSet { prompt, by } => {
+                let by = EventMapper::name_of(by);
+                self.output(
+                    event,
+                    EventMapper::CATEGORY_CONSOLE,
+                    &format!("prompt, by {by}: {prompt}"),
+                )
             }
             EventBody::Finished => vec![EventMapper::terminated("done", log_seq)],
             EventBody::BreakpointSet { breakpoint } => vec![EventMapper::message(

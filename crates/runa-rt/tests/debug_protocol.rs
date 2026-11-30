@@ -609,3 +609,73 @@ fn a_copy_of_a_codex_agent_is_not_asked() {
     );
     assert!(!notes.join("count").exists());
 }
+
+#[test]
+fn the_prompt_is_set_before_the_run_begins_and_shown_in_the_run_scope() {
+    let rt = Rt::new("dap-prompt");
+    rt.start(
+        "task main\n  do \"Plan how to {prompt}.\"\nstart main\n",
+        "s1",
+        &["--mode", "debug"],
+    );
+    let set = request(
+        &rt,
+        "s1",
+        "setPrompt",
+        json!({"prompt": "try the new parser"}),
+    );
+    assert_eq!(set["response"]["success"], true, "{set}");
+    assert_eq!(set["response"]["body"]["prompt"], "try the new parser");
+    assert!(
+        events_named(&set, "output")
+            .iter()
+            .any(|event| event["body"]["output"] == "prompt, by debugger: try the new parser\n")
+    );
+    let inspect = request(&rt, "s1", "inspect", json!({}));
+    assert_eq!(
+        inspect["response"]["body"]["run"]["prompt"],
+        "try the new parser"
+    );
+    assert_eq!(inspect["response"]["body"]["run"]["prompt_by"], "debugger");
+    let trace = request(&rt, "s1", "stackTrace", json!({"threadId": 1}));
+    let frame_id = trace["response"]["body"]["stackFrames"][0]["id"]
+        .as_u64()
+        .unwrap();
+    let scopes = request(&rt, "s1", "scopes", json!({"frameId": frame_id}));
+    let run_scope = scopes["response"]["body"]["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|scope| scope["name"] == "Run")
+        .unwrap()["variablesReference"]
+        .as_u64()
+        .unwrap();
+    let variables = request(
+        &rt,
+        "s1",
+        "variables",
+        json!({"variablesReference": run_scope}),
+    );
+    assert!(
+        variables["response"]["body"]["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|variable| variable["name"] == "prompt"
+                && variable["value"] == "\"try the new parser\"")
+    );
+    let evaluated = request(&rt, "s1", "evaluate", json!({"expression": "prompt"}));
+    assert_eq!(
+        evaluated["response"]["body"]["result"],
+        "\"try the new parser\""
+    );
+    let continued = request(&rt, "s1", "continue", json!({"threadId": 1}));
+    assert!(
+        continued["response"]["body"]["instruction"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Plan how to try the new parser.")
+    );
+    let late = request(&rt, "s1", "setPrompt", json!({"prompt": "too late"}));
+    assert_eq!(late["response"]["success"], false);
+}

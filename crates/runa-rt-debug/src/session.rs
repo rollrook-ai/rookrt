@@ -7,10 +7,10 @@ use crate::protocol::{
     EvaluateArguments, EvaluateBody, EventMessage, EventName, EventsArguments, EventsBody,
     Exchange, ForkArguments, ForkBody, InspectBody, Instruction, RemoveBreakpointArguments,
     Request, Response, ResumeBody, Scope, ScopesArguments, ScopesBody, SetBreakpointsArguments,
-    SetDataBreakpointsArguments, SetExceptionBreakpointsArguments, SetVariableArguments,
-    SetVariableBody, Source, SourceArguments, SourceBody, StackFrame, StackTraceArguments,
-    StackTraceBody, Thread, ThreadArguments, ThreadsBody, Variable, VariablesArguments,
-    VariablesBody,
+    SetDataBreakpointsArguments, SetExceptionBreakpointsArguments, SetPromptArguments,
+    SetPromptBody, SetVariableArguments, SetVariableBody, Source, SourceArguments, SourceBody,
+    StackFrame, StackTraceArguments, StackTraceBody, Thread, ThreadArguments, ThreadsBody,
+    Variable, VariablesArguments, VariablesBody,
 };
 use crate::reference::{Reference, ScopeKind, ScopeRef};
 use runa_bin::{Event as HandlerEvent, FunctionId, GlobalValue, InstructionId, RunaBin};
@@ -358,6 +358,19 @@ impl DebugSession {
             Command::Context => self.context(request),
             Command::AgentContext => self.agent_context(request),
             Command::AgentAsk => self.agent_ask(request),
+            Command::SetPrompt => {
+                let arguments: SetPromptArguments = DebugSession::arguments(request)?;
+                self.change(request, |_, run| {
+                    DebugSession::apply(
+                        &mut run.machine,
+                        DebugCommand::Prompt {
+                            prompt: arguments.prompt.clone(),
+                        },
+                    )?;
+                    let prompt = run.machine.prompt_text().to_string();
+                    Ok(serde_json::to_value(SetPromptBody { prompt }).unwrap_or(Json::Null))
+                })
+            }
             Command::Fork => self.fork(request),
             Command::Diff => self.diff(request),
             Command::Events => {
@@ -1349,6 +1362,10 @@ impl DebugSession {
                     (
                         "subject".to_string(),
                         frame_text(frame.map(|frame| frame.subject.as_str())),
+                    ),
+                    (
+                        Machine::MACHINE_PROMPT_NAME.to_string(),
+                        Value::text(machine.prompt_text()),
                     ),
                 ])
             }

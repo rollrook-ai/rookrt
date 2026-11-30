@@ -138,6 +138,8 @@ pub enum Command {
     AgentContext,
     /// Ask a copy of the run's agent, made where the run stands, a question.
     AgentAsk,
+    /// Give the run its prompt, or another, before it begins.
+    SetPrompt,
 }
 
 impl Command {
@@ -431,6 +433,20 @@ pub struct AnswerArguments {
     /// The job the question is from; the session's own agent's when left out.
     #[serde(default)]
     pub job: Option<String>,
+}
+
+/// The arguments of `setPrompt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPromptArguments {
+    /// The prompt: the words the run starts from.
+    pub prompt: String,
+}
+
+/// What `setPrompt` gives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPromptBody {
+    /// The run's prompt now.
+    pub prompt: String,
 }
 
 /// The arguments of `context`: a point, or the end of the run.
