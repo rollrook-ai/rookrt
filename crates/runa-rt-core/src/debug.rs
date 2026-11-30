@@ -584,7 +584,33 @@ impl Machine {
             .collect()
     }
 
+    /// Where a breakpoint on a line stops: before the statements on it, or, on the line a task or
+    /// handler is declared on, before its first statement, as it is entered.
     fn places_on_line(&self, file: usize, line: usize) -> Vec<Place> {
+        let list_entered: Vec<Place> = self
+            .program
+            .source_map
+            .list_functions
+            .iter()
+            .filter(|function_map| {
+                function_map.span.start.line == line
+                    && self
+                        .program
+                        .function(function_map.function)
+                        .is_some_and(|function| function.file == file)
+            })
+            .filter_map(|function_map| {
+                let statement = function_map.list_statements.first()?;
+                let pc = statement.list_entries.first()?;
+                Some(Place {
+                    function: function_map.function,
+                    pc: *pc,
+                })
+            })
+            .collect();
+        if !list_entered.is_empty() {
+            return list_entered;
+        }
         self.program
             .statements_on_file_line(file, line)
             .into_iter()

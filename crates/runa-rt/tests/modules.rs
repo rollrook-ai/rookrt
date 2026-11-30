@@ -284,3 +284,90 @@ fn real_cookbooks_stop_step_and_inspect_in_their_modules() {
         smoke(Path::new(root));
     }
 }
+
+/// Start the two-file cookbook under the debugger, stopped before its first statement.
+fn start_multi_at_entry(rt: &Rt, session: &str) {
+    let program = compile_cookbook(&[
+        ("cookbook.toml", MANIFEST),
+        ("main.runa", MAIN),
+        (DIAGNOSE_FILE, DIAGNOSE),
+    ]);
+    let path = rt.compiled(&program, session);
+    rt.start_compiled(&path, session, &["--mode", "debug"]);
+}
+
+/// Continue once from a stop, then let the fake agent end its turns until the run rests; where it
+/// stopped, as `paused`, and the steps it was handed on the way.
+fn continue_to_rest(rt: &Rt, session: &str) -> (Json, Vec<String>) {
+    let went = rt.json(&["debug", "--session", session, "continue"]);
+    let mut list_handed: Vec<String> = went["instruction"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    for _ in 0..SMOKE_TURNS {
+        let inspect = request(rt, session, "inspect", json!({}));
+        if body(&inspect)["run"]["status"]["status"] == "paused" {
+            return (body(&inspect)["run"]["paused"].clone(), list_handed);
+        }
+        list_handed.extend(rt.stop("claude", session));
+    }
+    panic!("the run never came to rest");
+}
+
+#[test]
+fn one_continue_from_entry_reaches_a_breakpoint_in_another_file() {
+    let rt = Rt::new("entry-modules");
+    start_multi_at_entry(&rt, "m3");
+    let line = line_with(DIAGNOSE, "Done diagnosing.");
+    rt.json(&[
+        "debug",
+        "--session",
+        "m3",
+        "break",
+        &format!("{DIAGNOSE_FILE}:{line}"),
+    ]);
+    let (paused, list_handed) = continue_to_rest(&rt, "m3");
+    assert_eq!(paused["file"], DIAGNOSE_FILE);
+    assert_eq!(paused["line"], line);
+    assert_eq!(paused["reason"]["type"], "breakpoint");
+    assert_eq!(list_handed.len(), 2, "{list_handed:?}");
+}
+
+#[test]
+fn a_breakpoint_on_a_task_line_stops_as_the_task_begins() {
+    let rt = Rt::new("task-line");
+    start_multi_at_entry(&rt, "m4");
+    let header = line_with(DIAGNOSE, "task diagnose");
+    let shown = rt.json(&[
+        "debug",
+        "--session",
+        "m4",
+        "break",
+        &format!("{DIAGNOSE_FILE}:{header}"),
+    ]);
+    assert_eq!(
+        shown["state"]["breakpoints"][0]["target"],
+        json!({"type": "line", "line": header, "file": DIAGNOSE_FILE})
+    );
+    let (paused, list_handed) = continue_to_rest(&rt, "m4");
+    assert_eq!(paused["file"], DIAGNOSE_FILE);
+    assert_eq!(paused["line"], line_with(DIAGNOSE, "let found"));
+    assert_eq!(list_handed.len(), 1, "{list_handed:?}");
+    let refused = rt.run(
+        &[
+            "debug",
+            "--session",
+            "m4",
+            "break",
+            &format!("{DIAGNOSE_FILE}:2"),
+        ],
+        "",
+    );
+    assert!(
+        refused.stderr.contains("no statement is on line 2"),
+        "{}",
+        refused.stderr
+    );
+}
