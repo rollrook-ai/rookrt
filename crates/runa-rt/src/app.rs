@@ -7,7 +7,7 @@ use runa_bin::{AskForm, Event as HandlerEvent, RunaBin};
 use runa_rt_core::{
     AgentQuery, AnswerValue, AnsweredBy, BreakTarget, DataFlow, DebugCommand, Env, FlowError,
     ForkChange, ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunDiff,
-    RunError, RunOptions, RunStore, StoreError, SystemShell, WindowPick,
+    RunError, RunOptions, RunStore, StoreError, SystemShell, Typed, WindowPick,
 };
 use runa_rt_debug::{DebugServer, DebugSession, Message, RunTarget, ServeError};
 use serde_json::json;
@@ -132,9 +132,27 @@ impl App {
             } => {
                 let program = App::read_program(&program)?;
                 let task = program.start.map(|_| Machine::start_task_name(&program));
+                let list_parameters: Vec<serde_json::Value> = program
+                    .start
+                    .and_then(|start| program.function(start.function))
+                    .map(|function| {
+                        function
+                            .list_params
+                            .iter()
+                            .map(|param| {
+                                json!({
+                                    "name": param.name,
+                                    "type": param.type_spec.as_ref().map(Typed::spec_text),
+                                    "default": param.default.as_ref().map(Typed::repr),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Ok(App::pretty(&json!({
                     "task": task,
                     "params": Machine::start_parameters(&program),
+                    "parameters": list_parameters,
                 })))
             }
             Command::Hook { harness, event } => {

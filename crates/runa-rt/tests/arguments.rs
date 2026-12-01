@@ -126,7 +126,26 @@ fn run_params_names_the_start_task_and_the_parameters_it_takes() {
     let program = rt.program(RELEASE, "s1");
     assert_eq!(
         rt.json(&["run", "params", "--program", &program]),
-        serde_json::json!({"task": "release", "params": ["version", "signed"]})
+        serde_json::json!({
+            "task": "release",
+            "params": ["version", "signed"],
+            "parameters": [
+                {"name": "version", "type": "str", "default": null},
+                {"name": "signed", "type": "bool", "default": null},
+            ],
+        })
+    );
+    let program = rt.program(
+        "from runa import Do, Start\n\ndef batch(files: list[str], count: int = 2, note=\"none\"):\n    Do(f\"{count}\")\n\nStart(batch)\n",
+        "s3",
+    );
+    assert_eq!(
+        rt.json(&["run", "params", "--program", &program])["parameters"],
+        serde_json::json!([
+            {"name": "files", "type": "list[str]", "default": null},
+            {"name": "count", "type": "int", "default": "2"},
+            {"name": "note", "type": null, "default": "'none'"},
+        ])
     );
     let program = rt.program(
         "from runa import Do, OnIdle\n\n@OnIdle\ndef idle():\n    Do(\"x\")\n",
@@ -134,6 +153,6 @@ fn run_params_names_the_start_task_and_the_parameters_it_takes() {
     );
     assert_eq!(
         rt.json(&["run", "params", "--program", &program]),
-        serde_json::json!({"task": null, "params": []})
+        serde_json::json!({"task": null, "params": [], "parameters": []})
     );
 }
