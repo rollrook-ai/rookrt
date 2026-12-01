@@ -618,7 +618,9 @@ if sys.argv[1:3] == ["run", "start"] and os.environ.get("FAKE_RUNA_RT_REFUSE"):
 elif sys.argv[1:3] == ["run", "start"]:
     print(json.dumps({"run": "r1", "session": sys.argv[sys.argv.index("--session") + 1]}))
 elif sys.argv[1:3] == ["run", "params"]:
-    print(json.dumps({"task": "release", "params": ["version", "notes"]}))
+    print(json.dumps({"task": "release", "params": ["version", "notes", "count"], "parameters": [
+        {"name": "version", "type": "str", "default": None}, {"name": "notes", "type": None, "default": None},
+        {"name": "count", "type": "int", "default": "1"}]}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "Stop":
     print(json.dumps({"decision": "block", "reason": "[cookbook pb, line 2] Step one.", "systemMessage": "cookbook warning: w"}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
@@ -780,9 +782,13 @@ class CookbookRunTest(FakeRunaRtTest):
 
     def test_the_picker_asks_a_line_for_each_start_parameter(self) -> None:
         stderr = io.StringIO()
-        with mock.patch.object(sys, "stdin", io.StringIO("2.4\nit's done\n")), mock.patch.object(sys, "stderr", stderr):
+        with mock.patch.object(sys, "stdin", io.StringIO("2.4\nit's done\n\n")), mock.patch.object(sys, "stderr", stderr):
             self.assertEqual(rook_client.CookbookRun.ask_arguments("pb"), {"version": "2.4", "notes": "it's done"})
-        self.assertIn("version: ", stderr.getvalue())
+        self.assertIn("version (str): ", stderr.getvalue())
+        self.assertIn("notes: ", stderr.getvalue())
+        self.assertIn("count (int, empty for 1): ", stderr.getvalue())
+        with mock.patch.object(sys, "stdin", io.StringIO("2.4\n\n3\n")), mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.CookbookRun.ask_arguments("pb"), {"version": "2.4", "notes": "", "count": "3"})
         with mock.patch.object(sys, "stdin", io.StringIO("2.4\n")), mock.patch.object(sys, "stderr", stderr):
             with self.assertRaises(rook_client.RookClientError):
                 rook_client.CookbookRun.ask_arguments("pb")

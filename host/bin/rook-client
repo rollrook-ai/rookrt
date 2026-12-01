@@ -1173,21 +1173,37 @@ class RookRuntime:
         return map_args
 
     @classmethod
-    def parameters_of(cls, program: Path) -> list[str]:
+    def parameters_of(cls, program: Path) -> list[dict[str, str | None]]:
         """The parameters of the task a program starts, whose values a run of it is launched with.
 
         Args:
             program: the compiled program
 
         Returns:
-            their names, in order; empty when it starts no task or one that takes none
+            each parameter, in order, as its `name`, its annotated `type` and its `default` as Python writes
+            it (None for none); empty when it starts no task or one that takes none
 
         Raises:
             RookClientError: if runa-rt cannot read the program
         """
         map_params = json.loads(cls.call(["run", "params", "--program", str(program)]))
-        list_params = map_params.get("params") if isinstance(map_params, dict) else None
-        return [str(name) for name in list_params] if isinstance(list_params, list) else []
+        if not isinstance(map_params, dict):
+            return []
+        list_described = map_params.get("parameters")
+        if isinstance(list_described, list):
+            return [
+                {
+                    "name": str(map_param.get("name")),
+                    "type": map_param.get("type") if isinstance(map_param.get("type"), str) else None,
+                    "default": map_param.get("default") if isinstance(map_param.get("default"), str) else None,
+                }
+                for map_param in list_described
+                if isinstance(map_param, dict)
+            ]
+        list_params = map_params.get("params")
+        if not isinstance(list_params, list):
+            return []
+        return [{"name": str(name), "type": None, "default": None} for name in list_params]
 
     @classmethod
     def binary(cls) -> Path | None:
@@ -1456,7 +1472,8 @@ class CookbookRun:
     @classmethod
     def ask_arguments(cls, cookbook_id: str) -> dict[str, str]:
         """Ask the person at the picker for a value for each parameter of the task the cookbook's program
-        starts, one line of text each, on the terminal the picker runs in.
+        starts, one line of text each, on the terminal the picker runs in; an empty line leaves a parameter
+        with a default at its default.
 
         Args:
             cookbook_id: the cookbook just loaded
@@ -1475,13 +1492,17 @@ class CookbookRun:
         list_params = RookRuntime.parameters_of(program)
         if list_params:
             sys.stderr.write(f"\n  {cookbook_id} starts with {len(list_params)} value(s) to give:\n")
-        for name in list_params:
-            sys.stderr.write(f"    {name}: ")
+        for map_param in list_params:
+            name = str(map_param["name"])
+            list_notes = [note for note in (map_param["type"], map_param["default"] and f"empty for {map_param['default']}") if note]
+            sys.stderr.write(f"    {name}{' (' + ', '.join(list_notes) + ')' if list_notes else ''}: ")
             sys.stderr.flush()
             line = sys.stdin.readline()
             if not line:
                 raise RookClientError(f"no value given for {name}")
-            map_args[name] = line.rstrip("\n")
+            value = line.rstrip("\n")
+            if value or map_param["default"] is None:
+                map_args[name] = value
         return map_args
 
     @classmethod
