@@ -80,8 +80,8 @@ pub struct FrameView {
     pub function: FunctionId,
     /// The function's name.
     pub name: String,
-    /// The instruction it is at: its next, or, for a frame that started the one above it with a
-    /// `run` or a job run in turn, that call.
+    /// The instruction it is at: its next; the call, for a frame whose call runs the frame above
+    /// it; the spawn, for one whose job runs in turn above it.
     pub pc: InstructionId,
     /// That instruction's line.
     pub line: usize,
@@ -172,9 +172,13 @@ impl Machine {
     /// [`RunError::NoVariable`] when nothing of that name is there.
     pub fn print(&self, name: &str, job: Option<&str>) -> Result<Constant, RunError> {
         self.evaluate_text(name, job).map_err(|error| match error {
-            RunError::BadExpression { .. } => RunError::NoVariable {
-                name: name.to_string(),
-            },
+            RunError::BadExpression { message }
+                if message.starts_with(ExpressionParser::PARSER_NO_NAME) =>
+            {
+                RunError::NoVariable {
+                    name: name.to_string(),
+                }
+            }
             other => other,
         })
     }
