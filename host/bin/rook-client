@@ -344,6 +344,34 @@ class RookHooks:
         return []
 
     @classmethod
+    def is_hooked(cls, harness: str, list_arguments: list[str]) -> bool:
+        """Whether a harness was started with rook's hooks, read from its command line: Claude Code given
+        rook's settings file with `--settings`, Codex given hooks with `-c hooks.<event>=`. A harness started
+        by hand has neither, and reports nothing through rook.
+
+        Args:
+            harness: `claude` or `codex`
+            list_arguments: its command line, its program first
+
+        Returns:
+            True for one with rook's hooks, and for any other harness
+        """
+        if harness == "claude":
+            for index, argument in enumerate(list_arguments):
+                given = argument.partition("=")[2] if argument.startswith(cls.HOOKS_CLAUDE_FLAG + "=") else ""
+                if argument == cls.HOOKS_CLAUDE_FLAG and index + 1 < len(list_arguments):
+                    given = list_arguments[index + 1]
+                if given.endswith(cls.HOOKS_CLAUDE_FILE):
+                    return True
+            return False
+        if harness == "codex":
+            return any(
+                argument == cls.HOOKS_CODEX_FLAG and list_arguments[index + 1].startswith("hooks.")
+                for index, argument in enumerate(list_arguments[:-1])
+            )
+        return True
+
+    @classmethod
     def ensure(cls) -> None:
         """Write rook's hook files when either is missing, as an install from before rook kept them did not."""
         if cls.claude_file().is_file() and cls.codex_file().is_file():

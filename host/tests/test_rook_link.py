@@ -40,6 +40,7 @@ class RecordingTyper:
         self.is_pane_running = False
         self.presence_when_stopped = "exited"
         self.screen_text = ""
+        self.hooked: bool | None = True
 
     def press(self, agent_pane: object, key: str) -> None:
         self.list_pressed.append(key)
@@ -64,6 +65,9 @@ class RecordingTyper:
 
     def runs_agent(self, agent_pane: object) -> bool:
         return self.is_pane_running
+
+    def is_hooked(self, agent_pane: object) -> bool | None:
+        return self.hooked
 
     def screen(self, agent_pane: object) -> str:
         return self.screen_text
@@ -152,6 +156,47 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.process(accepts_prompts=True)
         self.assertEqual(self.typer.list_typed, ["hello"])
         self.assertEqual(rook_client.Mailbox.take(SESSION), [])
+
+    def test_a_session_without_rooks_hooks_gets_each_message_typed_at_once_whatever_it_was_seen_as(self) -> None:
+        self.start_session()
+        self.typer.hooked = False
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        self.desk.accept(self.delivery("d-1", "first"))
+        self.desk.accept(self.delivery("d-22", "second"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["first"])
+        self.assertIn("without rook's hooks", str(self.outcome("d-1")["reason"]))
+        self.assertEqual(rook_client.Mailbox.take(SESSION), [])
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["first"])
+        with mock.patch.object(rook_link.time, "time", return_value=time.time() + rook_link.DeliveryDesk.DESK_UNHOOKED_GAP_SECONDS + 1):
+            self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["first", "second"])
+
+    def test_a_message_held_before_the_hooks_were_found_missing_is_typed_and_taken_from_the_mailbox(self) -> None:
+        self.start_session()
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        self.desk.accept(self.delivery("d-1", "hello"))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.outcome("d-1")["status"], "waiting")
+        self.typer.hooked = False
+        with mock.patch.object(rook_link.time, "time", return_value=time.time() + rook_link.DeliveryDesk.DESK_HOOKS_CHECK_SECONDS + 1):
+            self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_typed, ["hello"])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertEqual(rook_client.Mailbox.take(SESSION), [])
+
+    def test_each_sessions_hooks_are_told_to_roost_as_they_change(self) -> None:
+        self.start_session()
+        self.typer.hooked = False
+        rook_link.SessionWatch._map_told_hooked.clear()
+        [event] = rook_link.SessionWatch.hook_changes(self.desk)
+        self.assertEqual((event["actor"], event["verb"], event["detail"]), ({"kind": "agent", "id": SESSION}, "hooks", {"is_hooked": False}))
+        self.assertEqual(rook_link.SessionWatch.hook_changes(self.desk), [])
+        self.typer.hooked = True
+        with mock.patch.object(rook_link.time, "time", return_value=time.time() + rook_link.DeliveryDesk.DESK_HOOKS_CHECK_SECONDS + 1):
+            [again] = rook_link.SessionWatch.hook_changes(self.desk)
+        self.assertEqual(again["detail"], {"is_hooked": True})
 
     def test_two_prompts_wait_for_the_agent_to_take_the_first(self) -> None:
         self.start_session()
@@ -678,6 +723,38 @@ class SessionWatchTest(AgentInPaneTest):
 
 
 @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class HarnessArgumentsTest(unittest.TestCase):
+    """A pane's harness, found under its shell in what `ps` lists, and whether it has rook's hooks."""
+
+    LISTING = (
+        "  10     1 -zsh\n"
+        "  11    10 node /usr/local/bin/claude --settings /home/u/.config/rook/claude-settings.json -- go\n"
+        "  20     1 -bash\n"
+        "  21    20 claude --dangerously-skip-permissions -r\n"
+        "  30     1 -bash\n"
+        "  31    30 codex -c hooks.Stop=[{hooks=[]}] resume s-1\n"
+    )
+
+    def arguments(self, root_pid: int, harness: str) -> list[str] | None:
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=self.LISTING, stderr="")
+        with mock.patch.object(rook_link.subprocess, "run", return_value=completed):
+            return rook_link.PaneTyper.harness_arguments_under(root_pid, harness)
+
+    def test_a_harness_started_with_rooks_hooks_is_told_from_one_started_by_hand(self) -> None:
+        with_hooks = self.arguments(10, "claude")
+        self.assertEqual(with_hooks[:3], ["/usr/local/bin/claude", "--settings", "/home/u/.config/rook/claude-settings.json"])
+        self.assertTrue(rook_client.RookHooks.is_hooked("claude", with_hooks))
+        by_hand = self.arguments(20, "claude")
+        self.assertFalse(rook_client.RookHooks.is_hooked("claude", by_hand))
+        self.assertTrue(rook_client.RookHooks.is_hooked("codex", self.arguments(30, "codex")))
+        self.assertFalse(rook_client.RookHooks.is_hooked("codex", ["codex", "resume", "s-1"]))
+        self.assertTrue(rook_client.RookHooks.is_hooked("claude", ["claude", "--settings=/x/claude-settings.json"]))
+        self.assertEqual(self.arguments(20, "codex"), [])
+        with mock.patch.object(rook_link.subprocess, "run", side_effect=OSError("no ps")):
+            self.assertIsNone(rook_link.PaneTyper.harness_arguments_under(10, "claude"))
+            self.assertTrue(rook_link.PaneTyper.is_running_under(10, "claude"))
+
+
 class PaneTyperTest(unittest.TestCase):
     """Typing into a pane of a tmux server of the test's own, never the user's."""
 
