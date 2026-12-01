@@ -1808,6 +1808,10 @@ class TranscriptLines:
 
     TRANSCRIPT_TOOL_KEYS = ("command", "file_path", "path", "pattern", "url", "description", "prompt", "skill")
     TRANSCRIPT_TOOL_MAX_CHARS = 200
+    """A command that sends a message through rook, shown whole up to this, so whoever reads the tail reads the
+    message as it was sent, not its first words."""
+    TRANSCRIPT_MESSAGE_PATTERN = re.compile(r"\brook(?:-client)?\s+(?:message|team\s+send)\b")
+    TRANSCRIPT_MESSAGE_MAX_CHARS = 20_000
 
     @classmethod
     def readable(cls, raw: bytes) -> list[str]:
@@ -1889,7 +1893,12 @@ class TranscriptLines:
                 if isinstance(found, list):
                     found = " ".join(str(part) for part in found)
                 if isinstance(found, str) and found:
-                    return found.replace("\n", " ")[: cls.TRANSCRIPT_TOOL_MAX_CHARS]
+                    limit = (
+                        cls.TRANSCRIPT_MESSAGE_MAX_CHARS
+                        if cls.TRANSCRIPT_MESSAGE_PATTERN.search(found)
+                        else cls.TRANSCRIPT_TOOL_MAX_CHARS
+                    )
+                    return found.replace("\n", " ")[:limit]
             return ""
         return str(value)[: cls.TRANSCRIPT_TOOL_MAX_CHARS]
 

@@ -232,6 +232,18 @@ class TranscriptLinesTest(unittest.TestCase):
         )
 
 
+class TranscriptMessageLinesTest(unittest.TestCase):
+    def test_a_message_sent_through_rook_reads_whole_while_other_commands_are_cut(self) -> None:
+        message = "rook team send t-1 --thread x '" + "关回暂停，" * 80 + "再去掉这句并打开 dispatch。'"
+        other = "echo " + "x" * 500
+        raw = "\n".join(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": command}},
+        ]}}) for command in (message, other)).encode()
+        list_lines = rook_client.TranscriptLines.readable(raw)
+        self.assertEqual(list_lines[0], f"[tool Bash] {message}")
+        self.assertEqual(len(list_lines[1]), len("[tool Bash] ") + rook_client.TranscriptLines.TRANSCRIPT_TOOL_MAX_CHARS)
+
+
 class CookbookEventsTest(unittest.TestCase):
     def test_a_loaded_cookbook_is_followed_and_its_skills_mounted(self) -> None:
         map_resolved = {"id": "backend-review", "skills": [{"skill_id": "review"}, {"skill_id": "lint"}]}
