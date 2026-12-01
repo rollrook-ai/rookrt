@@ -1383,9 +1383,11 @@ impl Machine {
                             let value = evaluator.from_constant(&constant);
                             evaluator.assign(&Target::Slot { slot: dest }, value)
                         });
-                        if stored.is_ok() {
-                            self.log_slot(thread, dest, WrittenBy::Call);
+                        if let Err(failure) = stored {
+                            self.raise(thread, failure);
+                            return;
                         }
+                        self.log_slot(thread, dest, WrittenBy::Call);
                     }
                     self.step_past(thread);
                 }
