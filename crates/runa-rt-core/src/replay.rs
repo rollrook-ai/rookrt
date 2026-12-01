@@ -2,6 +2,7 @@ use crate::error::RunError;
 use crate::event::{Event, EventBody, Input, ShResult};
 use crate::machine::{Env, Machine};
 use crate::shell::RecordedShell;
+use crate::windows::Window;
 use crate::state::RunState;
 use runa_bin::RunaBin;
 
@@ -109,7 +110,15 @@ impl<'a> Replay<'a> {
                 _ => None,
             })
             .collect();
-        let mut shell = RecordedShell::new(list_results);
+        let list_found: Vec<Vec<Window>> = list_events
+            .iter()
+            .filter(|event| event.seq > from && until.is_none_or(|until| event.seq <= until))
+            .filter_map(|event| match &event.body {
+                EventBody::WindowsFound { list_windows, .. } => Some(list_windows.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut shell = RecordedShell::with_windows(list_results, list_found);
         if let Some(until) = until {
             machine.stop_at(until);
         }

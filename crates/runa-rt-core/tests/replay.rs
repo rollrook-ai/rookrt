@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use runa_rt_core::{
     AnswerValue, Constant, EventBody, Mode, Replay, ReplayError, RunStore, ScriptedShell,
-    StoreError,
+    StoreError, Window,
 };
 
 const RELEASE: &str = r#"from runa import Ask, Defer, Do, Fail, Sh, Start
@@ -208,4 +208,21 @@ fn a_snapshot_behind_the_log_is_brought_up_to_it_and_a_torn_last_line_is_left_ou
     );
     drop(opened);
     assert!(store.open("r1").is_ok());
+}
+
+#[test]
+fn a_run_that_found_windows_replays_with_the_windows_it_found() {
+    let source = "from runa import Do, GetWindows, Start\n\ndef main():\n    windows = GetWindows(\"Safari\")\n    Do(f\"Read {windows[0].title}\")\n\nStart(main)\n";
+    let shell = ScriptedShell::new().with_windows(vec![vec![Window {
+        id: "7".to_string(),
+        app: "Safari".to_string(),
+        title: "Docs".to_string(),
+    }]]);
+    let mut run = Driver::with(source, Some("claude"), Mode::Use, shell);
+    assert_step(run.stop(), "Read Docs");
+    assert_eq!(run.count("windows_found"), 1);
+    let rebuilt = Replay::new(run.machine.program(), &run.list_log)
+        .rebuild()
+        .unwrap();
+    assert_eq!(rebuilt.state(), run.machine.state());
 }

@@ -64,4 +64,4 @@ pub use store::{OpenRun, RunStore, StoreError};
 pub use transcript::{AgentEntry, EntryRole, Transcript};
 pub use typed::Typed;
 pub use view::{FrameView, Inspection, ThreadView};
-pub use windows::{Window, WindowHost, WindowPick};
+pub use windows::{RecordedWindows, RollRookWindows, Window, WindowHost, WindowPick};

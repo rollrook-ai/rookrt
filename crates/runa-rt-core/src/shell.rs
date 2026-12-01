@@ -1,5 +1,5 @@
 use crate::event::ShResult;
-use crate::windows::WindowHost;
+use crate::windows::{RecordedWindows, RollRookWindows, Window, WindowHost};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -26,12 +26,15 @@ pub trait Shell {
 #[derive(Debug, Clone)]
 pub struct SystemShell {
     timeout: Duration,
+    /// RollRook's window host, where RollRook runs.
+    windows: Option<RollRookWindows>,
 }
 
 /// Gives back, in order, the results a run's log recorded, for a replay.
 #[derive(Debug, Clone, Default)]
 pub struct RecordedShell {
     list_results: VecDeque<ShResult>,
+    windows: RecordedWindows,
     /// The commands asked for that the log held no result for.
     pub list_missing: Vec<String>,
 }
@@ -40,6 +43,8 @@ pub struct RecordedShell {
 #[derive(Debug, Clone, Default)]
 pub struct ScriptedShell {
     list_rules: Vec<(String, ShResult)>,
+    /// The windows its window host finds, query by query; no host when none.
+    windows: Option<RecordedWindows>,
     /// The commands asked for, in order.
     pub list_commands: Vec<String>,
 }
@@ -57,12 +62,16 @@ impl SystemShell {
     pub fn new() -> SystemShell {
         SystemShell {
             timeout: SystemShell::SHELL_TIMEOUT,
+            windows: RollRookWindows::find(),
         }
     }
 
     /// A shell with another time limit.
     pub fn with_timeout(timeout: Duration) -> SystemShell {
-        SystemShell { timeout }
+        SystemShell {
+            timeout,
+            windows: RollRookWindows::find(),
+        }
     }
 
     /// The last characters of a command's output, at most the limit.
@@ -95,6 +104,12 @@ impl Default for SystemShell {
 }
 
 impl Shell for SystemShell {
+    fn window_host(&mut self) -> Option<&mut dyn WindowHost> {
+        self.windows
+            .as_mut()
+            .map(|windows| windows as &mut dyn WindowHost)
+    }
+
     fn run(&mut self, command: &str, project: &str) -> ShResult {
         let started = Instant::now();
         let failed = |out: String, started: Instant| ShResult {
@@ -155,7 +170,16 @@ impl RecordedShell {
     pub fn new(list_results: Vec<ShResult>) -> RecordedShell {
         RecordedShell {
             list_results: list_results.into(),
+            windows: RecordedWindows::default(),
             list_missing: Vec::new(),
+        }
+    }
+
+    /// A shell giving these results, and these windows to the window queries, each in order.
+    pub fn with_windows(list_results: Vec<ShResult>, list_found: Vec<Vec<Window>>) -> RecordedShell {
+        RecordedShell {
+            windows: RecordedWindows::new(list_found),
+            ..RecordedShell::new(list_results)
         }
     }
 
@@ -166,6 +190,10 @@ impl RecordedShell {
 }
 
 impl Shell for RecordedShell {
+    fn window_host(&mut self) -> Option<&mut dyn WindowHost> {
+        Some(&mut self.windows)
+    }
+
     fn run(&mut self, command: &str, _project: &str) -> ShResult {
         match self.list_results.pop_front() {
             Some(result) => result,
@@ -188,6 +216,12 @@ impl ScriptedShell {
         ScriptedShell::default()
     }
 
+    /// Give the shell a window host finding these windows, query by query.
+    pub fn with_windows(mut self, list_found: Vec<Vec<Window>>) -> ScriptedShell {
+        self.windows = Some(RecordedWindows::new(list_found));
+        self
+    }
+
     /// Give a result to every command containing a text; the rule given last wins.
     pub fn on(mut self, fragment: &str, ok: bool, out: &str) -> ScriptedShell {
         self.list_rules.push((
@@ -204,6 +238,12 @@ impl ScriptedShell {
 }
 
 impl Shell for ScriptedShell {
+    fn window_host(&mut self) -> Option<&mut dyn WindowHost> {
+        self.windows
+            .as_mut()
+            .map(|windows| windows as &mut dyn WindowHost)
+    }
+
     fn run(&mut self, command: &str, _project: &str) -> ShResult {
         self.list_commands.push(command.to_string());
         self.list_rules
@@ -223,6 +263,51 @@ impl Shell for ScriptedShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rollrooks_host_asks_over_its_socket_and_reads_the_windows_found() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("runa-rt-windows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("c.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let mut stream = stream;
+            writeln!(
+                stream,
+                r#"{{"windows":{{"listWindows":[{{"id":"7","app":"Safari","title":"Docs"}}]}}}}"#
+            )
+            .unwrap();
+            line
+        });
+        let mut host = RollRookWindows::at(socket.clone());
+        let found = host.app_windows("Safari").unwrap();
+        assert_eq!(
+            found,
+            vec![Window {
+                id: "7".to_string(),
+                app: "Safari".to_string(),
+                title: "Docs".to_string(),
+            }]
+        );
+        let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+        assert_eq!(request, serde_json::json!({"windows": {"query": {"app": {"name": "Safari"}}}}));
+        std::fs::remove_file(&socket).unwrap();
+        assert_eq!(
+            host.stage_windows(),
+            Err(Window::WINDOW_NO_HOST.to_string())
+        );
+        assert_eq!(
+            RollRookWindows::read_answer(r#"{"failure":{"message":"no stage"}}"#),
+            Err("no stage".to_string())
+        );
+    }
 
     #[test]
     fn a_command_runs_in_the_project_and_keeps_its_output_and_status() {
