@@ -749,10 +749,17 @@ impl Machine {
                     Caller::Handler { handler } => handler,
                     Caller::Start | Caller::Call { .. } | Caller::Job { .. } => 0,
                 };
+                let name = self
+                    .program
+                    .list_handlers
+                    .get(handler)
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_default();
                 self.emit(
                     thread,
                     EventBody::HandlerDeclined {
                         handler,
+                        name,
                         frame: frame.id,
                     },
                 );

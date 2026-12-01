@@ -640,15 +640,18 @@ impl Machine {
             return;
         }
         queue_thread.list_queue.push(entry.clone());
-        let event = self
+        let (event, name) = self
             .program
             .list_handlers
             .get(entry.handler)
-            .map_or(HandlerEvent::Idle, |handler| handler.event);
+            .map_or((HandlerEvent::Idle, String::new()), |handler| {
+                (handler.event, handler.name.clone())
+            });
         self.emit(
             thread,
             EventBody::HandlerQueued {
                 handler: entry.handler,
+                name,
                 event,
                 subject: entry.subject,
             },

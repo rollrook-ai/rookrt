@@ -201,6 +201,9 @@ pub enum EventBody {
     HandlerQueued {
         /// The handler's index in the program's handlers.
         handler: usize,
+        /// Its name, its `def`'s.
+        #[serde(default)]
+        name: String,
         /// Its event.
         event: HandlerEvent,
         /// What set it off.
@@ -210,6 +213,9 @@ pub enum EventBody {
     HandlerDeclined {
         /// The handler.
         handler: usize,
+        /// Its name, its `def`'s.
+        #[serde(default)]
+        name: String,
         /// Its frame.
         frame: u64,
     },
