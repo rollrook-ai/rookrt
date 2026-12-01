@@ -1878,6 +1878,11 @@ class RunLogForwarder:
         elif str(kind).startswith("job_"):
             map_detail["text"] = f"{map_event.get('job')} {map_event.get('name') or ''}".strip()
             map_detail["outcome"] = cls._shown(map_event.get("error") or map_event.get("result") or map_event.get("agent_id"))
+        elif kind in ("raised", "defer_failed"):
+            map_detail["text"] = cls._shown((map_event.get("failure") or {}).get("message"))
+            map_detail["outcome"] = str((map_event.get("failure") or {}).get("kind") or "")
+        elif kind == "printed":
+            map_detail["text"] = str(map_event.get("text") or "")
         else:
             for key in ("question", "text", "message", "error", "name", "how"):
                 if map_event.get(key):
@@ -1886,21 +1891,49 @@ class RunLogForwarder:
 
     @staticmethod
     def _shown(value: object) -> str:
-        """A value of the log in a few words: text as it is, a tagged value by its content."""
-        if isinstance(value, dict):
-            if "text" in value:
-                value = value["text"]
-            elif "yes" in value:
-                value = value["yes"]
-            elif "items" in value:
-                value = value["items"]
-            elif "code" in value:
-                return f"exit {value['code']}"
+        """A value of the log in a few words: a typed value as Python shows it, text as it is, an answer by its
+        content, windows by their titles."""
+        if isinstance(value, dict) and "type" in value:
+            return RunLogForwarder._typed(value)
+        if isinstance(value, dict) and isinstance(value.get("windows"), list):
+            return ", ".join(str(pick.get("title") or pick.get("index") or "") for pick in value["windows"] if isinstance(pick, dict)) or "none"
         if isinstance(value, bool):
             return "yes" if value else "no"
         if isinstance(value, str):
             return value
         return json.dumps(value, ensure_ascii=False) if value is not None else ""
+
+    @staticmethod
+    def _typed(value: dict[str, object]) -> str:
+        """A typed value of runa-rt's log (`{"type": "int", "value": 3}`) as Python's str() shows it, Runa's own
+        types by what they hold."""
+        kind = value.get("type")
+        if kind == "none":
+            return "None"
+        if kind == "bool":
+            return "True" if value.get("value") else "False"
+        if kind in ("int", "float", "str"):
+            return str(value.get("value"))
+        if kind in ("list", "tuple"):
+            list_items = value.get("items") if isinstance(value.get("items"), list) else []
+            return json.dumps([RunLogForwarder._typed(item) if isinstance(item, dict) else item for item in list_items], ensure_ascii=False)
+        if kind == "dict":
+            list_entries = value.get("entries") if isinstance(value.get("entries"), list) else []
+            return json.dumps({RunLogForwarder._typed(entry[0]): RunLogForwarder._typed(entry[1])
+                               for entry in list_entries if isinstance(entry, list) and len(entry) == 2}, ensure_ascii=False)
+        if kind == "sh_result":
+            return f"exit {value.get('code')}"
+        if kind == "job":
+            return str(value.get("id") or "")
+        if kind == "window":
+            return f"the window {value.get('title')} of {value.get('app')}"
+        if kind == "skill":
+            return f"the skill {value.get('name')}"
+        if kind == "failure":
+            return f"{value.get('failure')}: {value.get('message')}"
+        if kind == "range":
+            return f"range({value.get('start')}, {value.get('stop')}, {value.get('step')})"
+        return json.dumps(value, ensure_ascii=False)
 
 
 class AutoUpdate:

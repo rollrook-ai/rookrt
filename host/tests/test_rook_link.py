@@ -984,6 +984,14 @@ class RunLogForwarderTest(RookHomeTest):
             {"seq": 4, "at_ms": 1795685882000, "thread": 0, "kind": "sh", "command": "make test",
              "result": {"ok": False, "out": "y" * 9000, "code": 2, "duration_ms": 10}},
         ]
+        self.list_typed = [
+            {"seq": 6, "at_ms": 1795685883000, "thread": 0, "kind": "slot_written", "frame": 1, "slot": 0, "name": "files",
+             "value": {"type": "list", "items": [{"type": "str", "value": "a.rs"}, {"type": "int", "value": 2}]}, "by": "program"},
+            {"seq": 7, "at_ms": 1795685883000, "thread": 0, "kind": "raised",
+             "failure": {"kind": "KeyError", "message": "'k'", "cause": None}},
+            {"seq": 8, "at_ms": 1795685883000, "thread": 0, "kind": "answered", "question": "Which?", "form": "choice",
+             "answer": {"value": "minor", "why": "small", "by": "agent"}},
+        ]
         self.log.write_text("".join(json.dumps(line) + "\n" for line in self.list_lines) + '{"seq": 5, "kin')
 
     def queued(self) -> list[dict[str, object]]:
@@ -1005,6 +1013,14 @@ class RunLogForwarderTest(RookHomeTest):
             handle.write('d": "finished"}\n')
         self.assertEqual(rook_link.RunLogForwarder.forward(), 1)
         self.assertEqual(self.queued()[-1]["detail"]["status"], "done")
+
+    def test_typed_values_and_failures_go_in_a_few_words(self) -> None:
+        self.log.write_text("".join(json.dumps(line) + "\n" for line in self.list_lines + self.list_typed))
+        self.assertEqual(rook_link.RunLogForwarder.forward(), 7)
+        written, raised, answered = (event["detail"] for event in self.queued()[-3:])
+        self.assertEqual((written["text"], written["outcome"]), ("files", '["a.rs", "2"]'))
+        self.assertEqual((raised["text"], raised["outcome"]), ("'k'", "KeyError"))
+        self.assertEqual((answered["outcome"], answered["why"]), ("minor", "small"))
 
 if __name__ == "__main__":
     unittest.main()
