@@ -1,11 +1,11 @@
-# Run state, version 1
+# Run state, version 2
 
 `runs/<run>/state.json` is a snapshot of a run after the input it last applied: what replaying its event log ([event-log.md](event-log.md)) against its runa-bin gives back, kept so a hook does not replay the whole log each time. It is never ahead of the log; when it is behind, or missing, opening the run replays what it lacks. The Rust type is `RunState` in `crates/runa-rt-core/src/state.rs`, which this page describes. It is the shape runa-bin's "What runtime state refers to" sketches, with threads for subagents.
 
 ```json
 {
   "format": "runa-rt-state",
-  "version": 1,
+  "version": 2,
   "run_id": "demo",
   "session_id": "s1",
   "cookbook": "release",
@@ -21,7 +21,8 @@
       "id": 0, "job": null,
       "stack": [
         { "id": 1, "function": 0, "pc": 1,
-          "slots": [ { "kind": "text", "text": "2.4" }, null ],
+          "slots": [ { "type": "str", "value": "2.4" }, { "type": "list", "object": 0 }, null ],
+          "heap": { "objects": [ { "kind": "list", "items": [ { "type": "str", "value": "a.py" } ] } ] },
           "error": "", "result": null, "defers": [], "jobs": [],
           "ending": null, "subject": "", "caller": { "by": "start" } }
       ],
@@ -48,19 +49,19 @@
 
 | Field | Is |
 |---|---|
-| `format`, `version` | `runa-rt-state` and 1; a snapshot of another format or version is ignored and the log replayed |
+| `format`, `version` | `runa-rt-state` and 2; a snapshot of another format or version is ignored and the log replayed |
 | `run_id`, `session_id` | the run, and the session whose hooks drive it (`null` for a fork not yet given one) |
 | `cookbook` | the name the agent is told the steps come from |
-| `project` | where `sh` runs, and what edited paths are made relative to |
+| `project` | where `Sh` runs, and what edited paths are made relative to |
 | `program_hash` | the `hash` of the runa-bin's one source, or of each of its `sources` in order, joined by `+`; a state is never resumed against another program |
 | `mode` | `use`, or `debug`: only a run in debug mode stops at breakpoints or takes debugger changes |
-| `harness`, `model` | what the hooks said; `agent.harness` and `agent.model` read them, and `spawn` runs a job in turn on any harness but `claude` |
-| `status` | `running`, `waiting` (on the session's own agent), `paused` (by the debugger or a fork), `done` (nothing left until a handler fires), or `failed` with `error`; a failed run takes inputs but runs nothing |
+| `harness`, `model` | what the hooks said; `agent.harness` and `agent.model` read them, and `Async` runs a job in turn on any harness but `claude` |
+| `status` | `running`, `waiting` (on the session's own agent), `paused` (by the debugger or a fork), `done` (nothing left until a handler fires), or `failed` with `error`: the start task or a handler ended with a failure no `try` caught, or the run went past what it may compute without a step ([event-log.md](event-log.md#effects)); a failed run takes inputs but runs nothing |
 | `seq` | the last event written; the log past it is what a resume replays |
-| `jobs` | each job by id (`j1`, `j2`, …): `function`, `name`, `status` (`starting`, `running`, `in_turn`, `done`), `agent_id`, `thread`, `result`, `error` |
+| `jobs` | each job by id (`j1`, `j2`, …): `function`, `name`, `status` (`starting`, `running`, `in_turn`, `done`), `agent_id`, `thread`, `result` (what its task returned, a constant, or the subagent's last reply as a `str` when it returned nothing), `error` (the message of the failure it ended with, else empty) and `failure` (that failure, left out when it did not fail), which reading `job.result` raises |
 | `job_count`, `frame_count` | counters for the next job and frame ids |
 | `is_ruled` | whether the rules have been told this session |
-| `is_idle_fired` | whether `on idle` has fired since the last prompt |
+| `is_idle_fired` | whether `@OnIdle` handlers have fired since the last prompt |
 | `prompt` | the run's prompt, the words it started from, which the program reads as `prompt`; `null` while the run waits for the session's first prompt to take as its own ([hooks.md](hooks.md#the-runs-prompt)) |
 | `prompt_by` | where the prompt came from: `launch` (`--prompt`, `--prompt-file` or `RUNA_RT_PROMPT`), `first_prompt` (the session's first prompt), `debugger` (set before the run began), `none` (none came before the run began, so it is empty); `null` while it waits |
 | `is_prompt_told` | whether the agent has the prompt: told it, or given it as its own first message |
@@ -68,17 +69,17 @@
 
 ## Threads
 
-A thread is one agent running the program. Thread 0 is the session's own agent; `spawn` on Claude Code adds a thread for the subagent that runs the job, and the job's frame is pushed there. A job run in turn (Codex, or a subagent's own `spawn`) is a frame on the spawning thread.
+A thread is one agent running the program. Thread 0 is the session's own agent; `Async` on Claude Code adds a thread for the subagent that runs the job, and the job's frame is pushed there. A job run in turn (Codex, or a subagent's own `Async`) is a frame on the spawning thread.
 
 | Field | Is |
 |---|---|
 | `job` | the job a subagent's thread runs |
 | `stack` | the frames, the innermost last |
-| `pending` | what the thread waits on from its agent: `step` (`text`, `line`, and `job` for the step that starts a subagent), `ask` (`form`, `question`, `line`, `answer` once given), or `wait` (`jobs`, `line`); each with `file`, the file of `line` as the runa-bin's `sources` name it |
-| `reminders` | how many turns ended with the question unanswered |
+| `pending` | what the thread waits on from its agent: `step` (`text`, `line`, `job` for the step that starts a subagent, and `windows`, the windows its `on=` gives computer use on), `ask` (`form`: `yes`, `text`, `list`, `choice`, `window` or `windows`; `question`, `line`, `answer` once given, `options` for a choice, `among` for a window question asked among a list, `windows` as for a step, and `rejected`, the last answer of a choice that was none of its options), or `wait` (`jobs`, `line`); each with `file`, the file of `line` as the runa-bin's `sources` name it. `windows`, `options`, `among` and `rejected` are left out when empty; a window is `{"id", "app", "title"}` |
+| `reminders` | how many turns ended with the question unanswered, or answered with none of a choice's options |
 | `notices` | rule changes to tell the agent with its next step |
 | `queue` | handlers due (`handler`, `subject`), run before the next instruction |
-| `warnings` | `warn` texts not yet shown to the user |
+| `warnings` | `Warn` texts not yet shown to the user |
 
 ## Frames
 
@@ -86,14 +87,20 @@ A thread is one agent running the program. Thread 0 is the session's own agent; 
 |---|---|
 | `id` | unique in the run; events name frames by it |
 | `function`, `pc` | the function and the next instruction, or, while the thread yields, the instruction it yields at |
-| `slots` | the frame's slots, `null` until written. A value is tagged by `kind`: `text` (`text`), `list` (`items`), `answer` (`yes`), `command` (`ok`, `out`, `code`), `job` (`job`), and a loop's own `cursor` (`items`, `next`) and `counter` (`count`) |
-| `error` | empty until a task it ran fails; while it ends, why |
-| `result` | what `return` gave |
-| `defers` | the kept defers, last kept last: `region` and the captured `values` (`slot`, `value`) |
+| `slots` | the frame's slots, `null` until written, each a value as runa-eval holds it, tagged by `type`: `none`, `bool`, `int`, `float`, `str` (`value`); `tuple` (`items`); `range` (`start`, `stop`, `step`); `sh_result` (`ok`, `out`, `code`); `job` (`id`); `window` (`id`, `app`, `title`); `skill` (`name`, `path`); `failure` (`failure`: `kind`, `message`, `cause`); `list` and `dict` (`object`, the index of the list or dict in `heap`); and a `for` loop's `cursor` (`source`, `next`), which the program never reads |
+| `heap` | the lists and dicts the frame's values hold, `{"objects": [...]}`: each `{"kind": "list", "items"}` or `{"kind": "dict", "dict": [[key, value], …]}`, in insertion order. Within a frame, two slots holding the same object share it, as Python shares a list; a value that leaves the frame is a copy (below) |
+| `error` | empty while it runs; while it ends, the message of the failure it ends with, else empty |
+| `result` | what `return` gave, a constant; `null` for none |
+| `failure` | the failure it ends with, `{"kind", "message", "cause"}` (`kind` one of `Failure`, `ValueError`, `TypeError`, `KeyError`, `IndexError`, `ZeroDivisionError`), which its caller raises again at its call; left out when it does not fail |
+| `defers` | the kept defers, last kept last: `region` and the captured `values` (`slot`, `value`, a constant; `null` for a slot not written). An inline `Defer(f, …)` captures its arguments; a block `@Defer` captures nothing and reads the frame's slots as they are when it runs |
 | `jobs` | the jobs it started, waited for before its defers run |
-| `ending` | `null`, or `how` (`ran_out`, `returned`, `failed`, `errored`) and `stage`: `jobs` (waiting for them), `defers` (about to run the next, or pop), `in_defer` (with `region`) |
+| `ending` | `null`, or `how` (`ran_out`, `returned`, `failed`) and `stage`: `jobs` (waiting for them), `defers` (about to run the next, or pop), `in_defer` (with `region`) |
 | `subject` | what set a handler off |
 | `caller` | `start`, `handler` (`handler`), `call` (`dest`: where the caller keeps the value), or `job` (`job`) |
+
+A frame's `pc` stays at its call while a task it called runs, so a backtrace shows the line of the call, and a failure the callee ends with is raised there.
+
+Values outside a frame are runa-bin's **constants**, tagged by `type` as runa-bin's [Constants and types](https://github.com/rollrook-ai/runa-cc/blob/main/docs/runa-bin.md#constants-and-types) describes: `{"type": "str", "value": "x"}`, `{"type": "int", "value": 3}`, `{"type": "list", "items": [...]}`, `{"type": "dict", "entries": [[key, value], …]}`, `{"type": "sh_result", "ok", "out", "code"}`, `{"type": "job", "id": "j1"}`, `{"type": "failure", "failure": "ValueError", "message": "…"}`, and so on. A value that crosses frames is copied as a constant: a call's or a job's arguments, what `return` gives, a job's result, an inline defer's captured arguments. A list passed to a task and changed there is not changed in the caller.
 
 ## The debugger's part
 
@@ -101,4 +108,4 @@ A thread is one agent running the program. Thread 0 is the session's own agent; 
 
 ## Compatibility
 
-Fields are only added. A snapshot that does not read as this version (an older one missing a field, or another `format` or `version`) is ignored, and the run is rebuilt from its log. A snapshot is a cache: deleting it loses nothing.
+Fields are only added. A snapshot that does not read as this version (an older one missing a field, or another `format` or `version`) is ignored, and the run is rebuilt from its log. A snapshot is a cache: deleting it loses nothing. Version 2 came with runa-bin 5, whose values are typed: version 1 snapshots, and the logs and programs of the runs they belong to, are of runa-bin 1 to 4, which this runtime no longer reads.

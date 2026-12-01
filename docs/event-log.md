@@ -1,4 +1,4 @@
-# The event log, version 1
+# The event log, version 2
 
 Every run is an append-only log of events, `runs/<run>/events.jsonl` under the state directory, one JSON object a line. The log is the run's source of truth: it holds every input that moved the run (the start, each hook, each answer, each debugger command) and every effect those inputs had. Feeding the inputs again, in order, to a run of the same runa-bin gives back the same events and the same state; `state.json` ([state.md](state.md)) is only a snapshot that saves replaying the whole log. The Rust types are `Event`, `EventBody` and `Input` in `crates/runa-rt-core/src/event.rs`.
 
@@ -18,7 +18,9 @@ Every run is an append-only log of events, `runs/<run>/events.jsonl` under the s
 | `location` | where the thread's innermost frame was as it happened: the frame's id, its function, its instruction (`pc`), that instruction's span, from the runa-bin's source map, and `file`, the file the function is written in as the runa-bin's `sources` name it (`optimize/diagnose.runa` in a cookbook of many files; left out for source compiled from a string, and in logs from before programs had many files). Left out when nothing was running in the thread |
 | `kind` | what happened; the other fields are the kind's, below |
 
-A span is runa-bin's: lines and columns from 1, columns in characters, byte offsets from 0, in `file`. Every event that reports a line (`told`, `step_done`, `answered`, `sh`, `warned`, `runtime_error`, `paused`, `resumed`, …) reports it through `location`, so it names its file there.
+A span is runa-bin's: lines and columns from 1, columns in characters, byte offsets from 0, in `file`. Every event that reports a line (`told`, `step_done`, `answered`, `sh`, `warned`, `printed`, `raised`, `paused`, `resumed`, …) reports it through `location`, so it names its file there.
+
+Values are runa-bin's constants, tagged by `type` ([runa-bin's constants](https://github.com/rollrook-ai/runa-cc/blob/main/docs/runa-bin.md#constants-and-types)): `{"type": "str", "value": "2.4"}`, `{"type": "int", "value": 3}`, `{"type": "bool", "value": true}`, `{"type": "none"}`, `{"type": "list", "items": [...]}`, `{"type": "dict", "entries": [[key, value], …]}`, `{"type": "sh_result", "ok": true, "out": "…", "code": 0}`, `{"type": "job", "id": "j1"}`, `{"type": "window", "id", "app", "title"}`, `{"type": "failure", "failure": "ValueError", "message": "…"}`, and so on. A value is logged as a copy, whole, as it was when the event was written. A failure an event carries in its own right (`raised`, `defer_failed`, a frame's or a job's `failure`) is runa-eval's: `{"kind": "ValueError", "message": "…", "cause": null}`, `cause` another such failure for one raised `from` it.
 
 ## Inputs
 
@@ -26,50 +28,55 @@ A span is runa-bin's: lines and columns from 1, columns in characters, byte offs
 
 | `type` | Fields | Comes from |
 |---|---|---|
-| `start` | `options`: `run_id`, `session_id`, `cookbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false), `args` (the run's arguments: each parameter of the task `start` names, mapped to a string, an array of strings or a boolean, given by `runa-rt run start --args` or `RUNA_RT_ARGS`; absent when there are none), `prompt` (the run's prompt, given by `runa-rt run start --prompt`, `--prompt-file` or `RUNA_RT_PROMPT`; absent when none was, and the run takes the session's first prompt) | `runa-rt run start`, or `runa-rt fork` |
+| `start` | `options`: `run_id`, `session_id`, `cookbook`, `project`, `mode` (`use`, `debug`), `harness`, `model`, `fork`, `stop_on_entry` (a run in debug mode stops before anything runs; absent, as in logs from before it, is false), `args` (the run's arguments: each parameter of the task `Start` names, mapped to its text as `runa-rt run start --args` or `RUNA_RT_ARGS` gave it, a JSON string as it is and any other JSON value as its JSON text; read by the parameter's annotation as the run starts, [hooks.md](hooks.md#run-arguments); absent when there are none), `prompt` (the run's prompt, given by `runa-rt run start --prompt`, `--prompt-file` or `RUNA_RT_PROMPT`; absent when none was, and the run takes the session's first prompt) | `runa-rt run start`, or `runa-rt fork` |
 | `harness` | `harness`, `model` | a hook from a harness or model the run has not seen yet |
 | `context` | `is_session_start`, `prompt` | `SessionStart` (`prompt` null) and `UserPromptSubmit` |
 | `tool` | `tool_name`, `tool_input`, `agent_id` | `PostToolUse` |
 | `turn_ended` | `tokens` (null unless the payload says) | `Stop` |
 | `subagent_turn_ended` | `agent_id`, `job` (the job its transcript names, the first time), `last_message` | Claude Code's `SubagentStop` |
-| `answer` | `job`, `answer`: `value` (`true`/`false`, a list of text, or text), `why`, `by` (`agent`, `debugger`, `fork`) | `runa-rt answer` |
-| `debug` | `command`, tagged by `command`: `break` (`target`; a line's is `{"type": "line", "line", "file"}`, `file` the entry's when left out), `delete` (`id`), `clear` (`line`, and `file` when not the entry's), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`, `job`), `answer` (`value`, `why`, `job`), `prompt` (`prompt`) | `runa-rt debug …` |
+| `answer` | `job`, `answer`: `value`, `why`, `by` (`agent`, `debugger`, `fork`). `value` is `true` or `false` for a yes-or-no question, an array of strings for a list, a string for text or a choice (checked against the choice's options as the turn ends), or `{"windows": [...]}` for a window or windows question, each pick `{"index": n}` (its number in the list asked among, from 1) or `{"app": "…", "title": "…"}`, and `{"windows": []}` for none | `runa-rt answer` |
+| `debug` | `command`, tagged by `command`: `break` (`target`; a line's is `{"type": "line", "line", "file"}`, `file` the entry's when left out), `delete` (`id`), `clear` (`line`, and `file` when not the entry's), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`: a Python literal as text, `"'2.4.1'"`, `"[1, 2]"`; `job`), `answer` (`value`, as JSON, `why`, `job`), `prompt` (`prompt`) | `runa-rt debug …` |
 | `resume` | | going on from where a fork stopped its run |
 
-An input the run refuses (an answer of the wrong form, a debugger command in use mode, …) is not written: it changed nothing.
+An input the run refuses (an answer of the wrong form, a debugger command in use mode, a `set` whose value is not a literal, …) is not written: it changed nothing. An answer to a choice that is none of its options is of the right form: it is written, and the question is asked again as the turn ends.
 
 ## Effects
 
 | `kind` | Fields | Written when |
 |---|---|---|
-| `told` | `what` (`step`, `question`, `reminder`, `wait`, `spawn`, `rules`, `prompt`), `text` (as the program wrote it; for `prompt`, the run's prompt), `prompt` (everything handed over) | the agent is handed something; `prompt` when it is told the run's prompt, which its program does not read, or that the cookbook leads from the prompt just submitted |
+| `told` | `what` (`step`, `question`, `reminder`, `wait`, `spawn`, `rules`, `prompt`), `text` (as the program wrote it, shown as text; for `prompt`, the run's prompt), `prompt` (everything handed over) | the agent is handed something; `prompt` when it is told the run's prompt, which its program does not read, or that the cookbook leads from the prompt just submitted |
 | `step_done` | `text` | the agent ends the turn it was handed a step for |
-| `answered` | `question`, `form`, `answer` | an answer is taken for the pending question |
-| `unanswered` | `question` | a question goes unanswered past its third reminder |
-| `sh` | `command`, `result`: `ok`, `out` (stdout then stderr, its last 20,000 characters), `code` (-1 for a timeout or a failure to start), `duration_ms` | a command runs |
-| `slot_written` | `frame`, `slot`, `name` (from the source map, `null` for a temporary), `value`, `by` (`program`, `call`, `debugger`) | `let`, `ask`, `sh`, a `for` item, a `call`'s returned value, a job handle, `set` |
+| `answered` | `question`, `form` (`yes`, `text`, `list`, `choice`, `window`, `windows`), `answer` | an answer is taken for the pending question |
+| `unanswered` | `question` | a question goes unanswered past its third reminder, a choice answered with none of its options counting as unanswered; `raised` follows, with `Failure("the question on line N went unanswered")` |
+| `sh` | `command`, `result`: `ok`, `out` (stdout then stderr, its last 20,000 characters), `code` (-1 for a timeout or a failure to start), `duration_ms` | `Sh` runs a command |
+| `windows_found` | `query` (`app`, `window`, `stage`), `app` and `title` (left out when not given), `windows` (each `id`, `app`, `title`) | the window host answers `GetWindows`, `GetWindow` or `StageWindows`; where there is no host the query raises instead ([hooks.md](hooks.md#windows)) |
+| `slot_written` | `frame`, `slot`, `name` (from the source map, `null` for a temporary), `value` (a constant), `by` (`program`, `call`, `debugger`) | an assignment (to an item of a list or dict too, written as the whole variable), an answer, `Sh`, a window query, a `for` item, a call's returned value, a job handle, a failure an `except` keeps, a method called on a variable (`items.append(x)`), the debugger's `set`. Only the variable written is logged: another that shares the same list or dict in the frame is not written again |
 | `branch` | `holds`, `target` | a branch tests its condition |
-| `loop_started` | `items` | a `for` begins |
-| `loop_round` | `round` (from 1; 0 when the loop is over), `item` | a `for` or `while` head |
-| `frame_pushed` | `frame`, `callee`, `name`, `caller` (`by`: `start`, `handler` with `handler`, `call` with `dest`, `job` with `job`), `args`, `subject` | `start`, a handler, `call`, a job |
-| `frame_ending` | `frame`, `how` (`ran_out`, `returned`, `failed`, `errored`), `error`, `result` | `end`, `return`, `fail`, a runtime error |
-| `frame_popped` | `frame`, `error`, `result` | the frame's jobs and defers are done |
-| `defer_kept` | `frame`, `region`, `values` (each `slot` and `value`) | `defer` |
+| `loop_started` | `value` (what the loop walks, as it was when the walk began) | a `for` begins |
+| `loop_round` | `round` (from 1; 0 when the loop is over), `item` (a `for` loop's item, a constant; `null` for a `while`) | a `for` or `while` head |
+| `frame_pushed` | `frame`, `callee`, `name`, `caller` (`by`: `start`, `handler` with `handler`, `call` with `dest`, `job` with `job`), `args` (copies of the arguments, constants), `subject` | `Start`, a handler, a call, a job |
+| `frame_ending` | `frame`, `how` (`ran_out`, `returned`, `failed`), `error` (the failure's message, else empty), `result`, `failure` (left out when it does not fail) | the body's end, `return`, a failure no try region of the frame catches |
+| `frame_popped` | `frame`, `error`, `result`, `failure` | the frame's jobs and defers are done; a caller's call then keeps `result`, or raises `failure` |
+| `defer_kept` | `frame`, `region`, `values` (each `slot` and `value`, a copy) | `Defer`, or a block `@Defer`, which captures nothing |
 | `defer_run` | `frame`, `region`, `values` | a kept defer starts, its captured slots given back |
-| `warned` | `text` | `warn` |
-| `runtime_error` | `message` | an instruction cannot run: a slot not set, `for` over what is not a list, an unanswered question, … |
+| `defer_failed` | `frame`, `region`, `failure` | a failure escapes a defer region; the frame's next defer runs |
+| `warned` | `text` | `Warn` |
+| `printed` | `text` | `print`: the line goes to the log only, never to the agent or the user |
+| `raised` | `failure` | a failure is raised at the instruction: by `raise` or `Fail`, by an expression (a `KeyError`, a `TypeError`, a limit), by a type check of a task's arguments or return value, by an unanswered question, by a window query with no host, by the step budget, or again at a call whose callee ended failed |
+| `caught` | `target` | a try region of the frame catches the failure just raised; the run goes on at `target` |
+| `runtime_error` | `message` | a fault in the runtime itself, which no `try` catches: a failure raised while a frame waits for its jobs or between its defers, a defer region the runa-bin does not have |
 | `handler_queued` | `handler`, `event`, `subject` | an event matches a handler |
-| `handler_declined` | `handler`, `frame` | a handler's `if` does not hold |
-| `job_spawned` | `job`, `task`, `name`, `is_in_turn` | `spawn` |
+| `handler_declined` | `handler`, `frame` | a handler's `when=` does not hold |
+| `job_spawned` | `job`, `task`, `name`, `is_in_turn` | `Async` |
 | `job_attached` | `job`, `agent_id` | a subagent takes a job |
-| `job_done` | `job`, `result`, `error` | a job's frame is popped, or its subagent gave up on it |
-| `job_result` | `job`, `result` | a job that returned nothing takes its subagent's last reply |
+| `job_done` | `job`, `result`, `error`, `failure` | a job's frame is popped, or its subagent gave up on it (`the subagent stopped before its task ended`); a failed job does not fail the frame that started it |
+| `job_result` | `job`, `result` (a `str`) | a job that returned nothing takes its subagent's last reply |
 | `waiting` / `joined` | `jobs` | a thread starts waiting for jobs / they are done |
 | `paused` | `reason` (`type`: `breakpoint` with `id`, `watch` with `id` and `name`, `step`, `next`, `finish`, `pause`, `fork`, `entry`) | the run stops |
 | `resumed` | `by` | the run goes on from a stop |
 | `breakpoint_set` / `breakpoint_cleared` | `breakpoint` / `id` | `break`, `watch` / `delete`, `clear` |
 | `finished` | | nothing is left to run until a handler is set off again |
-| `run_failed` | `error` | more than 1,000 instructions ran without a yield |
+| `run_failed` | `error` | the run gives up, its status `failed`: the start task or a handler ended failed (`error` is the failure's message); or, between two yields, the program ran out of its step budget a fourth time (`Machine::MACHINE_BUDGET_REFILLS_MAX` is 3; each time the failure is raised, for a `try` to catch, with a full budget again), or ran more than 5,000,000 instructions (`Machine::MACHINE_INSTRUCTIONS_MAX`) ([hooks.md](hooks.md#the-step-budget)) |
 | `prompt_set` | `prompt`, `by` (`first_prompt`, `debugger`, `none`) | the run takes the session's first prompt as its own, the debugger gives it one before it begins, or it begins with none and its prompt is empty; a prompt given at launch is the `start` input's |
 
 ## Replaying
@@ -77,7 +84,7 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 `Replay` (`crates/runa-rt-core/src/replay.rs`) rebuilds a run:
 
 1. The first event must be a `start` input; a run of the runa-bin is made from its options.
-2. Each later input is applied in order, with its own `at_ms` as the time, and with every `sh` given, in order, the result an `sh` event of the log recorded, so no command runs again.
+2. Each later input is applied in order, with its own `at_ms` as the time, and with every `Sh` given, in order, the result an `sh` event of the log recorded, so no command runs again. A replay has no window host, so its window queries raise as a run's do today; `windows_found` results are not yet fed back.
 3. Every event the replay writes is compared with the one the log holds; the first that differs is an error (`Diverged`), as is a command the log has no result for. A log only replays against the program it ran (the snapshot names its `source.hash`, and a changed program writes different events).
 
 `Replay::resume` does the same from a snapshot, feeding only the events past the snapshot's `seq`. `runa-rt replay --run R` rebuilds a run from its log alone and says whether it matches its snapshot. `Replay::rebuild_to(Some(n))` stops just after event `n`; the context at a point ([data-flow.md](data-flow.md)) is read that way.
@@ -88,4 +95,6 @@ An input is applied under the run's lock (`runs/<run>/lock`, an exclusive `flock
 
 ## Versioning
 
-The log has no header: its version is that of the `start` input's reader. Kinds and fields are only ever added; a kind is never renamed or given another meaning. A change an old reader would misread is a new version of this page, with the runtime reading both.
+The log has no header: its version is that of the `start` input's reader. Within a version, kinds and fields are only ever added; a kind is never renamed or given another meaning. A change an old reader would misread is a new version of this page.
+
+Version 2 came with runa-bin 5, which replaces runa-bin 1 to 4 outright. Its values are typed constants where version 1 had `text`, `list`, `answer`, `command` and `job` values; `frame_ending`'s `how` lost `errored`; `loop_started` carries `value` in place of `items`; failures travel as `raised`, `caught`, `defer_failed` and the `failure` fields, and `runtime_error` is left to faults of the runtime. No reader reads both: a version 1 log belongs to a runa-bin this runtime no longer reads, so it is neither resumed nor replayed.

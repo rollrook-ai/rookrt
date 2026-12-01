@@ -24,9 +24,11 @@ Starting an agent in a rook pane offers you a cookbook in a popup; `Ctrl+t` `p`
 raises the same picker, so you can change a pane's cookbook with an agent already
 running in it. The agent is told on its next turn. When the cookbook's program
 starts a task that takes parameters, the picker then asks for a value for each,
-one line of text apiece, and keeps them on the pane (`@rook-cookbook-args`, as
-JSON) for the run to start with; taking another cookbook clears them. A run that
-cannot start, as one missing a value, is shown to the user as the next turn starts.
+one line of text apiece, showing each one's type and default; an empty line
+leaves a parameter with a default at its default. It keeps them on the pane (`@rook-cookbook-args`, as
+JSON) for the run to start with, which reads each by its parameter's annotation;
+taking another cookbook clears them. A run that cannot start, as one missing a
+value or given one its type does not read, is shown to the user as the next turn starts.
 
 The same works from anywhere roost reaches: `rook cookbook <agent> <cookbook> [text]`
 asks the agent's rook to load the cookbook into the agent's project in place of the
