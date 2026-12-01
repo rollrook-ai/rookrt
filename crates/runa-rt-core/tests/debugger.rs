@@ -888,3 +888,15 @@ fn a_turn_ending_while_stopped_after_an_answer_takes_it() {
     assert_eq!(run.machine.state().list_threads[0].pending, None);
     assert_step(run.command(DebugCommand::Continue).unwrap().text, "Ship.");
 }
+
+#[test]
+fn a_value_that_is_not_a_literal_is_refused_with_how_to_write_text() {
+    assert_eq!(
+        Machine::parse_literal("two").unwrap_err().to_string(),
+        "two is not a Python literal: write text in quotes, as 'two'"
+    );
+    assert_eq!(
+        Machine::parse_literal("[1,").unwrap_err().to_string(),
+        "[1, is not a Python literal: the expression ends too soon"
+    );
+}

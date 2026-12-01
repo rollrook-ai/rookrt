@@ -24,6 +24,8 @@ enum Token {
 }
 
 impl<'a> ExpressionParser<'a> {
+    /// How a failure to resolve a name begins.
+    pub const PARSER_NO_NAME: &'static str = "no variable named";
     /// The operators, longest first, so `//` is read before `/`.
     const PARSER_OPERATORS: [&'static str; 26] = [
         "**", "//", "==", "!=", "<=", ">=", "+", "-", "*", "/", "%", "<", ">", "(", ")", "[", "]",
@@ -628,8 +630,12 @@ impl<'a> ExpressionParser<'a> {
             dotted = longer;
             self.position += 2;
         }
-        (self.resolve)(&dotted)
-            .ok_or_else(|| format!("no variable named {dotted} where the run is"))
+        (self.resolve)(&dotted).ok_or_else(|| {
+            format!(
+                "{} {dotted} where the run is",
+                ExpressionParser::PARSER_NO_NAME
+            )
+        })
     }
 }
 

@@ -239,13 +239,21 @@ impl Machine {
     ///
     /// [`RunError::BadExpression`] when the text is not a literal.
     pub fn parse_literal(text: &str) -> Result<Constant, RunError> {
-        let expr = ExpressionParser::parse_literal(text)
-            .map_err(|message| RunError::BadExpression { message })?;
-        Evaluator::<ConstantHost<'_>>::eval_constant(&expr, 0, &[]).map_err(|failure| {
-            RunError::BadExpression {
-                message: failure.message,
+        let not_literal = |message: String| RunError::BadExpression {
+            message: format!("{} is not a Python literal: {message}", text.trim()),
+        };
+        let expr = ExpressionParser::parse_literal(text).map_err(|message| {
+            if message.starts_with(ExpressionParser::PARSER_NO_NAME) {
+                not_literal(format!(
+                    "write text in quotes, as {}",
+                    Evaluator::<ConstantHost<'_>>::repr_str(text.trim())
+                ))
+            } else {
+                not_literal(message)
             }
-        })
+        })?;
+        Evaluator::<ConstantHost<'_>>::eval_constant(&expr, 0, &[])
+            .map_err(|failure| not_literal(failure.message))
     }
 
     /// What a name reads where a frame is, as an expression.
