@@ -12,7 +12,8 @@ use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
 /// Turns the events of a run's log into the protocol's events: a stop into `stopped`, going on
-/// into `continued`, what the agent is told, answers, commands, warnings and errors into `output`,
+/// into `continued`, what the agent is told, answers, commands, prints, warnings, failures raised and
+/// errors into `output`,
 /// the end of the run into `terminated`, a subagent's job into `thread`, and a breakpoint set or
 /// cleared into `breakpoint`. Every other event is left out; the log keeps it.
 pub struct EventMapper<'a> {
@@ -96,6 +97,21 @@ impl<'a> EventMapper<'a> {
                 event,
                 EventMapper::CATEGORY_IMPORTANT,
                 &format!("warning: {text}"),
+            ),
+            EventBody::Printed { text } => self.output(event, EventMapper::CATEGORY_STDOUT, text),
+            EventBody::Raised { failure } => self.output(
+                event,
+                EventMapper::CATEGORY_STDERR,
+                &format!("raised {}: {}", failure.kind.as_str(), failure.message),
+            ),
+            EventBody::DeferFailed { failure, .. } => self.output(
+                event,
+                EventMapper::CATEGORY_STDERR,
+                &format!(
+                    "a defer failed, and the next runs: {}: {}",
+                    failure.kind.as_str(),
+                    failure.message
+                ),
             ),
             EventBody::RuntimeError { message } => self.output(
                 event,

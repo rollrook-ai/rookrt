@@ -174,3 +174,60 @@ fn the_capabilities_offer_ask_and_event_filters() {
         true
     );
 }
+
+#[test]
+fn prints_and_failures_raised_reach_the_debugger_as_output() {
+    let build = runa_cc::compiler::Compiler::build(&runa_cc::source::SourceFile::new(
+        Some("t.runa".to_string()),
+        "from runa import Do, Start\n\ndef main():\n    Do(\"x\")\n\nStart(main)\n",
+    ));
+    let program = build.runa_bin.unwrap();
+    let map_jobs = std::collections::BTreeMap::new();
+    let mapper = runa_rt_debug::EventMapper::new(&program, &map_jobs);
+    let failure = runa_rt_core::Failure::new(runa_bin::FailureKind::KeyError, "'k'");
+    let list_bodies = [
+        runa_rt_core::EventBody::Printed {
+            text: "3 kept".to_string(),
+        },
+        runa_rt_core::EventBody::Raised {
+            failure: failure.clone(),
+        },
+        runa_rt_core::EventBody::DeferFailed {
+            frame: 1,
+            region: runa_bin::RegionId(0),
+            failure,
+        },
+    ];
+    let list_events: Vec<runa_rt_core::Event> = list_bodies
+        .into_iter()
+        .enumerate()
+        .map(|(index, body)| runa_rt_core::Event {
+            seq: index as u64 + 1,
+            at_ms: 0,
+            thread: 0,
+            location: None,
+            body,
+        })
+        .collect();
+    let list_outputs: Vec<(String, String)> = mapper
+        .map(&list_events)
+        .into_iter()
+        .map(|message| {
+            (
+                message.body["category"].as_str().unwrap().to_string(),
+                message.body["output"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        list_outputs,
+        [
+            ("stdout".to_string(), "3 kept\n".to_string()),
+            ("stderr".to_string(), "raised KeyError: 'k'\n".to_string()),
+            (
+                "stderr".to_string(),
+                "a defer failed, and the next runs: KeyError: 'k'\n".to_string()
+            ),
+        ]
+    );
+}
