@@ -530,27 +530,27 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertEqual([(delivery.kind, delivery.map_options) for delivery in list_sent], [("cookbook", {"cookbook": "review"})])
 
     def test_an_edit_to_a_cookbook_is_proposed_only_when_the_program_still_parses(self) -> None:
-        source = 'rule "be brief"\ntask go\n  do "Go."\nstart go\n'
+        source = 'from runa import Do, Rule, Start\n\nRule("be brief")\n\ndef go():\n    Do("Go.")\n\nStart(go)\n'
         self.server.default_space().catalog.create("cookbook", {"id": "review", "name": "Review", "source": source})
         output = self.run_client([
-            "propose", "edit-cookbook", "review", "--lines", "3",
-            "--text", '  do "Read the diff."\n  do "Go."', "--summary", "read first",
+            "propose", "edit-cookbook", "review", "--lines", "6",
+            "--text", '    Do("Read the diff.")\n    Do("Go.")', "--summary", "read first",
         ])
         proposal = json.loads(output.splitlines()[0])["proposal"]
         self.assertEqual((proposal["action"], proposal["cookbook"], proposal["agent_title"], proposal["text"]), ("edit_cookbook", "review", "Review", "read first"))
         self.assertEqual(proposal["payload"], {
-            "start_line": 3,
-            "end_line": 3,
-            "original": '  do "Go."\n',
-            "replacement": '  do "Read the diff."\n  do "Go."\n',
+            "start_line": 6,
+            "end_line": 6,
+            "original": '    Do("Go.")\n',
+            "replacement": '    Do("Read the diff.")\n    Do("Go.")\n',
         })
         self.assertEqual(self.server.default_space().cookbooks.get("review").source, source)
         stderr = io.StringIO()
         with mock.patch.object(sys, "stderr", stderr):
-            self.assertEqual(rook_client.main(["propose", "edit-cookbook", "review", "--lines", "3", "--text", "  dance"]), 1)
-            self.assertEqual(rook_client.main(["propose", "edit-cookbook", "review", "--lines", "4-9", "--text", "x"]), 1)
+            self.assertEqual(rook_client.main(["propose", "edit-cookbook", "review", "--lines", "6", "--text", "    Do(dance"]), 1)
+            self.assertEqual(rook_client.main(["propose", "edit-cookbook", "review", "--lines", "8-12", "--text", "x"]), 1)
         self.assertIn("would not parse", stderr.getvalue())
-        self.assertIn("lines 1 to 4", stderr.getvalue())
+        self.assertIn("lines 1 to 8", stderr.getvalue())
 
     def test_a_proposal_is_kept_for_rollrook_however_its_output_is_passed_on(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
