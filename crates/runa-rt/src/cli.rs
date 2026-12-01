@@ -149,8 +149,9 @@ pub struct StartArgs {
     /// `RUNA_RT_STOP_ON_ENTRY` is `0`, `false` or `no`.
     #[arg(long)]
     pub no_stop_on_entry: bool,
-    /// The run's arguments: a JSON object giving each parameter of the task `start` names its
-    /// value, a string, an array of strings or a boolean; from `RUNA_RT_ARGS` when not given.
+    /// The run's arguments: a JSON object giving parameters of the task `start` names their values,
+    /// each a string read as its parameter's annotation says (any other JSON value as its JSON
+    /// text); from `RUNA_RT_ARGS` when not given.
     #[arg(long)]
     pub args: Option<String>,
     /// The run's prompt, the words it starts from, which the program reads as `prompt`; from
@@ -304,7 +305,7 @@ pub enum DebugArgs {
     Continue,
     /// Stop at the next statement.
     Pause,
-    /// Give a variable of the innermost frame a value, as JSON or text.
+    /// Give a variable of the innermost frame a value, a Python literal.
     Set {
         /// The variable.
         name: String,
@@ -340,9 +341,10 @@ pub enum DebugArgs {
         #[arg(long)]
         job: Option<String>,
     },
-    /// Show one variable, global or built-in name.
+    /// Show a Python expression's value where the run is: a variable, a global, a built-in name, or
+    /// any expression of them.
     Print {
-        /// The name.
+        /// The expression.
         name: String,
         /// The job whose thread to look in.
         #[arg(long)]
