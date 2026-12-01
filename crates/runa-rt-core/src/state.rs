@@ -1,7 +1,8 @@
 use crate::debug::DebugState;
 use crate::event::ForkOrigin;
-use crate::value::Value;
-use runa_bin::{AskForm, FunctionId, InstructionId, RegionId, Slot};
+use crate::windows::{Window, WindowPick};
+use runa_bin::{AskForm, Constant, FunctionId, InstructionId, RegionId, Slot};
+use runa_eval::{Failure, Frame as Memory};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -151,15 +152,19 @@ pub struct Frame {
     pub id: u64,
     /// The function it runs.
     pub function: FunctionId,
-    /// The next instruction, or, while the thread yields, the one it yields at.
+    /// The next instruction, or, while the thread yields or a task it called runs, the one it
+    /// yields or calls at.
     pub pc: InstructionId,
-    /// Its slots; `null` for one not yet written.
-    #[serde(rename = "slots")]
-    pub list_slots: Vec<Option<Value>>,
-    /// Empty until a task it runs fails; while it ends, why it ended.
+    /// Its slots, `null` until written, and the heap of the lists and dicts they hold.
+    #[serde(flatten)]
+    pub memory: Memory,
+    /// While it ends, why: empty when it ran out or returned, else its failure's message.
     pub error: String,
     /// What it returned, once it has.
-    pub result: Option<Value>,
+    pub result: Option<Constant>,
+    /// The failure it ends with, which its caller raises again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
     /// The defers kept, the one kept last at the end.
     #[serde(rename = "defers")]
     pub list_defers: Vec<KeptDefer>,
@@ -185,7 +190,7 @@ pub enum Caller {
         /// The handler's index in the program's handlers.
         handler: usize,
     },
-    /// A `call`: the frame below reads its error, and keeps its value in `dest`.
+    /// A `call`: the frame below keeps its value in `dest`, or raises its failure.
     Call {
         /// Where the caller keeps the returned value.
         dest: Option<Slot>,
@@ -197,7 +202,7 @@ pub enum Caller {
     },
 }
 
-/// A defer kept, with the values of the slots it reads as they were when it was kept.
+/// A defer kept, with copies of the values of the slots it captures as they were when it was kept.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeptDefer {
     /// The region kept.
@@ -213,7 +218,7 @@ pub struct SlotValue {
     /// The slot.
     pub slot: Slot,
     /// Its value; `null` for one not written.
-    pub value: Option<Value>,
+    pub value: Option<Constant>,
 }
 
 /// How a frame is ending, and how far it has got.
@@ -233,10 +238,8 @@ pub enum EndHow {
     RanOut,
     /// It reached `return`.
     Returned,
-    /// It reached `fail`.
+    /// A failure it raised, or a task it called raised, was caught by none of its try regions.
     Failed,
-    /// Something went wrong as it ran.
-    Errored,
 }
 
 /// How far a frame's ending has got.
@@ -270,6 +273,9 @@ pub enum Pending {
         file: Option<String>,
         /// The job whose subagent the step starts, for a `spawn`'s step.
         job: Option<String>,
+        /// The windows the agent has computer use on for the step, from its `on`.
+        #[serde(rename = "windows", default, skip_serializing_if = "Vec::is_empty")]
+        list_windows: Vec<Window>,
     },
     /// A question the agent is to answer.
     Ask {
@@ -285,6 +291,18 @@ pub enum Pending {
         file: Option<String>,
         /// The answer given so far, taken as the agent ends its turn.
         answer: Option<GivenAnswer>,
+        /// For a choice, the options the answer is one of.
+        #[serde(rename = "options", default, skip_serializing_if = "Vec::is_empty")]
+        list_options: Vec<String>,
+        /// For a window or windows, the windows picked among; `None` for any window on screen.
+        #[serde(rename = "among", default, skip_serializing_if = "Option::is_none")]
+        list_among: Option<Vec<Window>>,
+        /// The windows the agent has computer use on for the turn, from its `on`.
+        #[serde(rename = "windows", default, skip_serializing_if = "Vec::is_empty")]
+        list_windows: Vec<Window>,
+        /// The last answer of a choice that was none of its options, said as it is asked again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejected: Option<String>,
     },
     /// Jobs to be done before the thread goes on.
     Wait {
@@ -319,8 +337,14 @@ pub enum AnswerValue {
     Yes(bool),
     /// A list of text.
     List(Vec<String>),
-    /// Text.
+    /// Text, or the option a choice takes.
     Text(String),
+    /// The windows picked, for a window (none or one) or windows question.
+    Picks {
+        /// The windows, in the order picked.
+        #[serde(rename = "windows")]
+        list_windows: Vec<WindowPick>,
+    },
 }
 
 /// Who answered a question.
@@ -351,9 +375,12 @@ pub struct Job {
     /// The thread running it, for a job run in a subagent.
     pub thread: Option<usize>,
     /// What its task returned, or the subagent's last reply when it returned nothing.
-    pub result: Option<Value>,
+    pub result: Option<Constant>,
     /// Why it failed; empty when it did not.
     pub error: String,
+    /// The failure it ended with, which reading its result raises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
 }
 
 /// Where a job stands.
@@ -393,48 +420,14 @@ pub struct RunOptions {
     /// there was a stop at entry did not.
     #[serde(default, rename = "stop_on_entry")]
     pub stops_on_entry: bool,
-    /// The run's arguments: a value for each parameter of the task `start` names, by name, given
-    /// when the run is launched; runs started before there were arguments took none.
+    /// The run's arguments: the text given at launch for parameters of the task `start` names, by
+    /// name, each read as its parameter's annotation says as the run starts.
     #[serde(default, rename = "args", skip_serializing_if = "BTreeMap::is_empty")]
-    pub map_args: BTreeMap<String, RunArgument>,
+    pub map_args: BTreeMap<String, String>,
     /// The run's prompt, given as it is launched; `None` when it takes the session's first prompt,
     /// as runs started before there were prompts did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-}
-
-/// A value given at launch for a parameter of the task `start` names, written as JSON: a string
-/// for text, an array of strings for a list, `true` or `false` for a yes or no answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RunArgument {
-    /// Text.
-    Text(String),
-    /// A list of text.
-    List(Vec<String>),
-    /// A yes or no answer.
-    Answer(bool),
-}
-
-impl RunArgument {
-    /// Read an argument from its JSON form.
-    ///
-    /// - Parameter value: the JSON value given for a parameter
-    /// - Returns: the argument, or `None` when the value is of no kind an argument takes
-    pub fn from_json(value: &serde_json::Value) -> Option<RunArgument> {
-        serde_json::from_value(value.clone()).ok()
-    }
-
-    /// The value the parameter holds as the run starts.
-    pub fn value(&self) -> Value {
-        match self {
-            RunArgument::Text(text) => Value::Text { text: text.clone() },
-            RunArgument::List(list_items) => Value::List {
-                list_items: list_items.clone(),
-            },
-            RunArgument::Answer(yes) => Value::Answer { yes: *yes },
-        }
-    }
 }
 
 /// A place in a program: a function and one of its instructions.
@@ -451,24 +444,24 @@ pub struct Place {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FrameEntry {
     pub(crate) function: FunctionId,
-    pub(crate) list_args: Vec<Value>,
+    pub(crate) list_args: Vec<Constant>,
     pub(crate) caller: Caller,
     pub(crate) subject: String,
 }
 
-/// How a frame ends: why, its error and what it returned.
+/// How a frame ends: why, what it returned, or the failure it ends with.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FrameEnd {
     pub(crate) how: EndHow,
-    pub(crate) error: String,
-    pub(crate) result: Option<Value>,
+    pub(crate) result: Option<Constant>,
+    pub(crate) failure: Option<Failure>,
 }
 
 impl RunState {
     /// The value of `format`.
     pub const STATE_FORMAT: &'static str = "runa-rt-state";
     /// The snapshot format's version.
-    pub const STATE_VERSION: u32 = 1;
+    pub const STATE_VERSION: u32 = 2;
 
     /// A run before its start: no frames, no jobs.
     pub fn new(options: &RunOptions, program_hash: &str) -> RunState {
@@ -517,29 +510,23 @@ impl Thread {
 }
 
 impl AnswerValue {
-    /// Whether the answer is of the form a question takes.
+    /// Whether the answer is of the form a question takes: a choice takes text, which the run
+    /// checks against its options as the turn ends, and a single window none or one pick.
     pub fn fits(&self, form: AskForm) -> bool {
-        matches!(
-            (self, form),
+        match (self, form) {
             (AnswerValue::Yes(_), AskForm::Yes)
-                | (AnswerValue::List(_), AskForm::List)
-                | (AnswerValue::Text(_), AskForm::Text)
-        )
-    }
-
-    /// The answer as the value its question's slot keeps.
-    pub fn to_value(&self) -> Value {
-        match self {
-            AnswerValue::Yes(yes) => Value::Answer { yes: *yes },
-            AnswerValue::List(list_items) => Value::List {
-                list_items: list_items.clone(),
-            },
-            AnswerValue::Text(text) => Value::text(text),
+            | (AnswerValue::List(_), AskForm::List)
+            | (AnswerValue::Text(_), AskForm::Text | AskForm::Choice)
+            | (AnswerValue::Picks { .. }, AskForm::Windows) => true,
+            (AnswerValue::Picks { list_windows }, AskForm::Window) => list_windows.len() <= 1,
+            _ => false,
         }
     }
 
-    /// An answer from JSON as the debugger gives it, for a question of a form: `true`, `false`,
-    /// `"yes"` or `"no"` for yes or no; an array for a list; a string for text.
+    /// An answer from JSON as the debugger or a fork gives it, for a question of a form: `true`,
+    /// `false`, `"yes"` or `"no"` for yes or no; an array of strings for a list; a string for text
+    /// or a choice; for windows, a window's number in the list asked among, an object with `app`
+    /// and `title`, an array of those, or `null` for none.
     ///
     /// # Returns
     ///
@@ -557,8 +544,26 @@ impl AnswerValue {
                 .map(|item| item.as_str().map(str::to_string))
                 .collect::<Option<Vec<String>>>()
                 .map(AnswerValue::List),
-            (AskForm::Text, serde_json::Value::String(text)) => {
+            (AskForm::Text | AskForm::Choice, serde_json::Value::String(text)) => {
                 Some(AnswerValue::Text(text.clone()))
+            }
+            (AskForm::Window | AskForm::Windows, serde_json::Value::Null) => {
+                Some(AnswerValue::Picks {
+                    list_windows: Vec::new(),
+                })
+            }
+            (AskForm::Window | AskForm::Windows, serde_json::Value::Array(list_json)) => {
+                let list_windows = list_json
+                    .iter()
+                    .map(WindowPick::from_json)
+                    .collect::<Option<Vec<WindowPick>>>()?;
+                let answer = AnswerValue::Picks { list_windows };
+                answer.fits(form).then_some(answer)
+            }
+            (AskForm::Window | AskForm::Windows, single) => {
+                WindowPick::from_json(single).map(|pick| AnswerValue::Picks {
+                    list_windows: vec![pick],
+                })
             }
             _ => None,
         }

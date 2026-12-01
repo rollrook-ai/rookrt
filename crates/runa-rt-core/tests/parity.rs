@@ -7,9 +7,30 @@
 
 mod common;
 use common::*;
-use runa_rt_core::{AnswerValue, Glob, JobStatus, Mode, RunStatus, ScriptedShell, Value};
+use runa_rt_core::{AnswerValue, Constant, Glob, JobStatus, Mode, RunStatus, ScriptedShell};
 
-const ISSUES: &str = "rule \"be brief, and leave \\\\cite\\{\\} empty\"\ntask fix\n  let issues = ask list \"Which issues are open?\"\n  for issue in issues\n    do \"Reproduce {issue}.\"\n    if ask \"Did {issue} reproduce?\"\n      do \"Fix {issue}.\"\n    else\n      do \"Note the versions for {issue}.\"\nstart fix\n";
+fn text(value: &str) -> Constant {
+    Constant::Str {
+        value: value.to_string(),
+    }
+}
+
+/// A plain string's braces are literal, so the rule's `{}` needs no escape now.
+const ISSUES: &str = r#"from runa import Ask, AskList, Do, Rule, Start
+
+Rule("be brief, and leave \\cite{} empty")
+
+def fix():
+    issues = AskList("Which issues are open?")
+    for issue in issues:
+        Do(f"Reproduce {issue}.")
+        if Ask(f"Did {issue} reproduce?"):
+            Do(f"Fix {issue}.")
+        else:
+            Do(f"Note the versions for {issue}.")
+
+Start(fix)
+"#;
 
 #[test]
 fn test_a_task_loops_branches_and_asks_as_it_goes() {
@@ -46,22 +67,44 @@ fn test_a_task_loops_branches_and_asks_as_it_goes() {
     );
 }
 
+/// A question given up on now raises a failure; uncaught in the start task, it fails the run
+/// where rook-caw ended it done.
 #[test]
 fn test_a_question_left_unanswered_is_asked_again_then_given_up() {
-    let mut run = Driver::new("task t\n  if ask \"Ready?\"\n    do \"Go.\"\nstart t\n");
+    let mut run = Driver::new(
+        "from runa import Ask, Do, Start\n\ndef t():\n    if Ask(\"Ready?\"):\n        Do(\"Go.\")\n\nStart(t)\n",
+    );
     assert_step(run.stop(), "Ready?");
     for _ in 0..runa_rt_core::Machine::MACHINE_REMINDERS_MAX {
         assert_step(run.stop(), "You have not answered yet");
     }
     assert_eq!(run.stop(), None);
-    assert_eq!(run.machine.state().status, RunStatus::Done);
+    assert_eq!(
+        run.machine.state().status,
+        RunStatus::Failed {
+            error: "the question on line 4 went unanswered".to_string()
+        }
+    );
     assert_eq!(run.count("unanswered"), 1);
 }
 
 #[test]
 fn test_a_task_brings_its_rules_and_its_inner_tasks_for_as_long_as_it_runs() {
     let mut run = Driver::new(
-        "rule \"top\"\ntask release\n  rule \"no dirty tags\"\n  task check\n    rule \"slow tests too\"\n    do \"Run the tests.\"\n  run check\n  do \"Tag it.\"\nstart release\n",
+        r#"from runa import Do, Rule, Start
+
+Rule("top")
+
+def release():
+    Rule("no dirty tags")
+    def check():
+        Rule("slow tests too")
+        Do("Run the tests.")
+    check()
+    Do("Tag it.")
+
+Start(release)
+"#,
     );
     let step = assert_step(run.stop(), "Run the tests.");
     assert!(step.contains("Task release begins; until it ends, also keep to:\n- no dirty tags"));
@@ -91,10 +134,33 @@ fn test_a_task_brings_its_rules_and_its_inner_tasks_for_as_long_as_it_runs() {
     );
 }
 
-const DEFERS: &str = "let stage = \"rc1\"\ntask release\n  defer do \"Delete tmp.\"\n  defer\n    if error\n      do \"Report: {error}\"\n  if not ask \"Do the tests pass?\"\n    fail \"the tests failed on {stage}\"\n  do \"Tag it.\"\ntask main\n  run release\n  if error\n    do \"The release failed: {error}\"\n  do \"Done.\"\nstart main\n";
+/// A failure now propagates, so the caller catches it where it read `error` before.
+const DEFERS: &str = r#"from runa import Ask, Defer, Do, Fail, Start
+
+stage = "rc1"
+
+def release():
+    Defer(Do, "Delete tmp.")
+    @Defer
+    def report():
+        if error:
+            Do(f"Report: {error}")
+    if not Ask("Do the tests pass?"):
+        Fail(f"the tests failed on {stage}")
+    Do("Tag it.")
+
+def main():
+    try:
+        release()
+    except Failure as failure:
+        Do(f"The release failed: {failure}")
+    Do("Done.")
+
+Start(main)
+"#;
 
 #[test]
-fn test_defers_run_last_first_as_a_task_ends_and_its_caller_reads_the_error() {
+fn test_defers_run_last_first_as_a_task_ends_and_its_caller_catches_the_failure() {
     let mut run = Driver::new(DEFERS);
     assert_step(run.stop(), "Do the tests pass?");
     run.yes(false);
@@ -112,20 +178,65 @@ fn test_defers_run_last_first_as_a_task_ends_and_its_caller_reads_the_error() {
     assert_eq!(run.stop(), None);
 }
 
-/// runa-cc refuses `for` over text it can see (RL0112), so the runtime error comes from a
-/// parameter; `stop` is now `return`.
+/// runa-cc refuses `for` over a value it can see is not iterable (RL0112), so the runtime error
+/// comes from a parameter; `stop` is now `return`. The error now propagates, so `main` catches it,
+/// and `error` is read only in a block defer.
 #[test]
 fn test_an_error_or_a_stop_ends_its_task_through_its_defers() {
     let mut run = Driver::new(
-        "task broken(items)\n  defer do \"Clean up after {error}.\"\n  for item in items\n    do \"{item}\"\n  do \"Never.\"\ntask stopping\n  defer do \"Clean up the stop.\"\n  if true\n    return\n  do \"Never either.\"\ntask main\n  run broken(\"not a list\")\n  run stopping\n  do \"Error now: [{error}]\"\nstart main\n",
+        r#"from runa import Defer, Do, Start
+
+def broken(items):
+    @Defer
+    def tidy():
+        Do(f"Clean up after {error}.")
+    for item in items:
+        Do(f"{item}")
+    Do("Never.")
+
+def stopping():
+    @Defer
+    def tidy():
+        Do(f"Clean up the stop [{error}].")
+    if True:
+        return
+    Do("Never either.")
+
+def main():
+    try:
+        broken(3)
+    except TypeError:
+        pass
+    stopping()
+    Do("Main goes on.")
+
+Start(main)
+"#,
     );
-    assert_step(run.stop(), "Clean up after for walks a list");
-    assert_step(run.stop(), "Clean up the stop.");
-    assert_step(run.stop(), "Error now: []");
+    assert_step(run.stop(), "Clean up after 'int' object is not iterable.");
+    assert_step(run.stop(), "Clean up the stop [].");
+    assert_step(run.stop(), "Main goes on.");
     assert_eq!(run.stop(), None);
+    assert_eq!(run.machine.state().status, RunStatus::Done);
 }
 
-const SHIP: &str = "rule \"be brief\"\ntask ship\n  task check\n    rule \"run the slow tests too\"\n    if ask \"Is the build clean?\"\n      do \"Run the tests.\"\n    return \"all pass\"\n  let job = async run check\n  do \"Write the changelog.\"\n  wait job\n  do \"Check said: {job.result} [{job.error}]\"\nstart ship\n";
+const SHIP: &str = r#"from runa import Ask, Async, Do, Rule, Start, Wait
+
+Rule("be brief")
+
+def ship():
+    def check() -> str:
+        Rule("run the slow tests too")
+        if Ask("Is the build clean?"):
+            Do("Run the tests.")
+        return "all pass"
+    job = Async(check)
+    Do("Write the changelog.")
+    Wait(job)
+    Do(f"Check said: {job.result} [{job.error}]")
+
+Start(ship)
+"#;
 
 #[test]
 fn test_an_async_task_runs_in_a_subagent_rook_drives_and_wait_takes_its_return() {
@@ -153,7 +264,7 @@ fn test_an_async_task_runs_in_a_subagent_rook_drives_and_wait_takes_its_return()
     let job = &run.machine.state().map_jobs["j1"];
     assert_eq!(
         (job.status, job.result.clone()),
-        (JobStatus::Done, Some(Value::text("all pass")))
+        (JobStatus::Done, Some(text("all pass")))
     );
     assert_eq!(
         run.machine.state().map_jobs["j1"].agent_id.as_deref(),
@@ -176,7 +287,18 @@ fn test_without_subagents_an_async_task_runs_in_turn() {
 fn test_a_task_waits_for_its_subagents_before_its_defers() {
     let mut run = Driver::on(
         "claude",
-        "task ship\n  defer do \"Clean up.\"\n  async run lint\n  do \"Write the changelog.\"\ntask lint\n  do \"Lint.\"\nstart ship\n",
+        r#"from runa import Async, Defer, Do, Start
+
+def ship():
+    Defer(Do, "Clean up.")
+    job = Async(lint)
+    Do("Write the changelog.")
+
+def lint():
+    Do("Lint.")
+
+Start(ship)
+"#,
     );
     run.stop();
     assert_step(run.stop(), "Write the changelog.");
@@ -195,13 +317,24 @@ fn test_a_task_waits_for_its_subagents_before_its_defers() {
 /// rook-caw failed a job whose subagent ended a turn with no step for it before the task ended,
 /// which its test forced with a mock. runa-rt always has a step, a question or a reminder for a
 /// subagent whose task has not ended, so the job ends the way a task does: here a question goes
-/// unanswered past its reminders, the task ends on that error, and the job takes it, with the
-/// subagent's last reply as its result as it returned none.
+/// unanswered past its reminders, the task fails, and the job takes the failure. A failed job has
+/// no result, the subagent's last reply included: reading its result raises the failure.
 #[test]
 fn test_a_subagent_that_stops_early_fails_its_job() {
     let mut run = Driver::on(
         "claude",
-        "task ship\n  async run check\n  wait\ntask check\n  if ask \"Is the build clean?\"\n    do \"x\"\nstart ship\n",
+        r#"from runa import Ask, Async, Do, Start, Wait
+
+def ship():
+    job = Async(check)
+    Wait()
+
+def check():
+    if Ask("Is the build clean?"):
+        Do("x")
+
+Start(ship)
+"#,
     );
     run.stop();
     assert!(
@@ -220,13 +353,36 @@ fn test_a_subagent_that_stops_early_fails_its_job() {
     }
     assert_eq!(run.subagent("agent-9", None, "gave up").text, None);
     let job = &run.machine.state().map_jobs["j1"];
-    assert_eq!(job.error, "the question on line 5 went unanswered");
-    assert_eq!(job.result, Some(Value::text("gave up")));
+    assert_eq!(job.error, "the question on line 8 went unanswered");
+    assert_eq!(job.result, None);
+    assert_eq!(
+        job.failure.as_ref().map(|failure| failure.message.as_str()),
+        Some("the question on line 8 went unanswered")
+    );
 }
 
 #[test]
 fn test_commands_decide_and_an_edit_sets_a_handler_off() {
-    let source = "on edit \"src/**\" if sh \"test -f marker\"\n  let check = sh \"echo checked; exit 3\"\n  if not check.ok\n    do \"The check said {check.out} with {check.code}.\"\ntask t\n  while sh \"test ! -f done\" max 2\n    do \"Work.\"\n    break\n  run other\n  do \"Back from the run.\"\ntask other\n  return\nstart t\n";
+    let source = r#"from runa import Do, MaxRounds, OnEdit, Sh, Start
+
+@OnEdit("src/**", when=Sh("test -f marker"))
+def checked():
+    check = Sh("echo checked; exit 3")
+    if not check.ok:
+        Do(f"The check said {check.out} with {check.code}.")
+
+def t():
+    while MaxRounds(2) and Sh("test ! -f done"):
+        Do("Work.")
+        break
+    other()
+    Do("Back from the run.")
+
+def other():
+    return
+
+Start(t)
+"#;
     let shell =
         ScriptedShell::new()
             .on("test -f marker", false, "")
@@ -264,10 +420,12 @@ fn test_globs_match_within_and_across_directories() {
 
 #[test]
 fn test_a_breakpoint_pauses_a_debug_run() {
-    let mut run = Driver::debug("task t\n  do \"One.\"\n  do \"Two.\"\nstart t\n");
+    let mut run = Driver::debug(
+        "from runa import Do, Start\n\ndef t():\n    Do(\"One.\")\n    Do(\"Two.\")\n\nStart(t)\n",
+    );
     run.command(runa_rt_core::DebugCommand::Break {
         target: runa_rt_core::BreakTarget::Line {
-            line: 3,
+            line: 5,
             file: None,
         },
     })

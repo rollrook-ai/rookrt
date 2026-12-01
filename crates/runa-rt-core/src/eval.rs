@@ -1,145 +1,82 @@
+use crate::host::RunHost;
 use crate::machine::Machine;
-use crate::state::Frame;
-use crate::value::{JobView, Value};
-use runa_bin::{
-    AgentField, Field, FunctionId, Global, GlobalValue, Operand, Part, RunaBin, Template, Test,
-};
+use crate::state::RunState;
+use crate::typed::Typed;
+use runa_bin::{Constant, FunctionId, Global, Rule, RunaBin};
+use runa_eval::{Budget, Evaluator, Failure, Frame as Memory};
 
 impl Machine {
-    /// Read an operand in the thread's innermost frame.
+    /// Run some evaluation in the thread's innermost frame, its expressions reading the run through
+    /// the frame's host and spending the run's budget.
     ///
     /// # Errors
     ///
-    /// The message of the runtime error: a slot not yet written, a field the value does not have.
-    pub(crate) fn read(&self, thread: usize, operand: &Operand) -> Result<Value, String> {
-        self.read_in(self.top(thread), operand)
-    }
-
-    /// Read the arguments of a call or a spawn.
-    pub(crate) fn read_all(
-        &self,
+    /// The failure the evaluation raises, or a `Failure` when the thread runs no frame.
+    pub(crate) fn evaluate<T>(
+        &mut self,
         thread: usize,
-        list_operands: &[Operand],
-    ) -> Result<Vec<Value>, String> {
-        list_operands
-            .iter()
-            .map(|operand| self.read(thread, operand))
-            .collect()
+        run: impl FnOnce(&mut Evaluator<'_, RunHost<'_>>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let Machine {
+            program,
+            state,
+            budget,
+            ..
+        } = self;
+        let RunState {
+            list_threads,
+            map_jobs,
+            prompt,
+            harness,
+            model,
+            ..
+        } = state;
+        let frame = list_threads
+            .get_mut(thread)
+            .and_then(|entry| entry.list_stack.last_mut())
+            .ok_or_else(|| Failure::base(Machine::lost()))?;
+        let mut host = RunHost {
+            program,
+            map_jobs,
+            prompt: prompt.as_deref().unwrap_or_default(),
+            harness: harness.as_deref(),
+            model: model.as_deref(),
+            subject: frame.subject.clone(),
+            error: frame.error.clone(),
+        };
+        let mut evaluator = Evaluator::new(&mut frame.memory, &mut host, budget);
+        run(&mut evaluator)
     }
 
-    /// Fill a template in the thread's innermost frame.
-    pub(crate) fn fill(&self, thread: usize, template: &Template) -> Result<String, String> {
-        self.fill_in(self.top(thread), template)
-    }
-
-    /// Whether a branch's test holds in the thread's innermost frame.
-    pub(crate) fn test(&self, thread: usize, test: &Test) -> Result<bool, String> {
-        let job_of = |job_id: &str| self.job_view(job_id);
-        match test {
-            Test::Truthy { value } => Ok(self.read(thread, value)?.is_truthy(&job_of)),
-            Test::Empty { value } => Ok(self.read(thread, value)?.is_empty(&job_of)),
-            Test::Equals { value, text } => {
-                Ok(self.read(thread, value)?.shown(&job_of) == self.fill(thread, text)?)
-            }
-            Test::NotEquals { value, text } => {
-                Ok(self.read(thread, value)?.shown(&job_of) != self.fill(thread, text)?)
-            }
-            Test::Contains { value, text } => {
-                let needle = self.fill(thread, text)?;
-                Ok(self.read(thread, value)?.contains(&needle, &job_of))
-            }
+    /// A host reading the run with no frame: the subject and error empty.
+    pub(crate) fn frameless_host(&self) -> RunHost<'_> {
+        RunHost {
+            program: &self.program,
+            map_jobs: &self.state.map_jobs,
+            prompt: self.prompt_text(),
+            harness: self.state.harness.as_deref(),
+            model: self.state.model.as_deref(),
+            subject: String::new(),
+            error: String::new(),
         }
     }
 
-    fn read_in(&self, frame: Option<&Frame>, operand: &Operand) -> Result<Value, String> {
-        match operand {
-            Operand::Text { text } => Ok(Value::text(&self.fill_in(frame, text)?)),
-            Operand::List { list_items } => Ok(Value::List {
-                list_items: list_items
-                    .iter()
-                    .map(|item| self.fill_in(frame, item))
-                    .collect::<Result<Vec<String>, String>>()?,
-            }),
-            Operand::Slot { slot, field } => {
-                let Some(frame) = frame else {
-                    return Ok(Value::text(""));
-                };
-                let place = crate::state::Place {
-                    function: frame.function,
-                    pc: frame.pc,
-                };
-                let name = self
-                    .name_of_slot(place, *slot)
-                    .unwrap_or_else(|| format!("slot {}", slot.0));
-                let value = frame
-                    .list_slots
-                    .get(slot.0)
-                    .cloned()
-                    .flatten()
-                    .ok_or_else(|| format!("{name} is not set"))?;
-                match field {
-                    Some(field) => self.field_of(&value, *field, &name),
-                    None => Ok(value),
-                }
-            }
-            Operand::Global { global } => match self.program.list_globals.get(global.0) {
-                Some(entry) => Ok(Machine::global_value(&entry.value)),
-                None => Err(format!("no global {}", global.0)),
-            },
-            Operand::Error => Ok(Value::text(
-                frame.map(|frame| frame.error.as_str()).unwrap_or_default(),
-            )),
-            Operand::Subject => Ok(Value::text(
-                frame
-                    .map(|frame| frame.subject.as_str())
-                    .unwrap_or_default(),
-            )),
-            Operand::Prompt => Ok(Value::text(self.prompt_text())),
-            Operand::Agent { field } => Ok(Value::text(match field {
-                AgentField::Model => self.state.model.as_deref().unwrap_or_default(),
-                AgentField::Harness => self.state.harness.as_deref().unwrap_or_default(),
-            })),
-        }
-    }
-
-    fn field_of(&self, value: &Value, field: Field, name: &str) -> Result<Value, String> {
-        match (value, field) {
-            (Value::Command { ok, .. }, Field::Ok) => Ok(Value::Answer { yes: *ok }),
-            (Value::Answer { yes }, Field::Ok) => Ok(Value::Answer { yes: *yes }),
-            (Value::Command { out, .. }, Field::Out) => Ok(Value::text(out)),
-            (Value::Command { code, .. }, Field::Code) => Ok(Value::text(&code.to_string())),
-            (Value::Job { job }, Field::Result) => {
-                Ok(self.job_view(job).result.unwrap_or_else(|| Value::text("")))
-            }
-            (Value::Job { job }, Field::Error) => Ok(Value::text(&self.job_view(job).error)),
-            _ => Err(format!(
-                "{name} is {} and has no field {}",
-                value.kind_name(),
-                Machine::field_name(field)
-            )),
-        }
-    }
-
-    fn fill_in(&self, frame: Option<&Frame>, template: &Template) -> Result<String, String> {
-        let job_of = |job_id: &str| self.job_view(job_id);
-        let mut text = String::new();
-        for part in &template.list_parts {
-            match part {
-                Part::Text(literal) => text.push_str(literal),
-                Part::Ref(operand) => text.push_str(&self.read_in(frame, operand)?.shown(&job_of)),
-            }
-        }
-        Ok(text)
+    /// A rule's text, evaluated now and shown as `do` shows its text; when it cannot be, what went
+    /// wrong in its place.
+    pub(crate) fn rule_text(&self, rule: &Rule) -> String {
+        let mut memory = Memory::new(0);
+        let mut host = self.frameless_host();
+        let mut budget = Budget::new();
+        let mut evaluator = Evaluator::new(&mut memory, &mut host, &mut budget);
+        let shown = evaluator
+            .eval(&rule.text)
+            .and_then(|value| evaluator.show(&value));
+        shown.unwrap_or_else(|failure| format!("(this rule could not be shown: {failure})"))
     }
 
     /// A global's value.
-    pub(crate) fn global_value(value: &GlobalValue) -> Value {
-        match value {
-            GlobalValue::Text { text } => Value::text(text),
-            GlobalValue::List { list_items } => Value::List {
-                list_items: list_items.clone(),
-            },
-        }
+    pub(crate) fn global_value(global: &Global) -> Constant {
+        global.value.clone()
     }
 
     /// The name a global is shown by: its own in the entry, else its module's name, a `.` and its
@@ -179,26 +116,31 @@ impl Machine {
             .unwrap_or_default()
     }
 
-    /// The program's standing rules, filled in.
+    /// The program's standing rules, each evaluated now.
     pub(crate) fn program_rules(&self) -> Vec<String> {
         self.program
             .list_rules
             .iter()
-            .map(|rule| self.fill_in(None, &rule.text).unwrap_or_default())
+            .map(|rule| self.rule_text(rule))
             .collect()
     }
 
-    /// A task's own rules, filled in.
+    /// A task's own rules, each evaluated now.
     pub(crate) fn task_rules(&self, function: FunctionId) -> Vec<String> {
         self.program
             .function(function)
             .map(|task| {
                 task.list_rules
                     .iter()
-                    .map(|rule| self.fill_in(None, &rule.text).unwrap_or_default())
+                    .map(|rule| self.rule_text(rule))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// A constant as Python's `str()` shows it.
+    pub fn shown(constant: &Constant) -> String {
+        Typed::str_of(constant)
     }
 
     /// Every rule in force in a thread, as the agent is told them: the program's, then those of each
@@ -262,20 +204,5 @@ impl Machine {
             .map(|rule| format!("- {rule}"))
             .collect::<Vec<String>>()
             .join("\n")
-    }
-
-    fn field_name(field: Field) -> &'static str {
-        match field {
-            Field::Ok => "ok",
-            Field::Out => "out",
-            Field::Code => "code",
-            Field::Result => "result",
-            Field::Error => "error",
-        }
-    }
-
-    /// A value as it shows in text, seen from this run's jobs.
-    pub fn shown(&self, value: &Value) -> String {
-        value.shown(&|job_id: &str| -> JobView { self.job_view(job_id) })
     }
 }

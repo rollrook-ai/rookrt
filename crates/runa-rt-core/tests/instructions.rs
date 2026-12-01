@@ -3,15 +3,31 @@
 mod common;
 use common::*;
 use runa_rt_core::{
-    AnswerValue, EventBody, JobStatus, Mode, RunError, RunStatus, ScriptedShell, ToldKind, Value,
+    AnswerValue, Constant, EventBody, JobStatus, Mode, RunError, RunStatus, ScriptedShell, ToldKind,
 };
+
+fn text(value: &str) -> Constant {
+    Constant::Str {
+        value: value.to_string(),
+    }
+}
 
 #[test]
 fn do_hands_one_step_per_turn_with_its_line_and_variables_filled() {
     let mut run = Driver::new(
-        "let repo = \"web\"\ntask t\n  let v = \"2.4\"\n  do \"Tag {repo} as {v}.\"\n  do \"Push.\"\nstart t\n",
+        r#"from runa import Do, Start
+
+repo = "web"
+
+def t():
+    v = "2.4"
+    Do(f"Tag {repo} as {v}.")
+    Do("Push.")
+
+Start(t)
+"#,
     );
-    let step = assert_step(run.stop(), "[cookbook pb, line 4] Tag web as 2.4.");
+    let step = assert_step(run.stop(), "[cookbook pb, line 7] Tag web as 2.4.");
     assert!(
         step.ends_with(
             "When this is done, end your turn; rook hands you the cookbook's next step."
@@ -27,7 +43,16 @@ fn do_hands_one_step_per_turn_with_its_line_and_variables_filled() {
 #[test]
 fn ask_takes_yes_list_and_text_answers_of_its_form_only() {
     let mut run = Driver::new(
-        "task t\n  let ok = ask \"Ready?\"\n  let files = ask list \"Which files?\"\n  let name = ask text \"Name?\"\n  do \"{ok} {files} {name}\"\nstart t\n",
+        r#"from runa import Ask, AskList, AskText, Do, Start
+
+def t():
+    ok = Ask("Ready?")
+    files = AskList("Which files?")
+    name = AskText("Name?")
+    Do(f"{ok} {files} {name}")
+
+Start(t)
+"#,
     );
     let question = assert_step(
         run.stop(),
@@ -49,19 +74,75 @@ fn ask_takes_yes_list_and_text_answers_of_its_form_only() {
         "b.rs".to_string(),
     ]))
     .unwrap();
-    let text = assert_step(run.stop(), "--text");
-    assert!(text.contains("Answer this, from what you know and can check now: Name?"));
+    let asked = assert_step(run.stop(), "--text");
+    assert!(asked.contains("Answer this, from what you know and can check now: Name?"));
     run.answer(AnswerValue::Text("rook".to_string())).unwrap();
-    assert_step(run.stop(), "no a.rs, b.rs rook");
+    assert_step(run.stop(), "False ['a.rs', 'b.rs'] rook");
     assert_eq!(
         run.answer(AnswerValue::Yes(true)).unwrap_err(),
         RunError::NotWaitingOnAnswer
     );
+    let map_written: std::collections::BTreeMap<String, Constant> = run
+        .bodies()
+        .iter()
+        .filter_map(|body| match body {
+            EventBody::SlotWritten {
+                name: Some(name),
+                value,
+                ..
+            } => Some((name.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(map_written["ok"], Constant::Bool { value: false });
+    assert_eq!(
+        map_written["files"],
+        Constant::List {
+            list_items: vec![text("a.rs"), text("b.rs")],
+        }
+    );
+    assert_eq!(map_written["name"], text("rook"));
+}
+
+#[test]
+fn a_choice_is_answered_with_one_of_its_options_and_asked_again_otherwise() {
+    let mut run = Driver::new(
+        r#"from runa import AskChoice, Do, Start
+
+KINDS = ["patch", "minor"]
+
+def t():
+    kind = AskChoice("Which release?", KINDS)
+    Do(f"Cut a {kind} release.")
+
+Start(t)
+"#,
+    );
+    let question = assert_step(run.stop(), "Choose one option for this");
+    assert!(
+        question.contains("The options: \"patch\", \"minor\""),
+        "{question}"
+    );
+    assert!(question.contains("--choice"), "{question}");
+    run.answer(AnswerValue::Text("major".to_string())).unwrap();
+    let again = assert_step(run.stop(), "\"major\" is not one of the options");
+    assert!(again.contains("Which release?"), "{again}");
+    run.answer(AnswerValue::Text("minor".to_string())).unwrap();
+    assert_step(run.stop(), "Cut a minor release.");
 }
 
 #[test]
 fn a_later_answer_before_the_turn_ends_replaces_an_earlier_one() {
-    let mut run = Driver::new("task t\n  if ask \"Ready?\"\n    do \"Go.\"\nstart t\n");
+    let mut run = Driver::new(
+        r#"from runa import Ask, Do, Start
+
+def t():
+    if Ask("Ready?"):
+        Do("Go.")
+
+Start(t)
+"#,
+    );
     run.stop();
     run.yes(false);
     run.yes(true);
@@ -69,9 +150,19 @@ fn a_later_answer_before_the_turn_ends_replaces_an_earlier_one() {
 }
 
 #[test]
-fn an_unanswered_question_is_asked_three_times_more_then_its_frame_ends_through_its_defers() {
+fn an_unanswered_question_is_asked_three_times_more_then_fails_its_task_through_its_defers() {
     let mut run = Driver::new(
-        "task t\n  defer do \"Clean up after {error}.\"\n  if ask \"Ready?\"\n    do \"Go.\"\nstart t\n",
+        r#"from runa import Ask, Defer, Do, Start
+
+def t():
+    @Defer
+    def tidy():
+        Do(f"Clean up after {error}.")
+    if Ask("Ready?"):
+        Do("Go.")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "Ready?");
     for _ in 0..3 {
@@ -79,10 +170,38 @@ fn an_unanswered_question_is_asked_three_times_more_then_its_frame_ends_through_
     }
     assert_step(
         run.stop(),
-        "Clean up after the question on line 3 went unanswered.",
+        "Clean up after the question on line 7 went unanswered.",
     );
     assert_eq!(run.stop(), None);
     assert_eq!(run.count("unanswered"), 1);
+    assert_eq!(
+        run.machine.state().status,
+        RunStatus::Failed {
+            error: "the question on line 7 went unanswered".to_string()
+        }
+    );
+    assert_eq!(run.count("run_failed"), 1);
+}
+
+#[test]
+fn an_unanswered_question_is_a_failure_its_caller_can_catch() {
+    let mut run = Driver::new(
+        r#"from runa import Ask, Do, Start
+
+def t():
+    try:
+        ready = Ask("Ready?")
+    except Failure as failure:
+        Do(f"Caught: {failure}")
+
+Start(t)
+"#,
+    );
+    for _ in 0..4 {
+        run.stop();
+    }
+    assert_step(run.stop(), "Caught: the question on line 5 went unanswered");
+    assert_eq!(run.stop(), None);
     assert_eq!(run.machine.state().status, RunStatus::Done);
 }
 
@@ -90,21 +209,38 @@ fn an_unanswered_question_is_asked_three_times_more_then_its_frame_ends_through_
 fn sh_runs_without_the_agent_and_keeps_ok_out_and_code() {
     let shell = ScriptedShell::new().on("make test", false, "2 failed\n");
     let mut run = Driver::with(
-        "task t\n  let tests = sh \"make test\"\n  if not tests.ok\n    do \"Fix: {tests.out} ({tests.code}) {tests}\"\nstart t\n",
+        r#"from runa import Do, Sh, Start
+
+def t():
+    tests = Sh("make test")
+    if not tests.ok:
+        Do(f"Fix: {tests.out} ({tests.code}) {bool(tests)}")
+
+Start(t)
+"#,
         None,
         Mode::Use,
         shell,
     );
-    assert_step(run.stop(), "Fix: 2 failed\n (1) 2 failed\n");
+    assert_step(run.stop(), "Fix: 2 failed\n (1) False");
     assert_eq!(run.shell.list_commands, vec!["make test".to_string()]);
     assert!(run.bodies().iter().any(|body| matches!(body, EventBody::Sh { command, result } if command == "make test" && !result.ok)));
 }
 
 #[test]
-fn sh_conditions_and_contains_test_what_a_command_printed() {
+fn sh_conditions_and_in_test_what_a_command_printed() {
     let shell = ScriptedShell::new().on("git status", true, "On branch main\n");
     let mut run = Driver::with(
-        "task t\n  if sh \"git status\" contains \"main\"\n    do \"On main.\"\n  if sh \"false-ish\"\n    do \"Exited 0.\"\nstart t\n",
+        r#"from runa import Do, Sh, Start
+
+def t():
+    if "main" in Sh("git status").out:
+        Do("On main.")
+    if Sh("false-ish"):
+        Do("Exited 0.")
+
+Start(t)
+"#,
         None,
         Mode::Use,
         shell,
@@ -115,7 +251,23 @@ fn sh_conditions_and_contains_test_what_a_command_printed() {
 
 #[test]
 fn if_elif_else_takes_the_first_branch_that_holds() {
-    let source = "task t(v)\n  if v == \"a\"\n    do \"A\"\n  elif v contains \"b\"\n    do \"B\"\n  else\n    do \"C\"\ntask main\n  run t(\"a\")\n  run t(\"xbx\")\n  run t(\"z\")\nstart main\n";
+    let source = r#"from runa import Do, Start
+
+def t(v):
+    if v == "a":
+        Do("A")
+    elif "b" in v:
+        Do("B")
+    else:
+        Do("C")
+
+def main():
+    t("a")
+    t("xbx")
+    t("z")
+
+Start(main)
+"#;
     let mut run = Driver::new(source);
     assert_step(run.stop(), "] A\n");
     assert_step(run.stop(), "] B\n");
@@ -124,9 +276,22 @@ fn if_elif_else_takes_the_first_branch_that_holds() {
 }
 
 #[test]
-fn is_empty_not_and_or_combine_conditions() {
+fn emptiness_not_and_or_combine_conditions() {
     let mut run = Driver::new(
-        "task t\n  let none = []\n  let some = [\"x\"]\n  if none is empty and not some is empty\n    do \"One.\"\n  if false or some\n    do \"Two.\"\n  if true and false\n    do \"Never.\"\nstart t\n",
+        r#"from runa import Do, Start
+
+def t():
+    nothing = []
+    some = ["x"]
+    if not nothing and some:
+        Do("One.")
+    if False or some:
+        Do("Two.")
+    if True and False:
+        Do("Never.")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "One.");
     assert_step(run.stop(), "Two.");
@@ -136,12 +301,20 @@ fn is_empty_not_and_or_combine_conditions() {
 #[test]
 fn for_walks_a_list_with_each_item_and_records_its_rounds() {
     let mut run = Driver::new(
-        "task t\n  for branch in [\"api\", \"web\"]\n    do \"Review {branch}.\"\n  do \"Done.\"\nstart t\n",
+        r#"from runa import Do, Start
+
+def t():
+    for branch in ["api", "web"]:
+        Do(f"Review {branch}.")
+    Do("Done.")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "Review api.");
     assert_step(run.stop(), "Review web.");
     assert_step(run.stop(), "Done.");
-    let list_rounds: Vec<(usize, Option<String>)> = run
+    let list_rounds: Vec<(usize, Option<Constant>)> = run
         .bodies()
         .iter()
         .filter_map(|body| match body {
@@ -151,26 +324,43 @@ fn for_walks_a_list_with_each_item_and_records_its_rounds() {
         .collect();
     assert_eq!(
         list_rounds,
-        vec![
-            (1, Some("api".to_string())),
-            (2, Some("web".to_string())),
-            (0, None)
-        ]
+        vec![(1, Some(text("api"))), (2, Some(text("web"))), (0, None)]
     );
 }
 
 #[test]
-fn for_over_a_parameter_that_is_not_a_list_ends_the_task_on_an_error() {
+fn for_over_a_value_that_is_not_iterable_fails_the_task_and_its_caller_catches_it() {
     let mut run = Driver::new(
-        "task walk(items)\n  for item in items\n    do \"{item}\"\ntask main\n  run walk(\"not a list\")\n  do \"Error: {error}\"\nstart main\n",
+        r#"from runa import Do, Start
+
+def walk(items):
+    for item in items:
+        Do(f"{item}")
+
+def main():
+    try:
+        walk(3)
+    except TypeError as failure:
+        Do(f"Error: {failure}")
+
+Start(main)
+"#,
     );
-    assert_step(run.stop(), "Error: for walks a list, and this is text");
+    assert_step(run.stop(), "Error: 'int' object is not iterable");
 }
 
 #[test]
 fn while_runs_while_its_condition_holds_up_to_its_max() {
     let mut run = Driver::new(
-        "task t\n  while ask \"Failing?\" max 2\n    do \"Fix one.\"\n  do \"Out.\"\nstart t\n",
+        r#"from runa import Ask, Do, MaxRounds, Start
+
+def t():
+    while MaxRounds(2) and Ask("Failing?"):
+        Do("Fix one.")
+    Do("Out.")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "Failing?");
     run.yes(true);
@@ -184,7 +374,19 @@ fn while_runs_while_its_condition_holds_up_to_its_max() {
 #[test]
 fn break_and_continue_leave_or_restart_the_innermost_loop() {
     let mut run = Driver::new(
-        "task t\n  for x in [\"a\", \"skip\", \"b\", \"stop\", \"c\"]\n    if x == \"skip\"\n      continue\n    if x == \"stop\"\n      break\n    do \"{x}\"\n  do \"end\"\nstart t\n",
+        r#"from runa import Do, Start
+
+def t():
+    for x in ["a", "skip", "b", "stop", "c"]:
+        if x == "skip":
+            continue
+        if x == "stop":
+            break
+        Do(f"{x}")
+    Do("end")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "] a\n");
     assert_step(run.stop(), "] b\n");
@@ -192,32 +394,112 @@ fn break_and_continue_leave_or_restart_the_innermost_loop() {
 }
 
 #[test]
-fn run_passes_arguments_and_brings_back_any_kind_of_value() {
+fn a_call_passes_arguments_and_brings_back_any_kind_of_value() {
     let mut run = Driver::new(
-        "task release\n  let notes = run changelog(\"2.4\")\n  let files = run names()\n  let none = run nothing()\n  do \"Tag with {notes}; {files}; [{none}]\"\ntask changelog(version)\n  let notes = ask text \"What changed in {version}?\"\n  return notes\ntask names\n  return [\"a\", \"b\"]\ntask nothing\n  return\nstart release\n",
+        r#"from runa import AskText, Do, Start
+
+def release():
+    notes = changelog("2.4")
+    files = names()
+    count = len(files) + 1
+    nothing = empty()
+    Do(f"Tag with {notes}; {', '.join(files)}; {count}; [{nothing}]")
+
+def changelog(version: str) -> str:
+    notes = AskText(f"What changed in {version}?")
+    return notes
+
+def names() -> list[str]:
+    return ["a", "b"]
+
+def empty():
+    return
+
+Start(release)
+"#,
     );
     assert_step(run.stop(), "What changed in 2.4?");
     run.answer(AnswerValue::Text("fixes".to_string())).unwrap();
-    assert_step(run.stop(), "Tag with fixes; a, b; []");
+    assert_step(run.stop(), "Tag with fixes; a, b; 3; []");
     assert!(run.bodies().iter().any(|body| matches!(
         body,
-        EventBody::SlotWritten { name: Some(name), value: Value::List { .. }, .. } if name == "files"
+        EventBody::SlotWritten { name: Some(name), value: Constant::List { .. }, .. } if name == "files"
+    )));
+    assert!(run.bodies().iter().any(|body| matches!(
+        body,
+        EventBody::SlotWritten { name: Some(name), value: Constant::Int { value: 3 }, .. } if name == "count"
+    )));
+    assert!(run.bodies().iter().any(|body| matches!(
+        body,
+        EventBody::SlotWritten { name: Some(name), value: Constant::None, .. } if name == "nothing"
     )));
 }
 
 #[test]
-fn fail_ends_only_its_task_and_its_caller_reads_the_error() {
+fn fail_ends_its_task_and_its_caller_catches_the_failure_and_goes_on() {
     let mut run = Driver::new(
-        "task check\n  fail \"tests broke\"\ntask main\n  run check\n  if error\n    do \"Failed: {error}\"\n  run fine\n  do \"Now [{error}]\"\ntask fine\n  do \"Fine.\"\nstart main\n",
+        r#"from runa import Do, Fail, Start
+
+def check():
+    Fail("tests broke")
+
+def main():
+    try:
+        check()
+    except Failure as failure:
+        Do(f"Failed: {failure}")
+    fine()
+    Do("Now on.")
+
+def fine():
+    Do("Fine.")
+
+Start(main)
+"#,
     );
     assert_step(run.stop(), "Failed: tests broke");
     assert_step(run.stop(), "Fine.");
-    assert_step(run.stop(), "Now []");
+    assert_step(run.stop(), "Now on.");
+    assert_eq!(run.count("caught"), 1);
+}
+
+#[test]
+fn an_uncaught_failure_fails_every_caller_up_to_the_run() {
+    let mut run = Driver::new(
+        r#"from runa import Do, Fail, Start
+
+def check():
+    Fail("tests broke")
+
+def main():
+    check()
+    Do("Never.")
+
+Start(main)
+"#,
+    );
+    assert_eq!(run.stop(), None);
+    assert_eq!(
+        run.machine.state().status,
+        RunStatus::Failed {
+            error: "tests broke".to_string()
+        }
+    );
+    assert_eq!(run.count("run_failed"), 1);
 }
 
 #[test]
 fn warn_notes_a_warning_for_the_user_and_carries_on() {
-    let mut run = Driver::new("task t\n  warn \"tests were skipped\"\n  do \"Tag.\"\nstart t\n");
+    let mut run = Driver::new(
+        r#"from runa import Do, Start, Warn
+
+def t():
+    Warn("tests were skipped")
+    Do("Tag.")
+
+Start(t)
+"#,
+    );
     let reply = run
         .apply(runa_rt_core::Input::TurnEnded { tokens: None })
         .unwrap();
@@ -227,9 +509,42 @@ fn warn_notes_a_warning_for_the_user_and_carries_on() {
 }
 
 #[test]
+fn print_writes_to_the_trace_only() {
+    let mut run = Driver::new(
+        r#"from runa import Do, Start
+
+def t():
+    files = ["a", "b"]
+    print("kept", len(files))
+    Do("Tag.")
+
+Start(t)
+"#,
+    );
+    let step = assert_step(run.stop(), "Tag.");
+    assert!(!step.contains("kept"), "{step}");
+    assert!(
+        run.bodies()
+            .iter()
+            .any(|body| matches!(body, EventBody::Printed { text } if text == "kept 2"))
+    );
+}
+
+#[test]
 fn defers_run_last_kept_first_with_their_captured_values_however_the_task_ends() {
     let mut run = Driver::new(
-        "task t\n  defer do \"Tell the user.\"\n  for b in [\"x\", \"y\"]\n    defer do \"Delete {b}.\"\n  if ask \"Go on?\"\n    return\n  do \"Never.\"\nstart t\n",
+        r#"from runa import Ask, Defer, Do, Start
+
+def t():
+    Defer(Do, "Tell the user.")
+    for b in ["x", "y"]:
+        Defer(Do, f"Delete {b}.")
+    if Ask("Go on?"):
+        return
+    Do("Never.")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "Go on?");
     run.yes(true);
@@ -242,20 +557,49 @@ fn defers_run_last_kept_first_with_their_captured_values_however_the_task_ends()
 }
 
 #[test]
-fn a_defer_that_errs_is_left_for_the_next_one() {
+fn a_defer_that_fails_is_recorded_and_the_next_one_runs() {
     let mut run = Driver::new(
-        "task walk(items)\n  defer do \"Second.\"\n  defer\n    for x in items\n      do \"{x}\"\n    do \"Never.\"\n  do \"Body.\"\ntask main\n  run walk(\"text\")\nstart main\n",
+        r#"from runa import Defer, Do, Start
+
+def walk(items):
+    Defer(Do, "Second.")
+    @Defer
+    def each():
+        for x in items:
+            Do(f"{x}")
+        Do("Never.")
+    Do("Body.")
+
+def main():
+    walk(3)
+
+Start(main)
+"#,
     );
     assert_step(run.stop(), "Body.");
     assert_step(run.stop(), "Second.");
     assert_eq!(run.stop(), None);
-    assert_eq!(run.count("runtime_error"), 1);
+    assert_eq!(run.count("defer_failed"), 1);
+    assert_eq!(run.machine.state().status, RunStatus::Done);
 }
 
 #[test]
 fn a_task_brings_its_rules_for_as_long_as_it_runs() {
     let mut run = Driver::new(
-        "rule \"top\"\ntask release\n  rule \"no dirty tags\"\n  task check\n    rule \"slow tests too\"\n    do \"Run the tests.\"\n  run check\n  do \"Tag it.\"\nstart release\n",
+        r#"from runa import Do, Rule, Start
+
+Rule("top")
+
+def release():
+    Rule("no dirty tags")
+    def check():
+        Rule("slow tests too")
+        Do("Run the tests.")
+    check()
+    Do("Tag it.")
+
+Start(release)
+"#,
     );
     let step = assert_step(run.stop(), "Run the tests.");
     assert!(step.contains("Task release begins; until it ends, also keep to:\n- no dirty tags"));
@@ -276,7 +620,16 @@ fn a_task_brings_its_rules_for_as_long_as_it_runs() {
 #[test]
 fn rules_come_once_with_the_first_prompt_and_again_as_the_session_starts_over() {
     let mut run = Driver::new(
-        "let who = \"brief\"\nrule \"be {who}, model {agent.model}\"\ntask t\n  do \"x\"\nstart t\n",
+        r#"from runa import Do, Rule, Start
+
+who = "brief"
+Rule(f"be {who}, model {agent.model}")
+
+def t():
+    Do("x")
+
+Start(t)
+"#,
     );
     let context = run.prompt("go").unwrap();
     assert!(
@@ -296,7 +649,16 @@ fn rules_come_once_with_the_first_prompt_and_again_as_the_session_starts_over() 
 fn an_edit_sets_off_a_matching_handler_whose_condition_holds() {
     let shell = ScriptedShell::new().on("test -f marker", false, "");
     let mut run = Driver::with(
-        "on edit \"src/**\" if sh \"test -f marker\"\n  do \"Edited {subject}.\"\non command \"cargo *\"\n  do \"Ran {subject}.\"\n",
+        r#"from runa import Do, OnCommand, OnEdit, Sh
+
+@OnEdit("src/**", when=Sh("test -f marker"))
+def edited():
+    Do(f"Edited {subject}.")
+
+@OnCommand("cargo *")
+def ran():
+    Do(f"Ran {subject}.")
+"#,
         None,
         Mode::Use,
         shell,
@@ -329,8 +691,38 @@ fn an_edit_sets_off_a_matching_handler_whose_condition_holds() {
 }
 
 #[test]
+fn a_handler_condition_reads_its_subject() {
+    let mut run = Driver::new(
+        r#"from runa import Do, OnEdit
+
+@OnEdit("src/**", when="test" not in subject)
+def edited():
+    Do(f"Edited {subject}.")
+"#,
+    );
+    run.tool(
+        "Edit",
+        serde_json::json!({"file_path": "/project/src/test_a.rs"}),
+    );
+    assert_eq!(run.stop(), None);
+    assert_eq!(run.count("handler_declined"), 1);
+    run.tool(
+        "Edit",
+        serde_json::json!({"file_path": "/project/src/a.rs"}),
+    );
+    assert_step(run.stop(), "Edited src/a.rs.");
+}
+
+#[test]
 fn an_apply_patch_sets_off_a_handler_for_each_file_it_touches() {
-    let mut run = Driver::new("on edit \"*.md\"\n  do \"Docs changed: {subject}.\"\n");
+    let mut run = Driver::new(
+        r#"from runa import Do, OnEdit
+
+@OnEdit("*.md")
+def docs():
+    Do(f"Docs changed: {subject}.")
+"#,
+    );
     run.tool(
         "apply_patch",
         serde_json::json!({"input": "*** Begin Patch\n*** Update File: README.md\n@@\n-a\n+b\n*** End Patch"}),
@@ -340,7 +732,14 @@ fn an_apply_patch_sets_off_a_handler_for_each_file_it_touches() {
 
 #[test]
 fn a_patch_of_two_files_runs_the_handler_once_for_each_in_order() {
-    let mut run = Driver::new("on edit \"src/*.py\"\n  do \"Edited {subject}.\"\n");
+    let mut run = Driver::new(
+        r#"from runa import Do, OnEdit
+
+@OnEdit("src/*.py")
+def edited():
+    Do(f"Edited {subject}.")
+"#,
+    );
     run.tool(
         "apply_patch",
         serde_json::json!({"command": "*** Begin Patch\n*** Update File: src/a.py\n@@\n-x\n+y\n*** Add File: src/b.py\n+z\n*** End Patch\n"}),
@@ -352,7 +751,14 @@ fn a_patch_of_two_files_runs_the_handler_once_for_each_in_order() {
 
 #[test]
 fn the_same_subject_waiting_already_is_not_queued_again() {
-    let mut run = Driver::new("on edit \"*.rs\"\n  do \"Check {subject}.\"\n");
+    let mut run = Driver::new(
+        r#"from runa import Do, OnEdit
+
+@OnEdit("*.rs")
+def check():
+    Do(f"Check {subject}.")
+"#,
+    );
     run.tool("Edit", serde_json::json!({"file_path": "/project/a.rs"}));
     run.tool("Edit", serde_json::json!({"file_path": "/project/a.rs"}));
     run.tool("Edit", serde_json::json!({"file_path": "/project/b.rs"}));
@@ -366,7 +772,16 @@ fn the_same_subject_waiting_already_is_not_queued_again() {
 fn a_patch_run_through_codex_shell_is_an_edit_not_a_command() {
     let mut run = Driver::on(
         "codex",
-        "on edit \"src/**\"\n  do \"Edited {subject}.\"\non command \"*\"\n  do \"Ran a command.\"\n",
+        r#"from runa import Do, OnCommand, OnEdit
+
+@OnEdit("src/**")
+def edited():
+    Do(f"Edited {subject}.")
+
+@OnCommand("*")
+def ran():
+    Do("Ran a command.")
+"#,
     );
     run.tool(
         "shell",
@@ -391,7 +806,18 @@ fn a_patch_run_through_codex_shell_is_an_edit_not_a_command() {
 #[test]
 fn a_handler_runs_before_the_task_goes_on_then_the_task_goes_on() {
     let mut run = Driver::new(
-        "on edit \"*.rs\"\n  do \"Check {subject}.\"\ntask t\n  do \"One.\"\n  do \"Two.\"\nstart t\n",
+        r#"from runa import Do, OnEdit, Start
+
+@OnEdit("*.rs")
+def check():
+    Do(f"Check {subject}.")
+
+def t():
+    Do("One.")
+    Do("Two.")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "One.");
     run.tool("Edit", serde_json::json!({"file_path": "/project/a.rs"}));
@@ -402,7 +828,25 @@ fn a_handler_runs_before_the_task_goes_on_then_the_task_goes_on() {
 #[test]
 fn prompt_start_and_idle_handlers_fire_as_their_events_happen() {
     let mut run = Driver::new(
-        "on start\n  do \"Started.\"\non prompt \"deploy\"\n  do \"Deploying: {subject}\"\non idle\n  do \"Idle.\"\ntask t\n  do \"Task.\"\nstart t\n",
+        r#"from runa import Do, OnIdle, OnPrompt, OnStart, Start
+
+@OnStart
+def started():
+    Do("Started.")
+
+@OnPrompt("deploy")
+def deploying():
+    Do(f"Deploying: {subject}")
+
+@OnIdle
+def idle():
+    Do("Idle.")
+
+def t():
+    Do("Task.")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "Started.");
     assert_step(run.stop(), "Task.");
@@ -418,7 +862,14 @@ fn prompt_start_and_idle_handlers_fire_as_their_events_happen() {
 
 #[test]
 fn a_handler_set_off_twice_before_it_runs_runs_once_for_each() {
-    let mut run = Driver::new("on command \"*\"\n  do \"Ran {subject}.\"\n");
+    let mut run = Driver::new(
+        r#"from runa import Do, OnCommand
+
+@OnCommand("*")
+def ran():
+    Do(f"Ran {subject}.")
+"#,
+    );
     run.tool("Bash", serde_json::json!({"command": "ls"}));
     run.tool("Bash", serde_json::json!({"command": "pwd"}));
     run.tool("Bash", serde_json::json!({"command": "ls"}));
@@ -430,7 +881,21 @@ fn a_handler_set_off_twice_before_it_runs_runs_once_for_each() {
 #[test]
 fn handlers_due_together_run_one_after_another_in_order() {
     let mut run = Driver::new(
-        "on start\n  do \"First.\"\non start\n  do \"Second.\"\ntask t\n  do \"Task.\"\nstart t\n",
+        r#"from runa import Do, OnStart, Start
+
+@OnStart
+def first():
+    Do("First.")
+
+@OnStart
+def second():
+    Do("Second.")
+
+def t():
+    Do("Task.")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "First.");
     assert_step(run.stop(), "Second.");
@@ -441,24 +906,60 @@ fn handlers_due_together_run_one_after_another_in_order() {
 fn agent_facts_come_from_the_harness() {
     let mut run = Driver::on(
         "codex",
-        "task t\n  if agent.model contains \"claude\"\n    do \"Claude on {agent.harness}.\"\nstart t\n",
+        r#"from runa import Do, Start
+
+def t():
+    if "claude" in agent.model:
+        Do(f"Claude on {agent.harness}.")
+    Do(f"Model [{agent.model}].")
+
+Start(t)
+"#,
     );
     assert_step(run.stop(), "Claude on codex.");
 }
 
 #[test]
-fn too_many_instructions_without_a_step_fails_the_run() {
-    let mut run = Driver::new("task t\n  while true max 5000\n    let x = \"y\"\nstart t\n");
+fn computing_too_long_without_a_step_fails_the_run() {
+    let mut run = Driver::new(
+        r#"from runa import Start
+
+def t():
+    x = 0
+    while True:
+        x += 1
+
+Start(t)
+"#,
+    );
     assert_eq!(run.stop(), None);
-    assert!(matches!(
+    assert_eq!(
         run.machine.state().status,
-        RunStatus::Failed { .. }
-    ));
+        RunStatus::Failed {
+            error: "the program computed too long without a step".to_string()
+        }
+    );
     assert_eq!(run.count("run_failed"), 1);
     assert_eq!(run.stop(), None);
 }
 
-const SHIP: &str = "rule \"be brief\"\ntask ship\n  task check\n    rule \"run the slow tests too\"\n    if ask \"Is the build clean?\"\n      do \"Run the tests.\"\n    return \"all pass\"\n  let job = async run check\n  do \"Write the changelog.\"\n  wait job\n  do \"Check said: {job.result} [{job.error}]\"\nstart ship\n";
+const SHIP: &str = r#"from runa import Ask, Async, Do, Rule, Start, Wait
+
+Rule("be brief")
+
+def ship():
+    def check() -> str:
+        Rule("run the slow tests too")
+        if Ask("Is the build clean?"):
+            Do("Run the tests.")
+        return "all pass"
+    job = Async(check)
+    Do("Write the changelog.")
+    Wait(job)
+    Do(f"Check said: {job.result} [{job.error}]")
+
+Start(ship)
+"#;
 
 #[test]
 fn an_async_task_runs_in_a_subagent_and_wait_takes_its_return() {
@@ -491,7 +992,7 @@ fn an_async_task_runs_in_a_subagent_and_wait_takes_its_return() {
     let job = &run.machine.state().map_jobs["j1"];
     assert_eq!(
         (job.status, job.result.clone()),
-        (JobStatus::Done, Some(Value::text("all pass")))
+        (JobStatus::Done, Some(text("all pass")))
     );
     assert_step(run.stop(), "Check said: all pass []");
     assert_eq!(run.stop(), None);
@@ -510,7 +1011,18 @@ fn without_subagents_an_async_task_runs_in_turn() {
 fn a_task_waits_for_its_subagents_before_its_defers() {
     let mut run = Driver::on(
         "claude",
-        "task ship\n  defer do \"Clean up.\"\n  async run lint\n  do \"Write the changelog.\"\ntask lint\n  do \"Lint.\"\nstart ship\n",
+        r#"from runa import Async, Defer, Do, Start
+
+def ship():
+    Defer(Do, "Clean up.")
+    job = Async(lint)
+    Do("Write the changelog.")
+
+def lint():
+    Do("Lint.")
+
+Start(ship)
+"#,
     );
     run.stop();
     assert_step(run.stop(), "Write the changelog.");
@@ -525,7 +1037,7 @@ fn a_task_waits_for_its_subagents_before_its_defers() {
     assert_eq!(run.subagent("a8", None, "linted").text, None);
     assert_eq!(
         run.machine.state().map_jobs["j1"].result,
-        Some(Value::text("linted"))
+        Some(text("linted"))
     );
     assert_step(run.stop(), "Clean up.");
 }
@@ -545,14 +1057,25 @@ fn a_subagent_that_stops_before_its_task_ends_fails_its_job() {
     }
     let job = &run.machine.state().map_jobs["j1"];
     assert_eq!(job.status, JobStatus::Done);
-    assert_eq!(job.error, "the question on line 5 went unanswered");
+    assert_eq!(job.error, "the question on line 8 went unanswered");
 }
 
 #[test]
 fn a_subagent_keeps_its_job_while_the_job_has_a_step_for_it() {
     let mut run = Driver::on(
         "claude",
-        "task t\n  async run w\n  wait\ntask w\n  wait\n  do \"W.\"\nstart t\n",
+        r#"from runa import Async, Do, Start, Wait
+
+def t():
+    job = Async(w)
+    Wait()
+
+def w():
+    Wait()
+    Do("W.")
+
+Start(t)
+"#,
     );
     run.stop();
     let reply = run.subagent("a1", Some("j1"), "");
@@ -567,7 +1090,22 @@ fn a_subagent_keeps_its_job_while_the_job_has_a_step_for_it() {
 fn a_subagent_tool_call_sets_off_handlers_in_its_own_job() {
     let mut run = Driver::on(
         "claude",
-        "on edit \"*.rs\"\n  do \"Check {subject}.\"\ntask t\n  async run w\n  do \"Main.\"\ntask w\n  do \"W1.\"\n  do \"W2.\"\nstart t\n",
+        r#"from runa import Async, Do, OnEdit, Start
+
+@OnEdit("*.rs")
+def check():
+    Do(f"Check {subject}.")
+
+def t():
+    job = Async(w)
+    Do("Main.")
+
+def w():
+    Do("W1.")
+    Do("W2.")
+
+Start(t)
+"#,
     );
     run.stop();
     assert!(
@@ -593,17 +1131,46 @@ fn a_subagent_tool_call_sets_off_handlers_in_its_own_job() {
 }
 
 #[test]
-fn a_job_read_with_no_field_is_its_result_and_its_error_is_why_it_failed() {
+fn a_failed_job_does_not_fail_its_starter_and_reading_its_result_raises_its_failure() {
     let mut run = Driver::on(
         "codex",
-        "task t\n  let j = async run bad()\n  wait j\n  if j.error\n    do \"Bad: {j.error}; result [{j}]\"\ntask bad\n  fail \"nope\"\nstart t\n",
+        r#"from runa import Async, Do, Fail, Start, Wait
+
+def t():
+    j = Async(bad)
+    Wait(j)
+    if j.error:
+        Do(f"Bad: {j.error}; done {j.done}")
+    try:
+        value = j.result
+    except Failure as failure:
+        Do(f"Result raised: {failure}")
+
+def bad() -> str:
+    Fail("nope")
+    return "never"
+
+Start(t)
+"#,
     );
-    assert_step(run.stop(), "Bad: nope; result []");
+    assert_step(run.stop(), "Bad: nope; done True");
+    assert_step(run.stop(), "Result raised: nope");
+    assert_eq!(run.stop(), None);
+    assert_eq!(run.machine.state().status, RunStatus::Done);
 }
 
 #[test]
 fn every_event_carries_its_place_and_a_gapless_sequence() {
-    let mut run = Driver::new("task t\n  let v = \"1\"\n  do \"{v}\"\nstart t\n");
+    let mut run = Driver::new(
+        r#"from runa import Do, Start
+
+def t():
+    v = "1"
+    Do(f"{v}")
+
+Start(t)
+"#,
+    );
     run.stop();
     for (index, event) in run.list_log.iter().enumerate() {
         assert_eq!(event.seq, u64::try_from(index + 1).unwrap());
@@ -621,6 +1188,6 @@ fn every_event_carries_its_place_and_a_gapless_sequence() {
             )
         })
         .unwrap();
-    assert_eq!(told.line(), Some(3));
+    assert_eq!(told.line(), Some(5));
     assert_eq!(told.location.as_ref().unwrap().pc.0, 1);
 }

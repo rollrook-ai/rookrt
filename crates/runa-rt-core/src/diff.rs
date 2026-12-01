@@ -3,7 +3,7 @@ use crate::dataflow::{
 };
 use crate::event::{Event, EventBody, Input};
 use crate::state::RunStatus;
-use crate::value::Value;
+use runa_bin::Constant;
 use serde::{Deserialize, Serialize};
 
 /// How two runs' data flow differs: where they part, what each told the agent and was answered
@@ -72,9 +72,9 @@ pub struct VariableDiff {
     /// The variable.
     pub name: String,
     /// Its value in the first run.
-    pub a: Option<Value>,
+    pub a: Option<Constant>,
     /// Its value in the second.
-    pub b: Option<Value>,
+    pub b: Option<Constant>,
 }
 
 impl RunDiff {

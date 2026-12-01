@@ -8,7 +8,14 @@ mod common;
 use common::{Rt, assert_has, write};
 use serde_json::{Value as Json, json};
 
-const READS: &str = "task main\n  do \"Plan how to {prompt}.\"\n  do \"Report.\"\nstart main\n";
+const READS: &str = r#"from runa import Do, Start
+
+def main():
+    Do(f"Plan how to {prompt}.")
+    Do("Report.")
+
+Start(main)
+"#;
 
 fn state(rt: &Rt, run: &str) -> Json {
     let text =
@@ -138,7 +145,7 @@ fn the_debugger_gives_the_prompt_while_the_run_is_stopped_at_entry() {
     assert_eq!(shown["state"]["prompt"], "try the new parser");
     assert_eq!(shown["state"]["prompt_by"], "debugger");
     assert_eq!(
-        rt.json(&["debug", "--session", "s1", "print", "prompt"])["value"]["text"],
+        rt.json(&["debug", "--session", "s1", "print", "prompt"])["value"]["value"],
         "try the new parser"
     );
     let continued = rt.json(&["debug", "--session", "s1", "continue"]);

@@ -4,7 +4,21 @@ mod common;
 use common::*;
 use serde_json::json;
 
-const ISSUES: &str = "rule \"be brief, and leave \\\\cite\\{\\} empty\"\ntask fix\n  let issues = ask list \"Which issues are open?\"\n  for issue in issues\n    do \"Reproduce {issue}.\"\n    if ask \"Did {issue} reproduce?\"\n      do \"Fix {issue}.\"\n    else\n      do \"Note the versions for {issue}.\"\nstart fix\n";
+const ISSUES: &str = r#"from runa import Ask, AskList, Do, Rule, Start
+
+Rule("be brief, and leave \\cite{} empty")
+
+def fix():
+    issues = AskList("Which issues are open?")
+    for issue in issues:
+        Do(f"Reproduce {issue}.")
+        if Ask(f"Did {issue} reproduce?"):
+            Do(f"Fix {issue}.")
+        else:
+            Do(f"Note the versions for {issue}.")
+
+Start(fix)
+"#;
 
 #[test]
 fn rules_come_with_a_prompt_and_the_steps_with_each_stop() {
@@ -84,7 +98,23 @@ fn rules_come_with_a_prompt_and_the_steps_with_each_stop() {
     assert!(kinds.contains(&"finished".to_string()));
 }
 
-const SHIP: &str = "rule \"be brief\"\ntask ship\n  task check\n    rule \"run the slow tests too\"\n    if ask \"Is the build clean?\"\n      do \"Run the tests.\"\n    return \"all pass\"\n  let job = async run check\n  do \"Write the changelog.\"\n  wait job\n  do \"Check said: {job.result} [{job.error}]\"\nstart ship\n";
+const SHIP: &str = r#"from runa import Ask, Async, Do, Rule, Start, Wait
+
+Rule("be brief")
+
+def ship():
+    def check():
+        Rule("run the slow tests too")
+        if Ask("Is the build clean?"):
+            Do("Run the tests.")
+        return "all pass"
+    job = Async(check)
+    Do("Write the changelog.")
+    Wait(job)
+    Do(f"Check said: {job.result} [{job.error}]")
+
+Start(ship)
+"#;
 
 #[test]
 fn a_subagent_running_a_job_is_kept_going_with_its_steps() {
@@ -177,14 +207,25 @@ fn codex_runs_a_job_in_turn_and_has_no_subagent_hook() {
     );
     assert_has(&rt.stop("codex", "s3"), "Check said: all pass []");
     let printed = rt.json(&["debug", "--session", "s3", "print", "agent.model"]);
-    assert_eq!(printed["value"]["text"], "gpt-5-codex");
+    assert_eq!(printed["value"]["value"], "gpt-5-codex");
 }
 
 #[test]
 fn tool_calls_set_off_handlers_whose_commands_run_in_the_project() {
     let rt = Rt::new("tools");
     rt.start(
-        "on edit \"src/**\" if sh \"test -f marker\"\n  let check = sh \"echo checked; exit 3\"\n  if not check.ok\n    do \"The check said {check.out} with {check.code}.\"\non command \"cargo *\"\n  warn \"cargo ran: {subject}\"\n",
+        r#"from runa import Do, OnCommand, OnEdit, Sh, Warn
+
+@OnEdit("src/**", when=Sh("test -f marker"))
+def on_src():
+    check = Sh("echo checked; exit 3")
+    if not check.ok:
+        Do(f"The check said {check.out} with {check.code}.")
+
+@OnCommand("cargo *")
+def on_cargo():
+    Warn(f"cargo ran: {subject}")
+"#,
         "s4",
         &[],
     );
@@ -220,6 +261,8 @@ fn tool_calls_set_off_handlers_whose_commands_run_in_the_project() {
     );
 }
 
+const ONE_STEP: &str = "from runa import Do, Start\n\ndef t():\n    Do(\"x\")\n\nStart(t)\n";
+
 #[test]
 fn a_hook_for_no_run_or_with_a_bad_payload_prints_nothing_and_never_fails() {
     let rt = Rt::new("quiet");
@@ -227,7 +270,7 @@ fn a_hook_for_no_run_or_with_a_bad_payload_prints_nothing_and_never_fails() {
     let ran = rt.run(&["hook", "claude", "Stop"], "not json");
     assert!(ran.is_ok);
     assert_eq!(ran.stdout, "");
-    rt.start("task t\n  do \"x\"\nstart t\n", "s5", &[]);
+    rt.start(ONE_STEP, "s5", &[]);
     std::fs::write(
         rt.state
             .path
@@ -250,7 +293,17 @@ fn a_hook_for_no_run_or_with_a_bad_payload_prints_nothing_and_never_fails() {
 fn context_fork_and_diff_work_from_the_command_line() {
     let rt = Rt::new("fork");
     let run = rt.start(
-        "task t\n  let version = \"2.4\"\n  if ask \"Do the tests pass?\"\n    do \"Tag {version}.\"\n  else\n    do \"Fix the tests.\"\nstart t\n",
+        r#"from runa import Ask, Do, Start
+
+def t():
+    version = "2.4"
+    if Ask("Do the tests pass?"):
+        Do(f"Tag {version}.")
+    else:
+        Do("Fix the tests.")
+
+Start(t)
+"#,
         "s6",
         &[],
     );
@@ -271,7 +324,7 @@ fn context_fork_and_diff_work_from_the_command_line() {
         .to_string();
     let at_ask = rt.json(&["context", "--run", &run, "--at", "t:1"]);
     assert_eq!(
-        at_ask["threads"][0]["frames"][0]["variables"]["version"]["text"],
+        at_ask["threads"][0]["frames"][0]["variables"]["version"]["value"],
         "2.4"
     );
     let forked = rt.json(&[
@@ -316,7 +369,7 @@ fn context_fork_and_diff_work_from_the_command_line() {
         "--seq",
         &written,
         "--set",
-        "version=9.9",
+        "version=\"9.9\"",
     ]);
     assert!(
         set["instruction"]
@@ -334,14 +387,14 @@ fn the_debugger_stops_at_entry_steps_and_changes_a_run_from_the_command_line() {
     rt.list_env
         .push(("ROOK_CAW_MODE".to_string(), "debug".to_string()));
     rt.start(
-        "task t\n  let n = \"1\"\n  do \"One {n}.\"\n  do \"Two.\"\nstart t\n",
+        "from runa import Do, Start\ndef t():\n    n = \"1\"\n    Do(f\"One {n}.\")\n    Do(\"Two.\")\nStart(t)\n",
         "s8",
         &[],
     );
     rt.list_env.clear();
-    let shown = rt.json(&["debug", "--session", "s8", "break", "3"]);
+    let shown = rt.json(&["debug", "--session", "s8", "break", "4"]);
     assert_eq!(shown["state"]["mode"], "debug");
-    assert_eq!(shown["state"]["breakpoints"][0]["target"]["line"], 3);
+    assert_eq!(shown["state"]["breakpoints"][0]["target"]["line"], 4);
     assert_eq!(rt.stop("claude", "s8"), None);
     let at_entry = rt.json(&["debug", "--session", "s8", "inspect"]);
     assert_eq!(at_entry["state"]["status"]["status"], "paused");
@@ -351,18 +404,18 @@ fn the_debugger_stops_at_entry_steps_and_changes_a_run_from_the_command_line() {
     let inspected = rt.json(&["debug", "--session", "s8", "inspect"]);
     assert_eq!(inspected["state"]["status"]["status"], "paused");
     assert_eq!(inspected["state"]["paused"]["reason"]["type"], "breakpoint");
-    assert_eq!(inspected["state"]["threads"][0]["frames"][0]["line"], 3);
+    assert_eq!(inspected["state"]["threads"][0]["frames"][0]["line"], 4);
     rt.json(&["debug", "--session", "s8", "set", "n", "\"9\""]);
     assert_eq!(
-        rt.json(&["debug", "--session", "s8", "print", "n"])["value"]["text"],
+        rt.json(&["debug", "--session", "s8", "print", "n"])["value"]["value"],
         "9"
     );
     let stepped = rt.json(&["debug", "--session", "s8", "step"]);
     assert!(stepped["instruction"].as_str().unwrap().contains("One 9."));
     assert_eq!(rt.stop("claude", "s8"), None);
     let backtrace = rt.json(&["debug", "--session", "s8", "backtrace"]);
-    assert_eq!(backtrace["frames"][0]["line"], 4);
-    rt.json(&["debug", "--session", "s8", "clear", "3"]);
+    assert_eq!(backtrace["frames"][0]["line"], 5);
+    rt.json(&["debug", "--session", "s8", "clear", "4"]);
     let info = rt.json(&["debug", "--session", "s8", "info"]);
     assert_eq!(info["breakpoints"], json!([]));
     let continued = rt.json(&["debug", "--session", "s8", "continue"]);
@@ -377,7 +430,7 @@ fn the_debugger_stops_at_entry_steps_and_changes_a_run_from_the_command_line() {
 #[test]
 fn a_run_in_use_mode_refuses_the_debugger_but_shows_itself() {
     let rt = Rt::new("usemode");
-    rt.start("task t\n  do \"x\"\nstart t\n", "s9", &[]);
+    rt.start(ONE_STEP, "s9", &[]);
     let inspected = rt.json(&["debug", "--session", "s9", "inspect"]);
     assert_eq!(inspected["state"]["mode"], "use");
     let refused = rt.run(&["debug", "--session", "s9", "break", "2"], "");
@@ -385,7 +438,14 @@ fn a_run_in_use_mode_refuses_the_debugger_but_shows_itself() {
     assert!(refused.stderr.contains("use mode"));
 }
 
-const READY: &str = "task t\n  if ask \"Ready?\"\n    do \"Go.\"\nstart t\n";
+const READY: &str = r#"from runa import Ask, Do, Start
+
+def t():
+    if Ask("Ready?"):
+        Do("Go.")
+
+Start(t)
+"#;
 
 #[test]
 fn an_agent_answers_from_its_pane_without_naming_its_session() {
@@ -409,8 +469,14 @@ fn an_agent_answers_from_its_pane_without_naming_its_session() {
     assert!(rt.ok(&["status"]).stdout.contains("cookbook pb"));
 }
 
-const WARN: &str =
-    "task check\n  warn \"the slow tests were skipped\"\n  do \"Ship it.\"\nstart check\n";
+const WARN: &str = r#"from runa import Do, Start, Warn
+
+def check():
+    Warn("the slow tests were skipped")
+    Do("Ship it.")
+
+Start(check)
+"#;
 
 #[test]
 fn codex_is_shown_warnings_as_claude_code_is() {
@@ -470,7 +536,7 @@ fn a_turn_counts_the_tokens_its_transcript_records_since_the_last() {
 
 #[test]
 fn a_debugged_run_runs_straight_on_when_told_not_to_stop_on_entry() {
-    let source = "task t\n  do \"One.\"\nstart t\n";
+    let source = "from runa import Do, Start\n\ndef t():\n    Do(\"One.\")\n\nStart(t)\n";
     let mut rt = Rt::new("entry");
     rt.start(source, "s9", &["--mode", "debug", "--no-stop-on-entry"]);
     assert!(rt.stop("claude", "s9").unwrap().contains("One."));
@@ -553,4 +619,47 @@ fn hooks_record_where_the_agent_keeps_its_transcript_and_agent_context_reads_it(
     let job = rt.run(&["agent-context", "--run", &run, "--job", "j7"], "");
     assert!(!job.is_ok);
     assert!(job.stderr.contains("no job j7"), "{}", job.stderr);
+}
+
+const PICK: &str = r#"from runa import AskChoice, Do, Start
+
+def pick():
+    kind = AskChoice("Which kind of release?", ["patch", "minor"])
+    Do(f"Cut a {kind} release.")
+
+Start(pick)
+"#;
+
+#[test]
+fn a_choice_answered_off_its_options_is_asked_again_and_one_of_them_moves_on() {
+    let rt = Rt::new("choice");
+    rt.start(PICK, "s21", &[]);
+    let step = rt.stop("claude", "s21");
+    assert_has(&step, "Choose one option for this");
+    assert_has(&step, "Which kind of release?");
+    assert_has(&step, "The options: \"patch\", \"minor\"");
+    assert_has(&step, "runa-rt answer --choice");
+    rt.ok(&[
+        "answer",
+        "--session",
+        "s21",
+        "--choice",
+        "major",
+        "--why",
+        "big change",
+    ]);
+    let again = rt.stop("claude", "s21");
+    assert_has(&again, "\"major\" is not one of the options");
+    assert_has(&again, "Which kind of release?");
+    rt.ok(&[
+        "answer",
+        "--session",
+        "s21",
+        "--choice",
+        "minor",
+        "--why",
+        "a new flag",
+    ]);
+    assert_has(&rt.stop("claude", "s21"), "Cut a minor release.");
+    assert_eq!(rt.stop("claude", "s21"), None);
 }

@@ -6,7 +6,7 @@ use runa_cc::cookbook::Cookbook;
 use runa_cc::source::SourceFile;
 use runa_rt_core::{
     AnswerValue, AnsweredBy, DebugCommand, Env, Event, EventBody, GivenAnswer, Input, Machine,
-    Mode, Replay, Reply, RunArgument, RunError, RunOptions, RunState, ScriptedShell, SubagentTurn,
+    Mode, Replay, Reply, RunError, RunOptions, RunState, ScriptedShell, SubagentTurn,
 };
 use std::collections::BTreeMap;
 
@@ -27,10 +27,46 @@ pub fn compile(source: &str) -> RunaBin {
 /// A cookbook of three files: an entry that imports a module of a package by name and a module
 /// whole; the package's module has a global, a rule, and a task that runs another of its own.
 pub const COOKBOOK_MANIFEST: &str = "[cookbook]\nname = \"multi\"\nversion = \"0.1.0\"\ndescription = \"A cookbook of three files.\"\nentry = \"main.runa\"\n";
-pub const COOKBOOK_MAIN: &str = "from optimize.diagnose import diagnose\nimport notes\n\nrule \"Work in the project.\"\n\ntask main\n  do \"Prepare.\"\n  run diagnose(\"memory\")\n  run notes.write()\n  do \"Deliver.\"\n\nstart main\n";
-pub const COOKBOOK_DIAGNOSE: &str = "let threshold = \"0.8\"\n\nrule \"Save every report as pre_*.\"\n\ntask diagnose(signal)\n  let found = signal\n  do \"Diagnose {signal} above {threshold}.\"\n  run detail(found)\n  do \"Done diagnosing.\"\n\ntask detail(found)\n  do \"Look closer at {found}.\"\n";
-pub const COOKBOOK_NOTES: &str =
-    "task write\n  let written = ask \"Is the report written?\"\n  do \"Note it.\"\n";
+pub const COOKBOOK_MAIN: &str = "from runa import Do, Rule, Start
+from optimize.diagnose import diagnose
+import notes
+
+Rule(\"Work in the project.\")
+
+
+def main():
+    Do(\"Prepare.\")
+    diagnose(\"memory\")
+    notes.write()
+    Do(\"Deliver.\")
+
+
+Start(main)
+";
+pub const COOKBOOK_DIAGNOSE: &str = "from runa import Do, Rule
+
+threshold = \"0.8\"
+
+Rule(\"Save every report as pre_*.\")
+
+
+def diagnose(signal):
+    found = signal
+    Do(f\"Diagnose {signal} above {threshold}.\")
+    detail(found)
+    Do(\"Done diagnosing.\")
+
+
+def detail(found):
+    Do(f\"Look closer at {found}.\")
+";
+pub const COOKBOOK_NOTES: &str = "from runa import Ask, Do
+
+
+def write():
+    written = Ask(\"Is the report written?\")
+    Do(\"Note it.\")
+";
 
 /// Compile a cookbook of files with runa-cc.
 pub fn compile_cookbook(list_files: &[(&str, &str)]) -> RunaBin {
@@ -92,10 +128,7 @@ impl Driver {
     }
 
     /// A run of a program whose start task is given arguments at launch, or why it does not start.
-    pub fn launched(
-        source: &str,
-        map_args: BTreeMap<String, RunArgument>,
-    ) -> Result<Driver, RunError> {
+    pub fn launched(source: &str, map_args: BTreeMap<String, String>) -> Result<Driver, RunError> {
         let mut shell = ScriptedShell::new();
         let options = RunOptions {
             run_id: "r1".to_string(),

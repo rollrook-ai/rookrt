@@ -100,17 +100,30 @@ pub enum RunError {
         /// The parameters the task takes, or `none`.
         takes: String,
     },
-    /// An argument was given at launch of a kind no parameter takes.
-    #[error(
-        "task {task} takes {parameter} as text, a list of text, or yes or no; give it a string, an array of strings, or true or false"
-    )]
-    WrongArgumentKind {
-        /// The task `start` names.
+    /// An argument given at launch is not of the type its parameter takes.
+    #[error("task {task} takes {parameter}, and the value given does not do: {message}")]
+    BadArgument {
+        /// The task.
         task: String,
-        /// The parameter given the value.
+        /// The parameter.
         parameter: String,
+        /// What the value is not.
+        message: String,
     },
-    /// Arguments were given at launch to a program that starts no task.
+    /// The text given is not the expression or Python literal it should be.
+    #[error("{message}")]
+    BadExpression {
+        /// What it is not.
+        message: String,
+    },
+    /// An expression evaluated for the debugger raised a failure.
+    #[error("{kind}: {message}")]
+    Evaluation {
+        /// The failure's kind.
+        kind: String,
+        /// Its message.
+        message: String,
+    },
     #[error("this program starts no task, so it takes no arguments")]
     ArgumentsWithoutStart,
 }

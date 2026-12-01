@@ -9,7 +9,14 @@ use runa_rt_core::{
 use serde_json::{Value as Json, json};
 use std::path::Path;
 
-const STEPS: &str = "task t\n  do \"Cut the release.\"\n  do \"Tag it.\"\nstart t\n";
+const STEPS: &str = r#"from runa import Do, Start
+
+def t():
+    Do("Cut the release.")
+    Do("Tag it.")
+
+Start(t)
+"#;
 
 /// An ISO 8601 time this many milliseconds after the epoch, as transcripts write them.
 fn at(ms: u64) -> String {

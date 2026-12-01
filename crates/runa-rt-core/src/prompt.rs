@@ -1,5 +1,6 @@
 use crate::machine::Machine;
 use crate::state::Pending;
+use crate::windows::Window;
 use runa_bin::AskForm;
 
 impl Machine {
@@ -43,9 +44,11 @@ impl Machine {
                 line,
                 file,
                 job: None,
+                list_windows,
             } => format!(
-                "{lead}{} {text}\n\nWhen this is done, end your turn; rook hands you the cookbook's next step.",
-                mark(&file, line)
+                "{lead}{} {text}{}\n\nWhen this is done, end your turn; rook hands you the cookbook's next step.",
+                mark(&file, line),
+                Machine::windows_given(&list_windows)
             ),
             Pending::Step {
                 line,
@@ -74,18 +77,49 @@ impl Machine {
                 question,
                 line,
                 file,
+                list_options,
+                list_among,
+                list_windows,
+                rejected,
                 ..
             } => {
-                let again = if is_reminder {
-                    "You have not answered yet. "
-                } else {
-                    ""
+                let again = match (&rejected, is_reminder) {
+                    (Some(rejected), _) => format!(
+                        "{} is not one of the options; answer with one of them. ",
+                        Machine::quoted(rejected)
+                    ),
+                    (None, true) => "You have not answered yet. ".to_string(),
+                    (None, false) => String::new(),
+                };
+                let choices = match (form, &list_among) {
+                    (AskForm::Choice, _) => format!(
+                        "\n\nThe options: {}",
+                        list_options
+                            .iter()
+                            .map(|option| Machine::quoted(option))
+                            .collect::<Vec<String>>()
+                            .join(", ")
+                    ),
+                    (AskForm::Window | AskForm::Windows, Some(list_among)) => format!(
+                        "\n\nThe windows, by number:\n{}",
+                        list_among
+                            .iter()
+                            .enumerate()
+                            .map(|(index, window)| format!("{}. {}", index + 1, window.described()))
+                            .collect::<Vec<String>>()
+                            .join("\n")
+                    ),
+                    (AskForm::Window | AskForm::Windows, None) => {
+                        "\n\nPick among the windows on the screen.".to_string()
+                    }
+                    _ => String::new(),
                 };
                 format!(
-                    "{lead}{} {again}{}, from what you know and can check now: {question}\n\nAnswer with: {}\nThen end your turn.",
+                    "{lead}{} {again}{}, from what you know and can check now: {question}{choices}{}\n\nAnswer with: {}\nThen end your turn.",
                     mark(&file, line),
                     Machine::question_lead(form),
-                    self.answer_hint(form, job.as_deref())
+                    Machine::windows_given(&list_windows),
+                    self.answer_hint(form, list_among.as_ref().map(Vec::len), job.as_deref())
                 )
             }
             Pending::Wait {
@@ -108,8 +142,15 @@ impl Machine {
     }
 
     /// How the agent answers a question of a form: `runa-rt answer` finds the run from the agent's
-    /// pane, so only a run in no session is named, and a subagent's job.
-    pub(crate) fn answer_hint(&self, form: AskForm, job: Option<&str>) -> String {
+    /// pane, so only a run in no session is named, and a subagent's job. A window question asked
+    /// among a list of `count` windows is answered by number; one asked among every window on
+    /// screen by app and title.
+    pub(crate) fn answer_hint(
+        &self,
+        form: AskForm,
+        count: Option<usize>,
+        job: Option<&str>,
+    ) -> String {
         let mut command = Machine::answer_command();
         if self.state.session_id.is_none() {
             command.push_str(&format!(" --run {}", self.state.run_id));
@@ -117,27 +158,60 @@ impl Machine {
         if let Some(job) = job {
             command.push_str(&format!(" --job {job}"));
         }
-        match form {
-            AskForm::Yes => format!(
-                "{command} yes --why \"<your reason>\"  (or: {command} no --why \"<your reason>\")"
+        let why = "--why \"<your reason>\"";
+        match (form, count) {
+            (AskForm::Yes, _) => format!("{command} yes {why}  (or: {command} no {why})"),
+            (AskForm::List, _) => format!(
+                "{command} --item \"<first>\" --item \"<second>\" ... {why}  (none: {command} --none {why})"
             ),
-            AskForm::List => format!(
-                "{command} --item \"<first>\" --item \"<second>\" ... --why \"<your reason>\"  (none: {command} --none --why \"<reason>\")"
+            (AskForm::Text, _) => format!("{command} --text \"<your answer>\" {why}"),
+            (AskForm::Choice, _) => format!("{command} --choice \"<one of the options>\" {why}"),
+            (AskForm::Window, Some(_)) => format!(
+                "{command} --window <its number> {why}  (none fits: {command} --none {why})"
             ),
-            AskForm::Text => {
-                format!("{command} --text \"<your answer>\" --why \"<your reason>\"")
-            }
+            (AskForm::Windows, Some(_)) => format!(
+                "{command} --window <a number> --window <another> ... {why}  (none: {command} --none {why})"
+            ),
+            (AskForm::Window, None) => format!(
+                "{command} --app \"<its app>\" --title \"<its title>\" {why}  (none fits: {command} --none {why})"
+            ),
+            (AskForm::Windows, None) => format!(
+                "{command} --app \"<an app>\" --title \"<its title>\" --app ... --title ... {why}  (none: {command} --none {why})"
+            ),
         }
     }
 
     /// How a question opens, by the answer it takes: a yes or no is judged, text is answered, a list
-    /// is listed.
+    /// is listed, a choice chosen, a window picked.
     pub(crate) fn question_lead(form: AskForm) -> &'static str {
         match form {
             AskForm::Yes => "Judge this",
             AskForm::Text => "Answer this",
             AskForm::List => "List these",
+            AskForm::Choice => "Choose one option for this",
+            AskForm::Window => "Pick the window this asks for",
+            AskForm::Windows => "Pick the windows this asks for",
         }
+    }
+
+    /// What a step or question says of the windows its turn gives computer use on; empty for none.
+    pub(crate) fn windows_given(list_windows: &[Window]) -> String {
+        if list_windows.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\nFor this turn you have computer use on exactly these windows, and no others: {}.",
+            list_windows
+                .iter()
+                .map(Window::described)
+                .collect::<Vec<String>>()
+                .join("; ")
+        )
+    }
+
+    /// A text in double quotes, as the agent is shown an option or an answer.
+    pub(crate) fn quoted(text: &str) -> String {
+        serde_json::to_string(text).unwrap_or_else(|_| format!("\"{text}\""))
     }
 
     /// The answer command, naming the running runa-rt by its full path when this is runa-rt, so an
@@ -163,6 +237,9 @@ impl Machine {
             AskForm::Yes => "yes or no",
             AskForm::List => "a list",
             AskForm::Text => "text",
+            AskForm::Choice => "one of its options",
+            AskForm::Window => "a window, or none",
+            AskForm::Windows => "windows",
         }
     }
 

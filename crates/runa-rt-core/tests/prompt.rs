@@ -6,10 +6,29 @@
 mod common;
 
 use common::{Driver, assert_step};
-use runa_rt_core::{DebugCommand, EventBody, Mode, PromptSource, RunError};
+use runa_rt_core::{Constant, DebugCommand, EventBody, Mode, PromptSource, RunError};
 
-const READS: &str = "rule \"Keep to what was asked: {prompt}\"\ntask main\n  if prompt is empty\n    do \"Ask the user what to do.\"\n  else\n    do \"Plan how to {prompt}.\"\n  do \"Report.\"\nstart main\n";
-const IGNORES: &str = "task main\n  do \"Look around.\"\n  do \"Report.\"\nstart main\n";
+const READS: &str = r#"from runa import Do, Rule, Start
+
+Rule(f"Keep to what was asked: {prompt}")
+
+def main():
+    if not prompt:
+        Do("Ask the user what to do.")
+    else:
+        Do(f"Plan how to {prompt}.")
+    Do("Report.")
+
+Start(main)
+"#;
+const IGNORES: &str = r#"from runa import Do, Start
+
+def main():
+    Do("Look around.")
+    Do("Report.")
+
+Start(main)
+"#;
 
 fn prompts_set(run: &Driver) -> Vec<(String, PromptSource)> {
     run.bodies()
@@ -130,11 +149,10 @@ fn the_debugger_sets_the_prompt_before_the_run_begins_and_not_after() {
     .unwrap();
     assert_eq!(run.machine.state().prompt_by, Some(PromptSource::Debugger));
     assert_eq!(
-        run.machine
-            .print("prompt", None)
-            .unwrap()
-            .shown(&|_| unreachable!()),
-        "try the new parser"
+        run.machine.print("prompt", None).unwrap(),
+        Constant::Str {
+            value: "try the new parser".to_string()
+        }
     );
     run.prompt("something else");
     assert_eq!(

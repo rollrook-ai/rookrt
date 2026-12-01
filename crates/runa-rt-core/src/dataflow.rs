@@ -3,8 +3,8 @@ use crate::event::{Event, EventBody, Input, Location, ShResult, ToldKind};
 use crate::machine::Machine;
 use crate::replay::{Replay, ReplayError};
 use crate::state::{GivenAnswer, Place, RunOptions, RunStatus};
-use crate::value::Value;
 use crate::view::ThreadView;
+use runa_bin::Constant;
 use runa_bin::{AskForm, RunaBin};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,7 +64,7 @@ pub struct Context {
     /// The globals, by name; a global of a module other than the entry by its module's name, a
     /// `.` and its own (`optimize.diagnose.threshold`).
     #[serde(rename = "globals")]
-    pub map_globals: BTreeMap<String, Value>,
+    pub map_globals: BTreeMap<String, Constant>,
     /// The harness the agent ran in.
     pub harness: Option<String>,
     /// The model it ran on.
@@ -299,7 +299,7 @@ impl<'a> DataFlow<'a> {
                 .map(|global| {
                     (
                         Machine::global_name(self.program, global),
-                        Machine::global_value(&global.value),
+                        Machine::global_value(global),
                     )
                 })
                 .collect(),

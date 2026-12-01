@@ -14,8 +14,10 @@ mod error;
 mod eval;
 mod event;
 mod exec;
+mod expression;
 mod fork;
 mod glob;
+mod host;
 mod machine;
 mod memory;
 mod prompt;
@@ -25,8 +27,9 @@ mod shell;
 mod state;
 mod store;
 mod transcript;
-mod value;
+mod typed;
 mod view;
+mod windows;
 
 pub use agent::{AgentContext, AgentHarness, AgentQuery, AgentRecord};
 pub use ask::{AgentAnswer, AgentAsk, AskError};
@@ -43,18 +46,22 @@ pub use event::{
     Event, EventBody, ForkChange, ForkOrigin, Input, Location, ShResult, SubagentTurn, ToldKind,
     WrittenBy,
 };
+pub use expression::ExpressionParser;
 pub use fork::{ForkRequest, Forked};
 pub use glob::Glob;
 pub use machine::{Env, Machine, Reply};
 pub use memory::{AgentMemory, MemoryFile, SkillInfo};
 pub use replay::{Replay, ReplayError};
+pub use runa_bin::Constant;
+pub use runa_eval::Failure;
 pub use shell::{RecordedShell, ScriptedShell, Shell, SystemShell};
 pub use state::{
     AnswerValue, AnsweredBy, Caller, EndHow, EndStage, Ending, Frame, GivenAnswer, Job, JobStatus,
-    KeptDefer, Mode, Pending, Place, PromptSource, QueuedHandler, RunArgument, RunOptions,
-    RunState, RunStatus, SlotValue, Thread,
+    KeptDefer, Mode, Pending, Place, PromptSource, QueuedHandler, RunOptions, RunState, RunStatus,
+    SlotValue, Thread,
 };
 pub use store::{OpenRun, RunStore, StoreError};
 pub use transcript::{AgentEntry, EntryRole, Transcript};
-pub use value::{JobView, Value};
+pub use typed::Typed;
 pub use view::{FrameView, Inspection, ThreadView};
+pub use windows::{Window, WindowHost, WindowPick};

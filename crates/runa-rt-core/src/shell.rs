@@ -1,16 +1,24 @@
 use crate::event::ShResult;
+use crate::windows::WindowHost;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// What runs a program's `sh` commands. The runtime runs them through this, so a test gives
+/// What a program reaches outside itself without the agent: where its `sh` commands run, and the
+/// window host its window queries ask. The runtime reaches both through this, so a test gives
 /// scripted results and a replay gives the results the log recorded, and neither spawns a process.
 pub trait Shell {
     /// Run a command in the project and say what it gave. A command that cannot start, or runs
     /// past its time, gives a result that is not `ok`, with code -1: failing is a result here.
     fn run(&mut self, command: &str, project: &str) -> ShResult;
+
+    /// The window host on this machine, if there is one: RollRook's, where it runs. None by
+    /// default, where a window query raises `Failure("no window host here")`.
+    fn window_host(&mut self) -> Option<&mut dyn WindowHost> {
+        None
+    }
 }
 
 /// Runs commands with `/bin/sh -c` in the project, ten minutes at most, keeping the last

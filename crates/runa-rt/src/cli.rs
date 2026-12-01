@@ -215,12 +215,24 @@ pub struct AnswerArgs {
     /// An item of a list answer; repeatable.
     #[arg(long = "item")]
     pub list_items: Vec<String>,
-    /// An empty list.
+    /// An empty list, or no window.
     #[arg(long)]
     pub none: bool,
     /// A text answer.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "choice")]
     pub text: Option<String>,
+    /// The option a choice is answered with.
+    #[arg(long)]
+    pub choice: Option<String>,
+    /// A window picked, by its number in the list the question gives; repeatable.
+    #[arg(long = "window")]
+    pub list_windows: Vec<usize>,
+    /// The app of a window picked where the question gives no list; repeatable, with `--title`.
+    #[arg(long = "app")]
+    pub list_apps: Vec<String>,
+    /// The title of the window of the `--app` before it.
+    #[arg(long = "title")]
+    pub list_titles: Vec<String>,
     /// The reason for the answer.
     #[arg(long)]
     pub why: String,
@@ -238,13 +250,13 @@ pub struct ForkArgs {
     /// The event to fork at: an answer to replace, or the point after which to change a variable.
     #[arg(long)]
     pub seq: u64,
-    /// The new answer, as JSON: `true`, `["a", "b"]`, `"text"`.
+    /// The new answer, as JSON: `true`, `["a", "b"]`, `"text"`, a window's number, `null`.
     #[arg(long, conflicts_with = "set")]
     pub answer: Option<String>,
     /// The new answer's reason.
     #[arg(long, default_value = "")]
     pub why: String,
-    /// A variable to change: `NAME=JSON`, the JSON a string, an array, a boolean or bare text.
+    /// A variable to change: `NAME=VALUE`, the value a Python literal (`"2.4"`, `3`, `["a"]`).
     #[arg(long)]
     pub set: Option<String>,
     /// The job whose thread the variable is in.
@@ -296,7 +308,7 @@ pub enum DebugArgs {
     Set {
         /// The variable.
         name: String,
-        /// The value.
+        /// The value, a Python literal: `"text"`, `3`, `["a", "b"]`, `None`.
         value: String,
         /// The job whose thread it is in.
         #[arg(long)]

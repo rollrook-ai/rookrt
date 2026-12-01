@@ -3,7 +3,23 @@
 mod common;
 use common::*;
 
-const RELEASE: &str = "task release(version, signed)\n  do \"Release {version}.\"\n  if signed\n    do \"Sign {version}.\"\nstart release\n";
+const RELEASE: &str = r#"from runa import Do, Start
+
+def release(version: str, signed: bool):
+    Do(f"Release {version}.")
+    if signed:
+        Do(f"Sign {version}.")
+
+Start(release)
+"#;
+
+const BATCH: &str = r#"from runa import Do, Start
+
+def batch(count: int):
+    Do(f"Make {count * 2} halves.")
+
+Start(batch)
+"#;
 
 #[test]
 fn run_start_gives_the_start_task_the_arguments_from_args_or_the_environment() {
@@ -26,6 +42,35 @@ fn run_start_gives_the_start_task_the_arguments_from_args_or_the_environment() {
 }
 
 #[test]
+fn run_start_parses_each_argument_by_its_parameter_s_annotation() {
+    let rt = Rt::new("args-typed");
+    rt.start(BATCH, "s1", &["--args", r#"{"count": "3"}"#]);
+    assert_has(&rt.stop("claude", "s1"), "Make 6 halves.");
+    let program = rt.program(BATCH, "s2");
+    let ran = rt.run(
+        &[
+            "run",
+            "start",
+            "--program",
+            &program,
+            "--session",
+            "s2",
+            "--args",
+            r#"{"count": "three"}"#,
+        ],
+        "",
+    );
+    assert!(!ran.is_ok, "\"three\" started a run");
+    assert!(
+        ran.stderr
+            .contains("task batch takes count, and the value given does not do"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(rt.stop("claude", "s2"), None);
+}
+
+#[test]
 fn run_start_refuses_arguments_that_do_not_fit_and_creates_no_run() {
     let rt = Rt::new("args-refused");
     let program = rt.program(RELEASE, "s1");
@@ -39,8 +84,8 @@ fn run_start_refuses_arguments_that_do_not_fit_and_creates_no_run() {
             "task release takes no parameter notes; it takes version, signed",
         ),
         (
-            r#"{"version": 2, "signed": true}"#,
-            "task release takes version as text",
+            r#"{"version": "2.4", "signed": "maybe"}"#,
+            "task release takes signed, and the value given does not do",
         ),
         (
             r#"["2.4"]"#,
@@ -83,7 +128,10 @@ fn run_params_names_the_start_task_and_the_parameters_it_takes() {
         rt.json(&["run", "params", "--program", &program]),
         serde_json::json!({"task": "release", "params": ["version", "signed"]})
     );
-    let program = rt.program("on idle\n  do \"x\"\n", "s2");
+    let program = rt.program(
+        "from runa import Do, OnIdle\n\n@OnIdle\ndef idle():\n    Do(\"x\")\n",
+        "s2",
+    );
     assert_eq!(
         rt.json(&["run", "params", "--program", &program]),
         serde_json::json!({"task": null, "params": []})

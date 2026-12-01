@@ -9,7 +9,18 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const RELEASE: &str = "task release\n  let version = \"2.4\"\n  do \"Cut tmp-release and build it.\"\n  if ask \"Do the tests pass?\"\n    do \"Tag version {version}.\"\nstart release\n";
+const RELEASE: &str = r#"from runa import Ask, Do, Start
+def release():
+    version = "2.4"
+    Do("Cut tmp-release and build it.")
+    if Ask("Do the tests pass?"):
+        Do(f"Tag version {version}.")
+Start(release)
+"#;
+/// The line of `RELEASE` that asks whether the tests pass.
+const ASK_LINE: u64 = 5;
+/// That line's text.
+const ASK_TEXT: &str = "    if Ask(\"Do the tests pass?\"):";
 
 fn request(rt: &Rt, session: &str, command: &str, arguments: Json) -> Json {
     let message = json!({"seq": 1, "type": "request", "command": command, "arguments": arguments});
@@ -39,7 +50,7 @@ fn a_request_at_a_time_stops_shows_changes_and_moves_a_run_on() {
         &rt,
         "s1",
         "setBreakpoints",
-        json!({"breakpoints": [{"line": 4}, {"line": 99}]}),
+        json!({"breakpoints": [{"line": ASK_LINE}, {"line": 99}]}),
     );
     assert_eq!(set["response"]["success"], true);
     assert_eq!(set["response"]["body"]["breakpoints"][0]["verified"], true);
@@ -57,16 +68,13 @@ fn a_request_at_a_time_stops_shows_changes_and_moves_a_run_on() {
         .find(|event| event["event"] == "stopped")
         .unwrap();
     assert_eq!(stopped["body"]["reason"], "breakpoint");
-    assert_eq!(stopped["body"]["line"], 4);
-    assert_eq!(
-        stopped["body"]["lineText"],
-        "  if ask \"Do the tests pass?\""
-    );
+    assert_eq!(stopped["body"]["line"], ASK_LINE);
+    assert_eq!(stopped["body"]["lineText"], ASK_TEXT);
     let trace = request(&rt, "s1", "stackTrace", json!({"threadId": 1}));
     let frame = &trace["response"]["body"]["stackFrames"][0];
     assert_eq!(
         (frame["name"].clone(), frame["line"].clone()),
-        (json!("release"), json!(4))
+        (json!("release"), json!(ASK_LINE))
     );
     let frame_id = frame["id"].as_u64().unwrap();
     let scopes = request(&rt, "s1", "scopes", json!({"frameId": frame_id}));
@@ -86,7 +94,7 @@ fn a_request_at_a_time_stops_shows_changes_and_moves_a_run_on() {
     );
     assert_eq!(
         variables["response"]["body"]["variables"][0],
-        json!({"name": "version", "value": "\"2.4\"", "type": "text", "variablesReference": 0, "evaluateName": "version"})
+        json!({"name": "version", "value": "'2.4'", "type": "str", "variablesReference": 0, "evaluateName": "version"})
     );
     let changed = request(
         &rt,
@@ -94,9 +102,29 @@ fn a_request_at_a_time_stops_shows_changes_and_moves_a_run_on() {
         "setVariable",
         json!({"variablesReference": locals, "name": "version", "value": "\"2.4.1\""}),
     );
-    assert_eq!(changed["response"]["body"]["value"], "\"2.4.1\"");
+    assert_eq!(changed["response"]["body"]["value"], "'2.4.1'");
     let printed = request(&rt, "s1", "evaluate", json!({"expression": "version"}));
-    assert_eq!(printed["response"]["body"]["result"], "\"2.4.1\"");
+    assert_eq!(printed["response"]["body"]["result"], "'2.4.1'");
+    let computed = request(
+        &rt,
+        "s1",
+        "evaluate",
+        json!({"expression": "version.split(\".\") + [str(len(version) * 2)]"}),
+    );
+    assert_eq!(
+        computed["response"]["body"]["result"],
+        "['2', '4', '1', '10']"
+    );
+    assert_eq!(computed["response"]["body"]["type"], "list");
+    let unchanged = request(&rt, "s1", "evaluate", json!({"expression": "version"}));
+    assert_eq!(unchanged["response"]["body"]["result"], "'2.4.1'");
+    let refused = request(
+        &rt,
+        "s1",
+        "setVariable",
+        json!({"variablesReference": locals, "name": "version", "value": "2.4.1"}),
+    );
+    assert_eq!(refused["response"]["success"], false);
     let missing = request(&rt, "s1", "evaluate", json!({"expression": "nothing"}));
     assert_eq!(missing["response"]["success"], false);
     let continued = request(&rt, "s1", "continue", json!({"threadId": 1}));
@@ -116,8 +144,8 @@ fn a_request_at_a_time_stops_shows_changes_and_moves_a_run_on() {
     let inspected = request(&rt, "s1", "inspect", Json::Null);
     assert_eq!(inspected["response"]["body"]["run"]["run_id"], run);
     assert_eq!(
-        inspected["response"]["body"]["lines"]["4"],
-        "  if ask \"Do the tests pass?\""
+        inspected["response"]["body"]["lines"][ASK_LINE.to_string()],
+        ASK_TEXT
     );
 }
 
@@ -614,7 +642,7 @@ fn a_copy_of_a_codex_agent_is_not_asked() {
 fn the_prompt_is_set_before_the_run_begins_and_shown_in_the_run_scope() {
     let rt = Rt::new("dap-prompt");
     rt.start(
-        "task main\n  do \"Plan how to {prompt}.\"\nstart main\n",
+        "from runa import Do, Start\n\ndef main():\n    Do(f\"Plan how to {prompt}.\")\n\nStart(main)\n",
         "s1",
         &["--mode", "debug"],
     );
@@ -662,12 +690,12 @@ fn the_prompt_is_set_before_the_run_begins_and_shown_in_the_run_scope() {
             .unwrap()
             .iter()
             .any(|variable| variable["name"] == "prompt"
-                && variable["value"] == "\"try the new parser\"")
+                && variable["value"] == "'try the new parser'")
     );
     let evaluated = request(&rt, "s1", "evaluate", json!({"expression": "prompt"}));
     assert_eq!(
         evaluated["response"]["body"]["result"],
-        "\"try the new parser\""
+        "'try the new parser'"
     );
     let continued = request(&rt, "s1", "continue", json!({"threadId": 1}));
     assert!(

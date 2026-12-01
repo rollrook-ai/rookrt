@@ -13,11 +13,11 @@ use crate::protocol::{
     Variable, VariablesArguments, VariablesBody,
 };
 use crate::reference::{Reference, ScopeKind, ScopeRef};
-use runa_bin::{Event as HandlerEvent, FunctionId, GlobalValue, InstructionId, RunaBin};
+use runa_bin::{Constant, Event as HandlerEvent, FunctionId, InstructionId, RunaBin};
 use runa_rt_core::{
     AgentAsk, AgentContext, AgentQuery, AskError, BreakTarget, DataFlow, DebugCommand, Env,
     FlowError, ForkRequest, FrameView, Input, Machine, OpenRun, PauseReason, Place, Point, Reply,
-    RunDiff, RunError, RunStatus, RunStore, StoreError, SystemShell, Value,
+    RunDiff, RunError, RunStatus, RunStore, StoreError, SystemShell, Typed,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -870,7 +870,7 @@ impl DebugSession {
                 &mut run.machine,
                 DebugCommand::Assign {
                     name: arguments.name.clone(),
-                    value: DebugSession::json_or_text(&arguments.value),
+                    value: arguments.value.clone(),
                     job: job.clone(),
                 },
             )?;
@@ -889,18 +889,12 @@ impl DebugSession {
         let arguments: EvaluateArguments = DebugSession::arguments(request)?;
         let run = self.store.open(&self.run_id()?)?;
         let machine = &run.machine;
-        let frame = match (arguments.frame_id, &arguments.job) {
-            (Some(frame_id), _) => Some(DebugSession::frame_view(machine, frame_id)?),
-            (None, job) => {
-                let thread = DebugSession::thread_of_job(machine, job.as_deref())?;
-                machine
-                    .thread_views()
-                    .get(thread)
-                    .and_then(|view| view.list_frames.last().cloned())
-            }
-        };
+        if let Some(frame_id) = arguments.frame_id {
+            DebugSession::frame_view(machine, frame_id)?;
+        }
         let expression = arguments.expression.trim();
-        let value = DebugSession::read_name(machine, frame.as_ref(), expression)?;
+        let value =
+            machine.evaluate_at(expression, arguments.frame_id, arguments.job.as_deref())?;
         let shown = DebugSession::variable(machine, expression, &value);
         let body = EvaluateBody {
             result: shown.value,
@@ -909,71 +903,6 @@ impl DebugSession {
             value: serde_json::to_value(&value).unwrap_or(Json::Null),
         };
         Ok(DebugSession::done(request, &body, Vec::new()))
-    }
-
-    /// A name's value where a frame is: a variable of the frame, a global or a run name, or a part
-    /// of one: `check.out`, `issues[0]`.
-    fn read_name(
-        machine: &Machine,
-        frame: Option<&FrameView>,
-        expression: &str,
-    ) -> Result<Value, SessionError> {
-        let no_variable = || {
-            SessionError::Run(RunError::NoVariable {
-                name: expression.to_string(),
-            })
-        };
-        let whole = DebugSession::lookup(machine, frame, expression);
-        if let Some(value) = whole {
-            return Ok(value);
-        }
-        let (head, part) = match expression.split_once('[') {
-            Some((head, rest)) => (head, format!("[{rest}")),
-            None => match expression.split_once('.') {
-                Some((head, field)) => (head, field.to_string()),
-                None => return Err(no_variable()),
-            },
-        };
-        let value = DebugSession::lookup(machine, frame, head).ok_or_else(no_variable)?;
-        DebugSession::part_value(machine, &value, &part).ok_or_else(no_variable)
-    }
-
-    fn lookup(machine: &Machine, frame: Option<&FrameView>, name: &str) -> Option<Value> {
-        let frame_id = frame.map(|frame| frame.id);
-        let module = frame
-            .and_then(|frame| machine.program().function(frame.function))
-            .map(|function| function.module.as_str())
-            .filter(|module| !module.is_empty());
-        if let Some(module) = module {
-            let in_module = DebugSession::scope_values(machine, ScopeRef::GLOBALS, frame)
-                .get(&format!("{module}.{name}"))
-                .cloned();
-            let is_local = frame.is_some_and(|frame| frame.map_variables.contains_key(name));
-            if in_module.is_some() && !is_local {
-                return in_module;
-            }
-        }
-        [
-            ScopeRef {
-                frame: frame_id,
-                kind: ScopeKind::Locals,
-            },
-            ScopeRef {
-                frame: frame_id,
-                kind: ScopeKind::Parameters,
-            },
-            ScopeRef::GLOBALS,
-            ScopeRef {
-                frame: frame_id,
-                kind: ScopeKind::Run,
-            },
-        ]
-        .into_iter()
-        .find_map(|scope| {
-            DebugSession::scope_values(machine, scope, frame)
-                .get(name)
-                .cloned()
-        })
     }
 
     fn inspect(&self, request: &Request) -> Result<Exchange, SessionError> {
@@ -1326,7 +1255,7 @@ impl DebugSession {
         machine: &Machine,
         scope: ScopeRef,
         frame: Option<&FrameView>,
-    ) -> BTreeMap<String, Value> {
+    ) -> BTreeMap<String, Constant> {
         let program = machine.program();
         match scope.kind {
             ScopeKind::Locals | ScopeKind::Parameters => {
@@ -1345,15 +1274,15 @@ impl DebugSession {
             }
             ScopeKind::Run => {
                 let state = machine.state();
-                let frame_text = |text: Option<&str>| Value::text(text.unwrap_or_default());
+                let frame_text = |text: Option<&str>| Constant::str(text.unwrap_or_default());
                 BTreeMap::from([
                     (
                         "agent.harness".to_string(),
-                        Value::text(state.harness.as_deref().unwrap_or_default()),
+                        Constant::str(state.harness.as_deref().unwrap_or_default()),
                     ),
                     (
                         "agent.model".to_string(),
-                        Value::text(state.model.as_deref().unwrap_or_default()),
+                        Constant::str(state.model.as_deref().unwrap_or_default()),
                     ),
                     (
                         "error".to_string(),
@@ -1365,7 +1294,7 @@ impl DebugSession {
                     ),
                     (
                         Machine::MACHINE_PROMPT_NAME.to_string(),
-                        Value::text(machine.prompt_text()),
+                        Constant::str(machine.prompt_text()),
                     ),
                 ])
             }
@@ -1373,15 +1302,7 @@ impl DebugSession {
             ScopeKind::Globals => program
                 .list_globals
                 .iter()
-                .map(|global| {
-                    let value = match &global.value {
-                        GlobalValue::Text { text } => Value::text(text),
-                        GlobalValue::List { list_items } => Value::List {
-                            list_items: list_items.clone(),
-                        },
-                    };
-                    (Machine::global_name(program, global), value)
-                })
+                .map(|global| (Machine::global_name(program, global), global.value.clone()))
                 .collect(),
         }
     }
@@ -1402,112 +1323,105 @@ impl DebugSession {
     }
 
     /// A variable as shown, with no reference to its parts.
-    fn variable(machine: &Machine, name: &str, value: &Value) -> Variable {
+    fn variable(machine: &Machine, name: &str, value: &Constant) -> Variable {
         Variable {
             name: name.to_string(),
             value: DebugSession::shown(machine, value),
-            kind: value.kind_name().to_string(),
+            kind: Typed::type_name(value).to_string(),
             variables_reference: 0,
             evaluate_name: name.to_string(),
         }
     }
 
-    /// A value as shown: text quoted, a list as JSON, an answer as yes or no, a command by how it
-    /// exited, a job by its status and result.
-    fn shown(machine: &Machine, value: &Value) -> String {
-        match value {
-            Value::Job { job } => {
-                let status = machine
-                    .state()
-                    .map_jobs
-                    .get(job)
-                    .and_then(|entry| serde_json::to_value(entry.status).ok())
-                    .and_then(|status| status.as_str().map(str::to_string))
-                    .unwrap_or_default();
-                format!("job {job} ({status}): {}", machine.shown(value))
-            }
-            Value::Text { .. }
-            | Value::List { .. }
-            | Value::Answer { .. }
-            | Value::Command { .. }
-            | Value::Cursor { .. }
-            | Value::Counter { .. } => Variable::shown_value(value),
+    /// A value as shown: as Python's `repr()` writes it, and a job by its status, then its result
+    /// or its error once it has ended.
+    fn shown(machine: &Machine, value: &Constant) -> String {
+        let Constant::Job { id } = value else {
+            return Typed::repr(value);
+        };
+        let Some(job) = machine.state().map_jobs.get(id) else {
+            return Typed::repr(value);
+        };
+        let status = serde_json::to_value(job.status)
+            .ok()
+            .and_then(|status| status.as_str().map(str::to_string))
+            .unwrap_or_default();
+        match (&job.failure, &job.result) {
+            (Some(failure), _) => format!(
+                "job {id} ({status}): {}: {}",
+                failure.kind.as_str(),
+                failure.message
+            ),
+            (None, Some(result)) => format!("job {id} ({status}): {}", Typed::repr(result)),
+            (None, None) => format!("job {id} ({status})"),
         }
     }
 
-    /// The parts of a value, each a variable with none of its own.
-    fn parts(machine: &Machine, name: &str, value: &Value) -> Vec<Variable> {
-        let part = |field: &str, evaluate_name: String, part_value: &Value| Variable {
+    /// The parts of a value, each a variable with none of its own: a list's or tuple's items, a
+    /// dict's entries by key, and the fields of a command result, a job, a window or a failure.
+    fn parts(machine: &Machine, name: &str, value: &Constant) -> Vec<Variable> {
+        let part = |field: String, evaluate_name: String, part_value: &Constant| Variable {
             evaluate_name,
-            ..DebugSession::variable(machine, field, part_value)
+            ..DebugSession::variable(machine, &field, part_value)
+        };
+        let field = |field: &str, part_value: &Constant| {
+            part(field.to_string(), format!("{name}.{field}"), part_value)
         };
         match value {
-            Value::List { list_items } => list_items
+            Constant::List { list_items } | Constant::Tuple { list_items } => list_items
                 .iter()
                 .enumerate()
                 .map(|(index, item)| {
-                    let field = format!("[{index}]");
-                    part(&field, format!("{name}{field}"), &Value::text(item))
+                    let at = format!("[{index}]");
+                    part(at.clone(), format!("{name}{at}"), item)
                 })
                 .collect(),
-            Value::Command { .. } | Value::Job { .. } => DebugSession::fields_of(value)
+            Constant::Dict { list_entries } => list_entries
                 .iter()
-                .filter_map(|field| {
-                    DebugSession::part_value(machine, value, field)
-                        .map(|part_value| part(field, format!("{name}.{field}"), &part_value))
+                .map(|(key, item)| {
+                    let at = format!("[{}]", Typed::repr(key));
+                    part(at.clone(), format!("{name}{at}"), item)
                 })
                 .collect(),
-            Value::Text { .. }
-            | Value::Answer { .. }
-            | Value::Cursor { .. }
-            | Value::Counter { .. } => Vec::new(),
-        }
-    }
-
-    fn fields_of(value: &Value) -> &'static [&'static str] {
-        match value {
-            Value::Command { .. } => &["ok", "out", "code"],
-            Value::Job { .. } => &["status", "result", "error"],
-            Value::Text { .. }
-            | Value::List { .. }
-            | Value::Answer { .. }
-            | Value::Cursor { .. }
-            | Value::Counter { .. } => &[],
-        }
-    }
-
-    /// A part of a value: `out` of a command, `result` of a job, `[2]` of a list.
-    fn part_value(machine: &Machine, value: &Value, part: &str) -> Option<Value> {
-        match value {
-            Value::List { list_items } => {
-                let index = part
-                    .strip_prefix('[')?
-                    .strip_suffix(']')?
-                    .parse::<usize>()
-                    .ok()?;
-                list_items.get(index).map(|item| Value::text(item))
+            Constant::ShResult { ok, out, code } => vec![
+                field("ok", &Constant::Bool { value: *ok }),
+                field("out", &Constant::str(out.clone())),
+                field("code", &Constant::Int { value: *code }),
+            ],
+            Constant::Window { app, title, .. } => vec![
+                field("app", &Constant::str(app.clone())),
+                field("title", &Constant::str(title.clone())),
+            ],
+            Constant::Failure { message, .. } => {
+                vec![field("message", &Constant::str(message.clone()))]
             }
-            Value::Command { ok, out, code } => match part {
-                "ok" => Some(Value::Answer { yes: *ok }),
-                "out" => Some(Value::text(out)),
-                "code" => Some(Value::text(&code.to_string())),
-                _ => None,
-            },
-            Value::Job { job } => {
-                let entry = machine.state().map_jobs.get(job)?;
-                match part {
-                    "status" => serde_json::to_value(entry.status)
-                        .ok()
-                        .and_then(|status| status.as_str().map(Value::text)),
-                    "result" => Some(entry.result.clone().unwrap_or_else(|| Value::text(""))),
-                    "error" => Some(Value::text(&entry.error)),
-                    _ => None,
-                }
+            Constant::Job { id } => {
+                let Some(job) = machine.state().map_jobs.get(id) else {
+                    return Vec::new();
+                };
+                let status = serde_json::to_value(job.status)
+                    .ok()
+                    .and_then(|status| status.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                vec![
+                    field("status", &Constant::str(status)),
+                    field(
+                        "done",
+                        &Constant::Bool {
+                            value: job.status.is_done(),
+                        },
+                    ),
+                    field("result", &job.result.clone().unwrap_or(Constant::None)),
+                    field("error", &Constant::str(job.error.clone())),
+                ]
             }
-            Value::Text { .. }
-            | Value::Answer { .. }
-            | Value::Cursor { .. }
-            | Value::Counter { .. } => None,
+            Constant::None
+            | Constant::Bool { .. }
+            | Constant::Int { .. }
+            | Constant::Float { .. }
+            | Constant::Str { .. }
+            | Constant::Range { .. }
+            | Constant::Skill { .. } => Vec::new(),
         }
     }
 
@@ -1534,10 +1448,6 @@ impl DebugSession {
             },
             list_events,
         }
-    }
-
-    fn json_or_text(text: &str) -> Json {
-        serde_json::from_str(text).unwrap_or_else(|_| json!(text))
     }
 
     fn now_ms() -> u64 {

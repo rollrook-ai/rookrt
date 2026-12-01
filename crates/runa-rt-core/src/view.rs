@@ -1,12 +1,14 @@
 use crate::debug::{Breakpoint, PausedAt, StepMode};
 use crate::error::RunError;
 use crate::event::Event;
+use crate::expression::ExpressionParser;
 use crate::machine::Machine;
 use crate::state::{
     Caller, Ending, Frame, Job, Mode, Pending, Place, PromptSource, QueuedHandler, RunStatus,
 };
-use crate::value::Value;
-use runa_bin::{AgentField, FunctionId, InstructionId};
+use crate::typed::Typed;
+use runa_bin::{AgentField, Constant, Expr, FunctionId, InstructionId};
+use runa_eval::{Budget, ConstantHost, Evaluator, Frame as Memory, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -88,7 +90,7 @@ pub struct FrameView {
     pub file: Option<String>,
     /// The variables that can be read there, with their values.
     #[serde(rename = "variables")]
-    pub map_variables: BTreeMap<String, Value>,
+    pub map_variables: BTreeMap<String, Constant>,
     /// Its error.
     pub error: String,
     /// What set a handler off.
@@ -161,72 +163,146 @@ impl Machine {
             .unwrap_or_default())
     }
 
-    /// The value of a name where a thread is: a variable of its innermost frame, a global (of the
-    /// frame's own module by its bare name, of another by `module.name`), `error`, `subject`,
-    /// `prompt`, `agent.model` or `agent.harness`.
+    /// A variable's value where a thread is: a local of its innermost frame, a global (the frame's
+    /// module's first, then by its dotted name), `error`, `subject`, `prompt`, `agent.model` or
+    /// `agent.harness`.
     ///
     /// # Errors
     ///
-    /// [`RunError::NoVariable`] when nothing of that name can be read there, and
-    /// [`RunError::NoSuchJob`] when no subagent runs the job.
-    pub fn print(&self, name: &str, job: Option<&str>) -> Result<Value, RunError> {
-        let thread = self.thread_of_job(job)?;
-        let frame = self.top(thread);
+    /// [`RunError::NoVariable`] when nothing of that name is there.
+    pub fn print(&self, name: &str, job: Option<&str>) -> Result<Constant, RunError> {
+        self.evaluate_text(name, job).map_err(|error| match error {
+            RunError::BadExpression { .. } => RunError::NoVariable {
+                name: name.to_string(),
+            },
+            other => other,
+        })
+    }
+
+    /// Evaluate a Python expression where a thread is, as runa-eval evaluates the program's own,
+    /// against a copy of its innermost frame, so nothing it does changes the run.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::BadExpression`] when the text is not an expression this reads, or names what is
+    /// not there; [`RunError::Evaluation`] with the failure it raises.
+    pub fn evaluate_text(&self, text: &str, job: Option<&str>) -> Result<Constant, RunError> {
+        self.evaluate_at(text, None, job)
+    }
+
+    /// Evaluate a Python expression in a frame of the run, by its id, or with none named in the
+    /// innermost frame of a job's thread, or the session's own agent's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Machine::evaluate_text`], and [`RunError::NothingRunning`] for a frame not running.
+    pub fn evaluate_at(
+        &self,
+        text: &str,
+        frame_id: Option<u64>,
+        job: Option<&str>,
+    ) -> Result<Constant, RunError> {
+        let frame = match frame_id {
+            Some(frame_id) => Some(
+                self.state
+                    .list_threads
+                    .iter()
+                    .flat_map(|thread| thread.list_stack.iter())
+                    .find(|frame| frame.id == frame_id)
+                    .ok_or(RunError::NothingRunning)?,
+            ),
+            None => self.top(self.thread_of_job(job)?),
+        };
+        let resolve = |name: &str| self.resolve_name(frame, name);
+        let expr = ExpressionParser::parse(text, &resolve)
+            .map_err(|message| RunError::BadExpression { message })?;
+        let mut memory = frame.map_or_else(|| Memory::new(0), |frame| frame.memory.clone());
+        let mut host = self.frameless_host();
         if let Some(frame) = frame {
-            let view = self.frame_view(frame);
-            if let Some(value) = view.map_variables.get(name) {
-                return Ok(value.clone());
+            host.subject.clone_from(&frame.subject);
+            host.error.clone_from(&frame.error);
+        }
+        let mut budget = Budget::new();
+        let mut evaluator = Evaluator::new(&mut memory, &mut host, &mut budget);
+        let value = evaluator
+            .eval(&expr)
+            .map_err(|failure| RunError::Evaluation {
+                kind: failure.kind.as_str().to_string(),
+                message: failure.message,
+            })?;
+        Ok(evaluator.to_constant(&value))
+    }
+
+    /// Read a Python literal into a value, as the debugger sets a variable from one.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::BadExpression`] when the text is not a literal.
+    pub fn parse_literal(text: &str) -> Result<Constant, RunError> {
+        let expr = ExpressionParser::parse_literal(text)
+            .map_err(|message| RunError::BadExpression { message })?;
+        Evaluator::<ConstantHost<'_>>::eval_constant(&expr, 0, &[]).map_err(|failure| {
+            RunError::BadExpression {
+                message: failure.message,
             }
+        })
+    }
+
+    /// What a name reads where a frame is, as an expression.
+    fn resolve_name(&self, frame: Option<&Frame>, name: &str) -> Option<Expr> {
+        if let Some(frame) = frame {
+            let local = self
+                .program
+                .source_map
+                .function(frame.function)
+                .and_then(|map| map.locals_at(frame.pc).get(name).map(|local| local.slot));
+            if let Some(slot) = local {
+                return Some(Expr::Slot { slot });
+            }
+        }
+        match name {
+            "error" => return Some(Expr::Error),
+            "subject" => return Some(Expr::Subject),
+            Machine::MACHINE_PROMPT_NAME => return Some(Expr::Prompt),
+            "agent.model" => {
+                return Some(Expr::Agent {
+                    field: AgentField::Model,
+                });
+            }
+            "agent.harness" => {
+                return Some(Expr::Agent {
+                    field: AgentField::Harness,
+                });
+            }
+            _ => {}
         }
         let file = frame
             .and_then(|frame| self.program.function(frame.function))
             .map_or(0, |function| function.file);
         let list_globals = &self.program.list_globals;
-        if let Some(global) = list_globals
+        list_globals
             .iter()
-            .find(|global| global.file == file && global.name == name)
+            .position(|global| global.file == file && global.name == name)
             .or_else(|| {
                 list_globals
                     .iter()
-                    .find(|global| Machine::global_name(&self.program, global) == name)
+                    .position(|global| Machine::global_name(&self.program, global) == name)
             })
-            .or_else(|| list_globals.iter().find(|global| global.name == name))
-        {
-            return Ok(Machine::global_value(&global.value));
-        }
-        let agent = |field: AgentField| match field {
-            AgentField::Model => self.state.model.clone().unwrap_or_default(),
-            AgentField::Harness => self.state.harness.clone().unwrap_or_default(),
-        };
-        match name {
-            "error" => Ok(Value::text(
-                frame.map(|frame| frame.error.as_str()).unwrap_or_default(),
-            )),
-            "subject" => Ok(Value::text(
-                frame
-                    .map(|frame| frame.subject.as_str())
-                    .unwrap_or_default(),
-            )),
-            Machine::MACHINE_PROMPT_NAME => Ok(Value::text(self.prompt_text())),
-            "agent.model" => Ok(Value::text(&agent(AgentField::Model))),
-            "agent.harness" => Ok(Value::text(&agent(AgentField::Harness))),
-            _ => Err(RunError::NoVariable {
-                name: name.to_string(),
-            }),
-        }
+            .or_else(|| list_globals.iter().position(|global| global.name == name))
+            .map(|index| Expr::Global {
+                global: runa_bin::GlobalId(index),
+            })
     }
 
-    /// A stack's frames as shown, innermost last: the innermost where it is, and each below it at
-    /// the call that started the frame above, whose instruction it has stepped past.
     fn stack_views(&self, list_stack: &[Frame]) -> Vec<FrameView> {
         list_stack
             .iter()
             .enumerate()
             .map(|(index, frame)| {
-                let is_at_call = list_stack.get(index + 1).is_some_and(|above| {
-                    matches!(above.caller, Caller::Call { .. } | Caller::Job { .. })
-                });
-                let pc = if is_at_call {
+                let is_past_spawn = list_stack
+                    .get(index + 1)
+                    .is_some_and(|above| matches!(above.caller, Caller::Job { .. }));
+                let pc = if is_past_spawn {
                     InstructionId(frame.pc.0.saturating_sub(1))
                 } else {
                     frame.pc
@@ -236,11 +312,6 @@ impl Machine {
             .collect()
     }
 
-    /// A frame as shown, where it is.
-    pub(crate) fn frame_view(&self, frame: &Frame) -> FrameView {
-        self.frame_view_at(frame, frame.pc)
-    }
-
     /// A frame as shown at an instruction.
     fn frame_view_at(&self, frame: &Frame, pc: InstructionId) -> FrameView {
         let map_variables = self
@@ -248,15 +319,20 @@ impl Machine {
             .source_map
             .function(frame.function)
             .map(|map| {
+                let mut memory = frame.memory.clone();
                 map.locals_at(pc)
                     .into_iter()
                     .filter_map(|(name, local)| {
-                        frame
+                        let value = frame
+                            .memory
                             .list_slots
                             .get(local.slot.0)
                             .cloned()
-                            .flatten()
-                            .map(|value| (name.to_string(), value))
+                            .flatten()?;
+                        if matches!(value, Value::Cursor { .. }) {
+                            return None;
+                        }
+                        Some((name.to_string(), Typed::constant_of(&mut memory, &value)))
                     })
                     .collect()
             })

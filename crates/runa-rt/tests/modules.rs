@@ -7,8 +7,25 @@ use serde_json::{Value as Json, json};
 use std::path::Path;
 
 const MANIFEST: &str = "[cookbook]\nname = \"multi\"\nversion = \"0.1.0\"\ndescription = \"A cookbook of two files.\"\nentry = \"main.runa\"\n";
-const MAIN: &str = "from optimize.diagnose import diagnose\n\ntask main\n  do \"Prepare.\"\n  run diagnose(\"memory\")\n  do \"Deliver.\"\n\nstart main\n";
-const DIAGNOSE: &str = "let threshold = \"0.8\"\n\ntask diagnose(signal)\n  let found = signal\n  do \"Diagnose {signal} above {threshold}.\"\n  do \"Done diagnosing.\"\n";
+const MAIN: &str = r#"from runa import Do, Start
+from optimize.diagnose import diagnose
+
+def main():
+    Do("Prepare.")
+    diagnose("memory")
+    Do("Deliver.")
+
+Start(main)
+"#;
+const DIAGNOSE: &str = r#"from runa import Do
+
+threshold = "0.8"
+
+def diagnose(signal: str):
+    found = signal
+    Do(f"Diagnose {signal} above {threshold}.")
+    Do("Done diagnosing.")
+"#;
 const DIAGNOSE_FILE: &str = "optimize/diagnose.runa";
 /// The environment variable naming cookbook directories, joined by `:`, for the smoke test.
 const SMOKE_COOKBOOKS: &str = "RUNA_RT_SMOKE_COOKBOOKS";
@@ -79,13 +96,19 @@ fn the_protocol_breaks_in_another_file_and_names_the_file_of_every_place() {
     assert_eq!(body(&listed)["entry"], "main.runa");
     assert_eq!(
         body(&listed)["files"][DIAGNOSE_FILE][line.to_string()],
-        "  do \"Diagnose {signal} above {threshold}.\""
+        "    Do(f\"Diagnose {signal} above {threshold}.\")"
     );
     assert_eq!(
         body(&listed)["lines"][entry_line.to_string()],
-        "  do \"Deliver.\""
+        "    Do(\"Deliver.\")"
     );
-    assert_has(&rt.stop("claude", "m1"), "[cookbook pb, line 4] Prepare.");
+    assert_has(
+        &rt.stop("claude", "m1"),
+        &format!(
+            "[cookbook pb, line {}] Prepare.",
+            line_with(MAIN, "Prepare.")
+        ),
+    );
     assert_eq!(rt.stop("claude", "m1"), None);
     let events = request(&rt, "m1", "events", json!({"afterSeq": 0}));
     let stopped = body(&events)["events"]
@@ -100,7 +123,7 @@ fn the_protocol_breaks_in_another_file_and_names_the_file_of_every_place() {
     assert_eq!(stopped["body"]["line"], line);
     assert_eq!(
         stopped["body"]["lineText"],
-        "  do \"Diagnose {signal} above {threshold}.\""
+        "    Do(f\"Diagnose {signal} above {threshold}.\")"
     );
     assert_eq!(stopped["body"]["function"], "optimize.diagnose.diagnose");
     let trace = request(&rt, "m1", "stackTrace", json!({"threadId": 1}));
@@ -122,13 +145,13 @@ fn the_protocol_breaks_in_another_file_and_names_the_file_of_every_place() {
     );
     assert_eq!(body(&by_name)["content"], DIAGNOSE);
     let threshold = request(&rt, "m1", "evaluate", json!({"expression": "threshold"}));
-    assert_eq!(body(&threshold)["result"], "\"0.8\"");
+    assert_eq!(body(&threshold)["result"], "'0.8'");
     let inspect = request(&rt, "m1", "inspect", json!({}));
     assert_eq!(body(&inspect)["run"]["paused"]["file"], DIAGNOSE_FILE);
     assert_eq!(body(&inspect)["run"]["entry"], "main.runa");
     assert_eq!(
         body(&inspect)["files"][DIAGNOSE_FILE][line.to_string()],
-        "  do \"Diagnose {signal} above {threshold}.\""
+        "    Do(f\"Diagnose {signal} above {threshold}.\")"
     );
     let removed = request(
         &rt,
@@ -231,9 +254,12 @@ fn smoke(root: &Path) {
         }
         let pending = &run["threads"][0]["pending"];
         if pending["kind"] == "ask" {
+            let first_option = pending["options"][0].as_str().unwrap_or("").to_string();
             let list_answer: Vec<&str> = match pending["form"].as_str().unwrap() {
                 "yes" => vec!["yes"],
                 "list" => vec!["--item", "one"],
+                "choice" => vec!["--choice", &first_option],
+                "window" | "windows" => vec!["--none"],
                 _ => vec!["--text", "/tmp/smoke"],
             };
             let mut list_args = vec!["answer", "--session", "k1"];
@@ -339,7 +365,7 @@ fn one_continue_from_entry_reaches_a_breakpoint_in_another_file() {
 fn a_breakpoint_on_a_task_line_stops_as_the_task_begins() {
     let rt = Rt::new("task-line");
     start_multi_at_entry(&rt, "m4");
-    let header = line_with(DIAGNOSE, "task diagnose");
+    let header = line_with(DIAGNOSE, "def diagnose");
     let shown = rt.json(&[
         "debug",
         "--session",
@@ -353,7 +379,7 @@ fn a_breakpoint_on_a_task_line_stops_as_the_task_begins() {
     );
     let (paused, list_handed) = continue_to_rest(&rt, "m4");
     assert_eq!(paused["file"], DIAGNOSE_FILE);
-    assert_eq!(paused["line"], line_with(DIAGNOSE, "let found"));
+    assert_eq!(paused["line"], line_with(DIAGNOSE, "found = signal"));
     assert_eq!(list_handed.len(), 1, "{list_handed:?}");
     let refused = rt.run(
         &[

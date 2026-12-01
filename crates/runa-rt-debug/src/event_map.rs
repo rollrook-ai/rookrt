@@ -258,11 +258,11 @@ impl<'a> EventMapper<'a> {
         body
     }
 
-    /// An answer as shown: yes or no, a list as JSON, text quoted.
+    /// An answer as shown: yes or no, a list or windows as JSON, text quoted.
     pub fn answer_shown(value: &AnswerValue) -> String {
         match value {
-            AnswerValue::Yes(yes) => runa_rt_core::Value::yes_or_no(*yes).to_string(),
-            AnswerValue::List(_) | AnswerValue::Text(_) => {
+            AnswerValue::Yes(yes) => if *yes { "yes" } else { "no" }.to_string(),
+            AnswerValue::List(_) | AnswerValue::Text(_) | AnswerValue::Picks { .. } => {
                 serde_json::to_string(value).unwrap_or_default()
             }
         }

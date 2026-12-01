@@ -3,11 +3,11 @@ use crate::cli::{
     RunCommand, StartArgs, Target, Verdict,
 };
 use crate::hook::Hook;
-use runa_bin::{Event as HandlerEvent, RunaBin};
+use runa_bin::{AskForm, Event as HandlerEvent, RunaBin};
 use runa_rt_core::{
     AgentQuery, AnswerValue, AnsweredBy, BreakTarget, DataFlow, DebugCommand, Env, FlowError,
-    ForkChange, ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunArgument,
-    RunDiff, RunError, RunOptions, RunStore, StoreError, SystemShell,
+    ForkChange, ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunDiff,
+    RunError, RunOptions, RunStore, StoreError, SystemShell, WindowPick,
 };
 use runa_rt_debug::{DebugServer, DebugSession, Message, RunTarget, ServeError};
 use serde_json::json;
@@ -263,24 +263,56 @@ impl App {
     }
 
     fn answer(&self, args: AnswerArgs) -> Result<String, CliError> {
-        let value = match (
-            args.verdict,
-            args.none,
-            args.list_items.is_empty(),
-            args.text,
-        ) {
+        let run_id = self.run_id(&args.target)?;
+        let mut run = self.store.open(&run_id)?;
+        let form = run
+            .machine
+            .state()
+            .list_threads
+            .iter()
+            .find(|thread| thread.job == args.job)
+            .and_then(|thread| match &thread.pending {
+                Some(runa_rt_core::Pending::Ask { form, .. }) => Some(*form),
+                _ => None,
+            });
+        let is_window = matches!(form, Some(AskForm::Window | AskForm::Windows));
+        let mut list_picks: Vec<WindowPick> = args
+            .list_windows
+            .iter()
+            .map(|index| WindowPick {
+                index: Some(*index),
+                app: None,
+                title: None,
+            })
+            .collect();
+        list_picks.extend(
+            args.list_apps
+                .iter()
+                .enumerate()
+                .map(|(index, app)| WindowPick {
+                    index: None,
+                    app: Some(app.clone()),
+                    title: args.list_titles.get(index).cloned(),
+                }),
+        );
+        let value = match (args.verdict, args.none, args.text.or(args.choice)) {
             (Some(verdict), ..) => AnswerValue::Yes(verdict == Verdict::Yes),
-            (None, true, ..) => AnswerValue::List(Vec::new()),
-            (None, false, false, _) => AnswerValue::List(args.list_items),
-            (None, false, true, Some(text)) => AnswerValue::Text(text),
-            (None, false, true, None) => {
+            _ if !list_picks.is_empty() => AnswerValue::Picks {
+                list_windows: list_picks,
+            },
+            (None, true, _) if is_window => AnswerValue::Picks {
+                list_windows: Vec::new(),
+            },
+            (None, true, _) => AnswerValue::List(Vec::new()),
+            (None, false, _) if !args.list_items.is_empty() => AnswerValue::List(args.list_items),
+            (None, false, Some(text)) => AnswerValue::Text(text),
+            (None, false, None) => {
                 return Err(CliError::Usage(
-                    "say yes or no, or give --item, --none or --text".to_string(),
+                    "say yes or no, or give --item, --none, --text, --choice, --window or --app and --title"
+                        .to_string(),
                 ));
             }
         };
-        let run_id = self.run_id(&args.target)?;
-        let mut run = self.store.open(&run_id)?;
         self.apply(
             &mut run.machine,
             Input::Answer {
@@ -388,7 +420,7 @@ impl App {
                 };
                 ForkChange::Variable {
                     name: name.to_string(),
-                    value: App::json_or_text(value),
+                    value: value.to_string(),
                     job: args.job,
                 }
             }
@@ -488,11 +520,7 @@ impl App {
             DebugArgs::Finish => DebugCommand::Finish,
             DebugArgs::Continue => DebugCommand::Continue,
             DebugArgs::Pause => DebugCommand::Pause,
-            DebugArgs::Set { name, value, job } => DebugCommand::Assign {
-                name,
-                value: App::json_or_text(&value),
-                job,
-            },
+            DebugArgs::Set { name, value, job } => DebugCommand::Assign { name, value, job },
             DebugArgs::Answer { value, why, job } => DebugCommand::Answer {
                 value: App::json_or_text(&value),
                 why,
@@ -673,7 +701,7 @@ impl App {
     fn run_arguments(
         program: &RunaBin,
         args_json: Option<String>,
-    ) -> Result<BTreeMap<String, RunArgument>, CliError> {
+    ) -> Result<BTreeMap<String, String>, CliError> {
         let Some(text) = args_json.or_else(|| {
             std::env::var(App::APP_ARGS_ENV)
                 .ok()
@@ -691,7 +719,9 @@ impl App {
                 "the run's arguments are an object mapping each parameter to its value".to_string(),
             ));
         };
-        Ok(Machine::arguments_from_json(program, map_json)?)
+        let map_args = Machine::arguments_from_json(map_json);
+        Machine::start_arguments(program, &map_args)?;
+        Ok(map_args)
     }
 
     /// The run's prompt from `--prompt`, else the file `--prompt-file` names (standard input for

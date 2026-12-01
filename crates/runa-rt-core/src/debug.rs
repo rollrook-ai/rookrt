@@ -4,7 +4,6 @@ use crate::glob::Glob;
 use crate::machine::{Machine, Reply};
 use crate::shell::Shell;
 use crate::state::{AnswerValue, Mode, Pending, Place, PromptSource, RunStatus};
-use crate::value::Value;
 use runa_bin::{Event as HandlerEvent, FunctionId, Handler, InstructionId, Op};
 use serde::{Deserialize, Serialize};
 
@@ -192,14 +191,14 @@ pub enum DebugCommand {
     Assign {
         /// The variable.
         name: String,
-        /// Its value, as JSON: a string is text, an array a list, a boolean an answer.
-        value: serde_json::Value,
+        /// Its value, as a Python literal: `"text"`, `3`, `[1, 2]`, `{"k": None}`.
+        value: String,
         /// The job whose thread it is in; `None` for the session's own agent.
         job: Option<String>,
     },
     /// Answer the question the run waits on, in the agent's place.
     Answer {
-        /// The answer, as JSON: `true`, `["a", "b"]`, `"text"`.
+        /// The answer, as JSON: `true`, `["a", "b"]`, `"text"`, a window's number or `null`.
         value: serde_json::Value,
         /// Why.
         why: String,
@@ -216,6 +215,8 @@ pub enum DebugCommand {
 impl Machine {
     /// The reason a debugger answer carries when none is given.
     pub const MACHINE_DEBUGGER_WHY: &'static str = "answered from the debugger";
+    /// How the debugger and a fork give an answer, as JSON.
+    pub const MACHINE_ANSWER_JSON_HINT: &'static str = "give it as JSON: true or false, [\"a\", \"b\"], \"text\" (a choice too), a window's number in the list, {\"app\": \"…\", \"title\": \"…\"}, an array of those, or null for no window";
 
     pub(crate) fn check_debug(&self, command: &DebugCommand) -> Result<(), RunError> {
         let is_fork_stop = self
@@ -273,7 +274,8 @@ impl Machine {
                     Ok(())
                 }
             }
-            DebugCommand::Assign { name, job, .. } => {
+            DebugCommand::Assign { name, value, job } => {
+                Machine::parse_literal(value)?;
                 self.variable_slot(name, job.as_deref()).map(|_| ())
             }
             DebugCommand::Answer { value, job, .. } => {
@@ -356,8 +358,11 @@ impl Machine {
             }
             DebugCommand::Pause => self.state.debug.step = Some(StepMode::Pause),
             DebugCommand::Assign { name, value, job } => {
-                if let Ok((thread, slot)) = self.variable_slot(&name, job.as_deref()) {
-                    self.write_slot(thread, slot, Value::from_json(&value), WrittenBy::Debugger);
+                if let (Ok((thread, slot)), Ok(constant)) = (
+                    self.variable_slot(&name, job.as_deref()),
+                    Machine::parse_literal(&value),
+                ) {
+                    self.write_slot(thread, slot, &constant, WrittenBy::Debugger);
                 }
             }
             DebugCommand::Answer { value, why, job } => {
@@ -665,7 +670,7 @@ impl Machine {
             Some(Pending::Ask { form, .. }) => {
                 AnswerValue::from_json(value, form).ok_or_else(|| RunError::WrongForm {
                     wanted: Machine::form_name(form).to_string(),
-                    hint: "give it as JSON: true or false, [\"a\", \"b\"], \"text\"".to_string(),
+                    hint: Machine::MACHINE_ANSWER_JSON_HINT.to_string(),
                 })
             }
             _ => Err(RunError::NotWaitingOnAnswer),

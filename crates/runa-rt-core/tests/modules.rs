@@ -3,8 +3,8 @@
 mod common;
 use common::*;
 use runa_rt_core::{
-    AnswerValue, BreakTarget, DataFlow, DebugCommand, Event, EventBody, Mode, PauseReason, Pending,
-    Point, RunError, ScriptedShell, ToldKind, Value,
+    AnswerValue, BreakTarget, Constant, DataFlow, DebugCommand, Event, EventBody, Mode,
+    PauseReason, Pending, Point, RunError, RunStatus, ScriptedShell, ToldKind,
 };
 
 const DIAGNOSE: &str = "optimize/diagnose.runa";
@@ -138,10 +138,13 @@ fn a_breakpoint_on_a_line_of_another_file_stops_there_and_steps_on() {
     let list_frames = &inspection.list_threads[0].list_frames;
     assert_eq!(list_frames[0].file.as_deref(), Some("main.runa"));
     assert_eq!(list_frames[1].file.as_deref(), Some(DIAGNOSE));
-    assert_eq!(list_frames[1].map_variables["found"], Value::text("memory"));
+    assert_eq!(
+        list_frames[1].map_variables["found"],
+        Constant::str("memory")
+    );
     assert_eq!(
         run.machine.print("threshold", None).unwrap(),
-        Value::text("0.8")
+        Constant::str("0.8")
     );
     let reply = run.command(DebugCommand::Step).unwrap();
     assert!(reply.text.unwrap().contains("Diagnose memory above 0.8."));
@@ -149,7 +152,10 @@ fn a_breakpoint_on_a_line_of_another_file_stops_there_and_steps_on() {
     let stepped = run.machine.state().debug.paused.clone().unwrap();
     assert_eq!(
         (stepped.file.as_deref(), stepped.line),
-        (Some(DIAGNOSE), line_with(COOKBOOK_DIAGNOSE, "run detail"))
+        (
+            Some(DIAGNOSE),
+            line_with(COOKBOOK_DIAGNOSE, "detail(found)")
+        )
     );
     let backtrace = run.machine.backtrace(None).unwrap();
     assert_eq!(backtrace[0].name, "optimize.diagnose.diagnose");
@@ -238,18 +244,29 @@ fn what_waits_and_what_went_unanswered_name_the_file() {
     for _ in 0..4 {
         run.stop();
     }
-    let unanswered = run
+    let message = format!("the question on notes.runa line {line} went unanswered");
+    let raised = run
         .bodies()
         .into_iter()
         .find_map(|body| match body {
-            EventBody::RuntimeError { message } => Some(message.clone()),
+            EventBody::Raised { failure } => Some(failure.message.clone()),
             _ => None,
         })
         .unwrap();
-    assert_eq!(
-        unanswered,
-        format!("the question on notes.runa line {line} went unanswered")
-    );
+    assert_eq!(raised, message);
+    let failed = run
+        .bodies()
+        .into_iter()
+        .find_map(|body| match body {
+            EventBody::RunFailed { error } => Some(error.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(failed.contains(&message), "{failed}");
+    assert!(matches!(
+        &run.machine.state().status,
+        RunStatus::Failed { error } if error.contains(&message)
+    ));
 }
 
 #[test]
@@ -266,7 +283,7 @@ fn the_context_at_a_point_names_the_file_and_a_modules_globals_by_module() {
     assert_eq!(context.entry.as_deref(), Some("main.runa"));
     assert_eq!(
         context.map_globals["optimize.diagnose.threshold"],
-        Value::text("0.8")
+        Constant::str("0.8")
     );
     let end = flow.context_at(Point::End).unwrap();
     let list_files: Vec<(ToldKind, Option<&str>)> = end

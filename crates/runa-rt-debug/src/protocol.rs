@@ -369,7 +369,7 @@ pub struct SetVariableArguments {
     pub variables_reference: u64,
     /// The variable.
     pub name: String,
-    /// Its new value: JSON (`"2.4.1"`, `["a"]`, `true`), or bare text.
+    /// Its new value, as a Python literal: `"2.4.1"`, `["a"]`, `True`, `3`, `None`.
     pub value: String,
     /// With no reference, the job whose thread the variable is in.
     #[serde(default)]
@@ -380,8 +380,8 @@ pub struct SetVariableArguments {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvaluateArguments {
-    /// A name: a variable, a variable's part (`check.out`), a global, `error`, `subject`,
-    /// `agent.model` or `agent.harness`.
+    /// A Python expression, evaluated as the program's own are: variables, globals, `error`,
+    /// `subject`, `prompt`, `agent.model`, fields, indexing, operators and built-ins.
     pub expression: String,
     /// The frame to read it in; the session's own agent's innermost when left out.
     #[serde(default)]
@@ -711,9 +711,9 @@ pub struct ScopesBody {
 pub struct Variable {
     /// Its name; a list's items are `[0]`, `[1]`, ….
     pub name: String,
-    /// Its value as shown: text quoted, a list as JSON, an answer as yes or no.
+    /// Its value as shown, as Python's `repr()` writes it; a job with its status and result.
     pub value: String,
-    /// Its kind: `text`, `list`, `answer`, `command`, `job`.
+    /// Its Python type: `str`, `int`, `list`, `dict`, `ShResult`, `Job`, `Window`, ….
     #[serde(rename = "type")]
     pub kind: String,
     /// The reference its parts are read by; 0 when it has none.
@@ -723,25 +723,9 @@ pub struct Variable {
 }
 
 impl Variable {
-    /// A value as a debugger shows it: text quoted, a list as JSON, an answer as yes or no, a
-    /// command by how it exited, a job by its id (the server adds its status and result), a loop's
-    /// own bookkeeping by where it is.
-    pub fn shown_value(value: &runa_rt_core::Value) -> String {
-        match value {
-            runa_rt_core::Value::Text { text } => serde_json::to_string(text).unwrap_or_default(),
-            runa_rt_core::Value::List { list_items } => {
-                serde_json::to_string(list_items).unwrap_or_default()
-            }
-            runa_rt_core::Value::Answer { yes } => runa_rt_core::Value::yes_or_no(*yes).to_string(),
-            runa_rt_core::Value::Command { ok, code, .. } => {
-                format!("{}, exit {code}", if *ok { "ok" } else { "failed" })
-            }
-            runa_rt_core::Value::Job { job } => format!("job {job}"),
-            runa_rt_core::Value::Cursor { list_items, next } => {
-                format!("item {next} of {}", list_items.len())
-            }
-            runa_rt_core::Value::Counter { count } => format!("round {count}"),
-        }
+    /// A value as a debugger shows it: as Python's `repr()` writes it.
+    pub fn shown_value(value: &runa_rt_core::Constant) -> String {
+        runa_rt_core::Typed::repr(value)
     }
 }
 

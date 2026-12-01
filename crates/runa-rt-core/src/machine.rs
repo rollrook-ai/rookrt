@@ -4,11 +4,12 @@ use crate::event::{Event, EventBody, Input, Location, SubagentTurn, ToldKind, Wr
 use crate::glob::Glob;
 use crate::shell::Shell;
 use crate::state::{
-    AnsweredBy, Caller, Frame, FrameEntry, GivenAnswer, JobStatus, Mode, Pending, Place,
-    QueuedHandler, RunArgument, RunOptions, RunState, RunStatus, Thread,
+    AnswerValue, AnsweredBy, Caller, Frame, FrameEntry, GivenAnswer, JobStatus, Mode, Pending,
+    Place, QueuedHandler, RunOptions, RunState, RunStatus, Thread,
 };
-use crate::value::{JobView, Value};
-use runa_bin::{Event as HandlerEvent, FunctionId, Op, RunaBin, Slot};
+use crate::typed::Typed;
+use runa_bin::{Constant, Event as HandlerEvent, FunctionId, Op, RunaBin, Slot, TypeSpec};
+use runa_eval::{Budget, ConstantHost, Evaluator, Failure, Frame as Memory};
 use std::collections::BTreeMap;
 
 /// A run of a program: its state, and the events it has written since they were last taken. Every
@@ -25,6 +26,8 @@ pub struct Machine {
     pub(crate) is_halted: bool,
     pub(crate) stop_at: Option<u64>,
     pub(crate) is_stopped: bool,
+    pub(crate) budget: Budget,
+    pub(crate) budget_refills: usize,
 }
 
 /// What the run reaches outside itself through as an input is applied: the shell its commands run
@@ -52,8 +55,14 @@ pub struct Reply {
 }
 
 impl Machine {
-    /// The most instructions run between two yields; past it the run gives up, as rook-caw did.
-    pub const MACHINE_STEPS_PER_ADVANCE: usize = 1000;
+    /// The most instructions run between two yields however the program catches the failures its
+    /// step budget raises; past it the run gives up.
+    pub const MACHINE_INSTRUCTIONS_MAX: usize = 5_000_000;
+    /// How many times between two yields a program may catch the failure of its step budget, each
+    /// time given a full budget again to handle it; past it the run gives up.
+    pub const MACHINE_BUDGET_REFILLS_MAX: usize = 3;
+    /// What `print` joins its values with when it is given no separator.
+    pub const MACHINE_PRINT_SEPARATOR: &'static str = " ";
     /// How many times an unanswered question is asked again before its frame ends on an error.
     pub const MACHINE_REMINDERS_MAX: usize = 3;
     /// The harness whose agents start subagents the runtime can drive.
@@ -115,6 +124,8 @@ impl Machine {
             is_halted: false,
             stop_at: None,
             is_stopped: false,
+            budget: Budget::new(),
+            budget_refills: 0,
         }
     }
 
@@ -140,6 +151,8 @@ impl Machine {
             is_halted: false,
             stop_at: None,
             is_stopped: false,
+            budget: Budget::new(),
+            budget_refills: 0,
         })
     }
 
@@ -246,7 +259,9 @@ impl Machine {
     fn check(&self, input: &Input) -> Result<(), RunError> {
         match input {
             Input::Start { .. } if self.state.seq > 0 => Err(RunError::AlreadyStarted),
-            Input::Start { options } => self.check_arguments(&options.map_args),
+            Input::Start { options } => {
+                Machine::start_arguments(&self.program, &options.map_args).map(|_| ())
+            }
             _ if self.state.seq == 0 => Err(RunError::NotStarted),
             Input::Answer { job, answer } => self.check_answer(
                 job.as_deref(),
@@ -260,28 +275,24 @@ impl Machine {
     }
 
     /// Read a run's arguments from the JSON object given at launch, which maps a parameter of the
-    /// task `start` names to its value.
+    /// task `start` names to its text: a string as it is, any other JSON value as its JSON text,
+    /// which a parameter annotated `list`, `dict`, `tuple`, `int`, `float` or `bool` reads.
     ///
-    /// - Parameter program: the program the run runs
     /// - Parameter map_json: the object given at launch
-    /// - Returns: the arguments, by parameter name
-    /// - Throws: [`RunError::WrongArgumentKind`] when a value is not a string, an array of strings,
-    ///   or a boolean
+    /// - Returns: the arguments' texts, by parameter name
     pub fn arguments_from_json(
-        program: &RunaBin,
         map_json: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<BTreeMap<String, RunArgument>, RunError> {
-        let mut map_args = BTreeMap::new();
-        for (name, value) in map_json {
-            let Some(argument) = RunArgument::from_json(value) else {
-                return Err(RunError::WrongArgumentKind {
-                    task: Machine::start_task_name(program),
-                    parameter: name.clone(),
-                });
-            };
-            map_args.insert(name.clone(), argument);
-        }
-        Ok(map_args)
+    ) -> BTreeMap<String, String> {
+        map_json
+            .iter()
+            .map(|(name, value)| {
+                let text = match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                (name.clone(), text)
+            })
+            .collect()
     }
 
     /// The name of the task `start` names, empty when there is none.
@@ -293,46 +304,49 @@ impl Machine {
             .unwrap_or_default()
     }
 
-    /// The names of the start task's parameters, in order: the source map's locals in its first
-    /// slots; empty when the program starts no task.
+    /// The names of the start task's parameters, in order; empty when the program starts no task.
     pub fn start_parameters(program: &RunaBin) -> Vec<String> {
-        let Some(start) = program.start else {
-            return Vec::new();
-        };
-        let param_count = program
-            .function(start.function)
-            .map_or(0, |function| function.param_count);
-        let list_locals = program
-            .source_map
-            .function(start.function)
-            .map(|source| source.list_locals.as_slice())
-            .unwrap_or_default();
-        (0..param_count)
-            .map(|index| {
-                list_locals
+        program
+            .start
+            .and_then(|start| program.function(start.function))
+            .map(|function| {
+                function
+                    .list_params
                     .iter()
-                    .find(|local| local.slot == Slot(index))
-                    .map_or_else(
-                        || format!("parameter {}", index + 1),
-                        |local| local.name.clone(),
-                    )
+                    .map(|param| param.name.clone())
+                    .collect()
             })
-            .collect()
+            .unwrap_or_default()
     }
 
-    fn check_arguments(&self, map_args: &BTreeMap<String, RunArgument>) -> Result<(), RunError> {
-        if self.program.start.is_none() {
+    /// The start task's arguments as its frame takes them: each parameter's text read as its
+    /// annotation says, or its default where the launch left it out, checked against its
+    /// annotation.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::MissingArgument`] for a parameter with no default left out,
+    /// [`RunError::BadArgument`] for a text its parameter's type does not read, or a value that
+    /// does not hold to its annotation, and [`RunError::UnknownArgument`] for a name the task does
+    /// not take.
+    pub fn start_arguments(
+        program: &RunaBin,
+        map_args: &BTreeMap<String, String>,
+    ) -> Result<Vec<Constant>, RunError> {
+        let Some(task) = program
+            .start
+            .and_then(|start| program.function(start.function))
+        else {
             return if map_args.is_empty() {
-                Ok(())
+                Ok(Vec::new())
             } else {
                 Err(RunError::ArgumentsWithoutStart)
             };
-        }
-        let task = Machine::start_task_name(&self.program);
-        let list_params = Machine::start_parameters(&self.program);
+        };
+        let list_params = Machine::start_parameters(program);
         if let Some(name) = map_args.keys().find(|name| !list_params.contains(name)) {
             return Err(RunError::UnknownArgument {
-                task,
+                task: task.name.clone(),
                 name: name.clone(),
                 takes: if list_params.is_empty() {
                     "none".to_string()
@@ -341,16 +355,40 @@ impl Machine {
                 },
             });
         }
-        if let Some(parameter) = list_params
-            .iter()
-            .find(|name| !map_args.contains_key(*name))
-        {
-            return Err(RunError::MissingArgument {
-                task,
-                parameter: parameter.clone(),
-            });
+        let mut list_args = Vec::new();
+        for param in &task.list_params {
+            let spec = param.type_spec.clone().unwrap_or(TypeSpec::Str);
+            let bad = |message: String| RunError::BadArgument {
+                task: task.name.clone(),
+                parameter: param.name.clone(),
+                message,
+            };
+            let constant = match (map_args.get(&param.name), &param.default) {
+                (Some(text), _) => Evaluator::<ConstantHost<'_>>::parse_argument(text, &spec)
+                    .map_err(|failure| bad(failure.message))?,
+                (None, Some(default)) => default.clone(),
+                (None, None) => {
+                    return Err(RunError::MissingArgument {
+                        task: task.name.clone(),
+                        parameter: param.name.clone(),
+                    });
+                }
+            };
+            let mut memory = Memory::new(0);
+            let value = Typed::into_frame(&mut memory, &constant);
+            let mut host = ConstantHost::new(&[]);
+            let mut budget = Budget::new();
+            let evaluator = Evaluator::new(&mut memory, &mut host, &mut budget);
+            if !evaluator.check_type(&value, &spec) {
+                return Err(bad(format!(
+                    "{} is not {}",
+                    evaluator.repr_of(&value),
+                    Typed::spec_text(&spec)
+                )));
+            }
+            list_args.push(constant);
         }
-        Ok(())
+        Ok(list_args)
     }
 
     fn begin(&mut self, options: &RunOptions) {
@@ -366,10 +404,8 @@ impl Machine {
                 0,
                 FrameEntry {
                     function: start.function,
-                    list_args: Machine::start_parameters(&self.program)
-                        .iter()
-                        .filter_map(|name| options.map_args.get(name).map(RunArgument::value))
-                        .collect(),
+                    list_args: Machine::start_arguments(&self.program, &options.map_args)
+                        .unwrap_or_default(),
                     caller: Caller::Start,
                     subject: String::new(),
                 },
@@ -666,16 +702,29 @@ impl Machine {
     pub(crate) fn check_answer(
         &self,
         job: Option<&str>,
-        value: &crate::state::AnswerValue,
+        value: &AnswerValue,
         may_be_unasked: bool,
     ) -> Result<(), RunError> {
         let thread = self.thread_of_job(job)?;
         match self.question_of(thread, may_be_unasked).as_ref() {
-            Some(Pending::Ask { form, .. }) if value.fits(*form) => Ok(()),
-            Some(Pending::Ask { form, .. }) => Err(RunError::WrongForm {
-                wanted: Machine::form_name(*form).to_string(),
-                hint: self.answer_hint(*form, job),
-            }),
+            Some(Pending::Ask {
+                form, list_among, ..
+            }) => {
+                let is_picked = match value {
+                    AnswerValue::Picks { list_windows } => list_windows
+                        .iter()
+                        .all(|pick| pick.resolve(list_among.as_deref()).is_some()),
+                    _ => true,
+                };
+                if value.fits(*form) && is_picked {
+                    Ok(())
+                } else {
+                    Err(RunError::WrongForm {
+                        wanted: Machine::form_name(*form).to_string(),
+                        hint: self.answer_hint(*form, list_among.as_ref().map(Vec::len), job),
+                    })
+                }
+            }
             _ => Err(RunError::NotWaitingOnAnswer),
         }
     }
@@ -709,17 +758,22 @@ impl Machine {
             function: frame.function,
             pc: frame.pc,
         };
-        let Some(Op::Ask { form, question, .. }) = self.op_at(place) else {
-            return None;
-        };
-        let question = self.fill(thread, &question).ok()?;
-        Some(Pending::Ask {
+        let Some(Op::Ask {
             form,
             question,
-            line: self.line_of(place),
-            file: self.file_of(place.function),
-            answer: None,
-        })
+            options,
+            among,
+            on,
+            ..
+        }) = self.op_at(place)
+        else {
+            return None;
+        };
+        let mut probe = self.clone();
+        probe.list_events.clear();
+        probe
+            .question_at(thread, form, &question, &options, &among, &on)
+            .ok()
     }
 
     /// The thread running a job in a subagent, or the session's own agent's for none.
@@ -790,16 +844,15 @@ impl Machine {
         if text.is_none() && !is_done && has_frames && self.state.status != RunStatus::Paused {
             self.abandon_job(thread, &job_id);
         }
-        let job_result = self.state.map_jobs.get(&job_id).map(|job| {
-            (
-                job.status.is_done(),
-                job.result
-                    .as_ref()
-                    .is_none_or(|result| result.shown(&|_| JobView::default()).is_empty()),
-            )
+        let is_without_result = self.state.map_jobs.get(&job_id).is_some_and(|job| {
+            job.status.is_done()
+                && job.failure.is_none()
+                && job.result.as_ref().is_none_or(|result| {
+                    matches!(result, Constant::None) || *result == Constant::str("")
+                })
         });
-        if job_result == Some((true, true)) && !last_message.is_empty() {
-            let result = Value::text(last_message);
+        if is_without_result && !last_message.is_empty() {
+            let result = Constant::str(last_message);
             if let Some(job) = self.state.map_jobs.get_mut(&job_id) {
                 job.result = Some(result.clone());
             }
@@ -842,12 +895,15 @@ impl Machine {
                     frame,
                     error: error.clone(),
                     result: None,
+                    failure: Some(Failure::base(error.clone())),
                 },
             );
         }
+        let failure = Failure::base(error.clone());
         if let Some(job) = self.state.map_jobs.get_mut(job_id) {
             job.status = JobStatus::Done;
             job.error = error.clone();
+            job.failure = Some(failure.clone());
         }
         self.emit(
             thread,
@@ -855,6 +911,7 @@ impl Machine {
                 job: job_id.to_string(),
                 result: None,
                 error,
+                failure: Some(failure),
             },
         );
     }
@@ -1052,18 +1109,6 @@ impl Machine {
         self.thread_mut(thread)?.list_stack.last_mut()
     }
 
-    /// How a job looks to a program reading it.
-    pub(crate) fn job_view(&self, job_id: &str) -> JobView {
-        self.state
-            .map_jobs
-            .get(job_id)
-            .map(|job| JobView {
-                result: job.result.clone(),
-                error: job.error.clone(),
-            })
-            .unwrap_or_default()
-    }
-
     /// The jobs of a list that are not done.
     pub(crate) fn unfinished(&self, list_jobs: &[String]) -> Vec<String> {
         list_jobs
@@ -1101,7 +1146,7 @@ impl Machine {
         self.emit(thread, EventBody::Paused { reason });
     }
 
-    pub(crate) fn answered_by_debugger(value: crate::state::AnswerValue, why: &str) -> GivenAnswer {
+    pub(crate) fn answered_by_debugger(value: AnswerValue, why: &str) -> GivenAnswer {
         GivenAnswer {
             value,
             why: why.to_string(),

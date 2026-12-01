@@ -3,10 +3,23 @@
 mod common;
 use common::*;
 use runa_rt_core::{
-    AnswerValue, EventBody, Mode, Replay, ReplayError, RunStore, ScriptedShell, StoreError, Value,
+    AnswerValue, Constant, EventBody, Mode, Replay, ReplayError, RunStore, ScriptedShell,
+    StoreError,
 };
 
-const RELEASE: &str = "let stage = \"rc1\"\ntask release\n  defer do \"Delete tmp.\"\n  let tests = sh \"make test\"\n  if not ask \"Do the tests pass?\"\n    fail \"the tests failed on {stage}\"\n  do \"Tag it: {tests.out}\"\nstart release\n";
+const RELEASE: &str = r#"from runa import Ask, Defer, Do, Fail, Sh, Start
+
+stage = "rc1"
+
+def release():
+    Defer(Do, "Delete tmp.")
+    tests = Sh("make test")
+    if not Ask("Do the tests pass?"):
+        Fail(f"the tests failed on {stage}")
+    Do(f"Tag it: {tests.out}")
+
+Start(release)
+"#;
 
 fn release_run() -> Driver {
     let shell = ScriptedShell::new().on("make test", true, "ok 12\n");
@@ -28,6 +41,27 @@ fn a_run_rebuilt_from_its_log_runs_no_command_and_equals_the_live_run() {
 }
 
 #[test]
+fn a_run_that_fails_through_its_defer_replays_to_the_same_failure() {
+    let shell = ScriptedShell::new().on("make test", false, "3 failed\n");
+    let mut run = Driver::with(RELEASE, Some("claude"), Mode::Use, shell);
+    run.stop();
+    run.yes(false);
+    assert_step(run.stop(), "Delete tmp.");
+    assert_eq!(run.stop(), None);
+    assert_eq!(
+        run.machine.state().status,
+        runa_rt_core::RunStatus::Failed {
+            error: "the tests failed on rc1".to_string()
+        }
+    );
+    assert_eq!(run.count("raised"), 1);
+    let rebuilt = Replay::new(run.machine.program(), &run.list_log)
+        .rebuild()
+        .unwrap();
+    assert_eq!(rebuilt.state(), run.machine.state());
+}
+
+#[test]
 fn a_log_whose_effects_were_changed_does_not_replay() {
     let run = release_run();
     let mut list_log = run.list_log.clone();
@@ -36,7 +70,9 @@ fn a_log_whose_effects_were_changed_does_not_replay() {
         .find(|event| matches!(event.body, EventBody::SlotWritten { .. }))
         .unwrap();
     if let EventBody::SlotWritten { value, .. } = &mut written.body {
-        *value = Value::text("forged");
+        *value = Constant::Str {
+            value: "forged".to_string(),
+        };
     }
     let error = Replay::new(run.machine.program(), &list_log)
         .rebuild()
@@ -48,7 +84,9 @@ fn a_log_whose_effects_were_changed_does_not_replay() {
 #[test]
 fn a_log_replays_only_against_its_own_program() {
     let run = release_run();
-    let other = compile("task release\n  do \"Other.\"\nstart release\n");
+    let other = compile(
+        "from runa import Do, Start\n\ndef release():\n    Do(\"Other.\")\n\nStart(release)\n",
+    );
     assert!(Replay::new(&other, &run.list_log).rebuild().is_err());
     let error = Replay::new(&other, &[])
         .resume(run.machine.state().clone())
@@ -84,7 +122,13 @@ fn a_replay_to_a_point_stops_just_after_the_event() {
         .rebuild_to(Some(sh))
         .unwrap();
     let frame = &at_sh.state().list_threads[0].list_stack[0];
-    assert!(matches!(frame.list_slots[0], Some(Value::Command { .. })));
+    assert!(
+        frame
+            .memory
+            .list_slots
+            .iter()
+            .any(|slot| matches!(slot, Some(runa_eval::Value::ShResult { .. })))
+    );
     assert!(at_sh.state().list_threads[0].pending.is_none());
 }
 

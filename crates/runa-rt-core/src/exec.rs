@@ -2,11 +2,16 @@ use crate::event::{EventBody, ToldKind, WrittenBy};
 use crate::machine::Machine;
 use crate::shell::Shell;
 use crate::state::{
-    Caller, EndHow, EndStage, Ending, Frame, FrameEnd, FrameEntry, Job, JobStatus, KeptDefer,
-    Pending, Place, RunStatus, SlotValue, Thread,
+    AnswerValue, Caller, EndHow, EndStage, Ending, Frame, FrameEnd, FrameEntry, GivenAnswer, Job,
+    JobStatus, KeptDefer, Pending, Place, RunStatus, SlotValue, Thread,
 };
-use crate::value::Value;
-use runa_bin::{Event as HandlerEvent, FunctionKind, InstructionId, Op, Slot};
+use crate::typed::Typed;
+use crate::windows::Window;
+use runa_bin::{
+    AskForm, Constant, Event as HandlerEvent, Expr, FunctionId, FunctionKind, InstructionId, Op,
+    Slot, Target, WindowQuery,
+};
+use runa_eval::{Failure, Frame as Memory, Value};
 
 /// What running one instruction leaves the run to do next.
 pub(crate) enum Flow {
@@ -35,53 +40,81 @@ impl Machine {
                 self.step_past(thread);
             }
             Some(Pending::Ask {
-                answer: Some(answer),
-                ..
-            }) => {
-                let place = self.place_of(thread)?;
-                if let Some(Op::Ask { dest, .. }) = self.op_at(place) {
-                    self.write_slot(thread, dest, answer.value.to_value(), WrittenBy::Program);
-                }
-                self.step_past(thread);
-            }
-            Some(Pending::Ask {
                 form,
                 question,
                 line,
                 file,
-                answer: None,
+                answer,
+                list_options,
+                list_among,
+                list_windows,
+                ..
             }) => {
-                let reminders = self.thread(thread)?.reminders;
-                if reminders >= Machine::MACHINE_REMINDERS_MAX {
-                    self.thread_mut(thread)?.reminders = 0;
-                    self.emit(
-                        thread,
-                        EventBody::Unanswered {
-                            question: question.clone(),
-                        },
-                    );
-                    let place = Machine::place_text(&self.program, file.as_deref(), line);
-                    self.fault(thread, format!("the question on {place} went unanswered"));
-                } else {
-                    let waiting = self.thread_mut(thread)?;
-                    waiting.reminders = reminders + 1;
-                    waiting.pending = Some(Pending::Ask {
-                        form,
-                        question: question.clone(),
-                        line,
-                        file,
-                        answer: None,
-                    });
-                    let prompt = self.prompt_for(thread);
-                    self.emit(
-                        thread,
-                        EventBody::Told {
-                            what: ToldKind::Reminder,
-                            text: question,
-                            prompt: prompt.clone(),
-                        },
-                    );
-                    return Some(prompt);
+                let taken = answer.as_ref().map(|given| {
+                    Machine::answer_of(form, given, &list_options, list_among.as_deref())
+                });
+                match taken {
+                    Some(Ok(constant)) => {
+                        self.budget.reset();
+                        let place = self.place_of(thread)?;
+                        if let Some(Op::Ask { dest, .. }) = self.op_at(place) {
+                            let stored = self.evaluate(thread, |evaluator| {
+                                let value = evaluator.from_constant(&constant);
+                                evaluator.assign(&Target::Slot { slot: dest }, value)
+                            });
+                            if let Err(failure) = stored {
+                                self.raise(thread, failure);
+                                return self.after_turn(thread, shell);
+                            }
+                            self.log_slot(thread, dest, WrittenBy::Program);
+                        }
+                        self.step_past(thread);
+                    }
+                    taken => {
+                        let rejected = match taken {
+                            Some(Err(rejected)) => Some(rejected),
+                            _ => None,
+                        };
+                        let reminders = self.thread(thread)?.reminders;
+                        if reminders >= Machine::MACHINE_REMINDERS_MAX {
+                            self.thread_mut(thread)?.reminders = 0;
+                            self.emit(
+                                thread,
+                                EventBody::Unanswered {
+                                    question: question.clone(),
+                                },
+                            );
+                            let place = Machine::place_text(&self.program, file.as_deref(), line);
+                            self.raise(
+                                thread,
+                                Failure::base(format!("the question on {place} went unanswered")),
+                            );
+                        } else {
+                            let waiting = self.thread_mut(thread)?;
+                            waiting.reminders = reminders + 1;
+                            waiting.pending = Some(Pending::Ask {
+                                form,
+                                question: question.clone(),
+                                line,
+                                file,
+                                answer: None,
+                                list_options,
+                                list_among,
+                                list_windows,
+                                rejected,
+                            });
+                            let prompt = self.prompt_for(thread);
+                            self.emit(
+                                thread,
+                                EventBody::Told {
+                                    what: ToldKind::Reminder,
+                                    text: question,
+                                    prompt: prompt.clone(),
+                                },
+                            );
+                            return Some(prompt);
+                        }
+                    }
                 }
             }
             Some(Pending::Wait {
@@ -100,15 +133,62 @@ impl Machine {
                 }
             }
         }
+        self.after_turn(thread, shell)
+    }
+
+    fn after_turn(&mut self, thread: usize, shell: &mut dyn Shell) -> Option<String> {
         if self.state.status == RunStatus::Paused {
             return None;
         }
         self.advance(thread, shell)
     }
 
+    /// The value an answer gives its question's slot, typed by the question's form, as a constant.
+    ///
+    /// # Errors
+    ///
+    /// The answer as given, when a choice's answer is none of its options: it is asked again.
+    fn answer_of(
+        form: AskForm,
+        given: &GivenAnswer,
+        list_options: &[String],
+        list_among: Option<&[Window]>,
+    ) -> Result<Constant, String> {
+        let constant = match (&given.value, form) {
+            (AnswerValue::Yes(yes), _) => Constant::Bool { value: *yes },
+            (AnswerValue::Text(text), AskForm::Choice) if !list_options.contains(text) => {
+                return Err(text.clone());
+            }
+            (AnswerValue::Text(text), _) => Constant::str(text.clone()),
+            (AnswerValue::List(list_items), _) => Constant::List {
+                list_items: list_items.iter().cloned().map(Constant::str).collect(),
+            },
+            (AnswerValue::Picks { list_windows }, _) => {
+                let list_picked: Vec<Constant> = list_windows
+                    .iter()
+                    .filter_map(|pick| pick.resolve(list_among))
+                    .map(|window| Constant::Window {
+                        id: window.id,
+                        app: window.app,
+                        title: window.title,
+                    })
+                    .collect();
+                match form {
+                    AskForm::Window => list_picked.into_iter().next().unwrap_or(Constant::None),
+                    _ => Constant::List {
+                        list_items: list_picked,
+                    },
+                }
+            }
+        };
+        Ok(constant)
+    }
+
     /// Run a thread's instructions until one needs the agent, the run stops, or nothing is left.
     pub(crate) fn advance(&mut self, thread: usize, shell: &mut dyn Shell) -> Option<String> {
-        for _ in 0..Machine::MACHINE_STEPS_PER_ADVANCE {
+        self.budget.reset();
+        self.budget_refills = 0;
+        for _ in 0..Machine::MACHINE_INSTRUCTIONS_MAX {
             if self.is_stopped {
                 return None;
             }
@@ -161,20 +241,23 @@ impl Machine {
                             self.execute(thread, &op, shell)
                         }
                         None => {
-                            self.fault(thread, format!("no instruction {} here", place.pc.0));
+                            self.raise(
+                                thread,
+                                Failure::base(format!("no instruction {} here", place.pc.0)),
+                            );
                             Flow::Next
                         }
                     }
                 }
             };
-            match flow {
-                Flow::Next => {}
-                Flow::Yield(text) => return Some(text),
+            if let Flow::Yield(text) = flow {
+                self.budget.reset();
+                return Some(text);
             }
         }
         let error = format!(
             "more than {} instructions ran without a step for the agent",
-            Machine::MACHINE_STEPS_PER_ADVANCE
+            Machine::MACHINE_INSTRUCTIONS_MAX
         );
         self.state.status = RunStatus::Failed {
             error: error.clone(),
@@ -184,10 +267,30 @@ impl Machine {
     }
 
     fn execute(&mut self, thread: usize, op: &Op, shell: &mut dyn Shell) -> Flow {
-        match self.try_execute(thread, op, shell) {
+        let result = self
+            .budget
+            .step()
+            .and_then(|()| self.try_execute(thread, op, shell));
+        match result {
             Ok(flow) => flow,
-            Err(message) => {
-                self.fault(thread, message);
+            Err(failure) => {
+                if self.budget.steps_left() == 0 {
+                    self.budget_refills += 1;
+                    if self.budget_refills > Machine::MACHINE_BUDGET_REFILLS_MAX {
+                        let error = format!(
+                            "{}, even after catching it {} times",
+                            Failure::FAILURE_STEPS,
+                            Machine::MACHINE_BUDGET_REFILLS_MAX
+                        );
+                        self.state.status = RunStatus::Failed {
+                            error: error.clone(),
+                        };
+                        self.emit(thread, EventBody::RunFailed { error });
+                        return Flow::Next;
+                    }
+                    self.budget.reset();
+                }
+                self.raise(thread, failure);
                 Flow::Next
             }
         }
@@ -198,19 +301,23 @@ impl Machine {
         thread: usize,
         op: &Op,
         shell: &mut dyn Shell,
-    ) -> Result<Flow, String> {
+    ) -> Result<Flow, Failure> {
         let line = self.place_of(thread).map_or(0, |place| self.line_of(place));
         let file = self
             .place_of(thread)
             .and_then(|place| self.file_of(place.function));
         match op {
-            Op::Do { text } => {
-                let text = self.fill(thread, text)?;
-                self.thread_mut(thread).ok_or_else(Machine::lost)?.pending = Some(Pending::Step {
+            Op::Do { text, on } => {
+                let text = self.show(thread, text)?;
+                let list_windows = self.windows_on(thread, on.as_ref())?;
+                self.thread_mut(thread)
+                    .ok_or_else(Machine::lost_failure)?
+                    .pending = Some(Pending::Step {
                     text: text.clone(),
                     line,
                     file,
                     job: None,
+                    list_windows,
                 });
                 let prompt = self.prompt_for(thread);
                 self.emit(
@@ -223,17 +330,22 @@ impl Machine {
                 );
                 Ok(Flow::Yield(prompt))
             }
-            Op::Ask { form, question, .. } => {
-                let question = self.fill(thread, question)?;
-                let waiting = self.thread_mut(thread).ok_or_else(Machine::lost)?;
+            Op::Ask {
+                form,
+                question,
+                options,
+                among,
+                on,
+                ..
+            } => {
+                let pending = self.question_at(thread, *form, question, options, among, on)?;
+                let Pending::Ask { question, .. } = &pending else {
+                    return Err(Machine::lost_failure());
+                };
+                let question = question.clone();
+                let waiting = self.thread_mut(thread).ok_or_else(Machine::lost_failure)?;
                 waiting.reminders = 0;
-                waiting.pending = Some(Pending::Ask {
-                    form: *form,
-                    question: question.clone(),
-                    line,
-                    file,
-                    answer: None,
-                });
+                waiting.pending = Some(pending);
                 let prompt = self.prompt_for(thread);
                 self.emit(
                     thread,
@@ -246,21 +358,115 @@ impl Machine {
                 Ok(Flow::Yield(prompt))
             }
             Op::Sh { command, dest } => {
-                let command = self.fill(thread, command)?;
+                let command = self.show(thread, command)?;
                 let result = shell.run(&command, &self.state.project);
-                let value = Value::Command {
+                let value = Value::ShResult {
                     ok: result.ok,
                     out: result.out.clone(),
-                    code: result.code,
+                    code: i64::from(result.code),
                 };
                 self.emit(thread, EventBody::Sh { command, result });
-                self.write_slot(thread, *dest, value, WrittenBy::Program);
+                self.store(thread, &Target::Slot { slot: *dest }, value)?;
                 self.step_past(thread);
                 Ok(Flow::Next)
             }
-            Op::Let { dest, value } => {
-                let value = self.read(thread, value)?;
-                self.write_slot(thread, *dest, value, WrittenBy::Program);
+            Op::Windows {
+                query,
+                app,
+                title,
+                dest,
+            } => {
+                let app = match app {
+                    Some(app) => Some(self.text_of(thread, app, "an app")?),
+                    None => None,
+                };
+                let title = match title {
+                    Some(title) => self.optional_text(thread, title)?,
+                    None => None,
+                };
+                let host = shell
+                    .window_host()
+                    .ok_or_else(|| Failure::base(Window::WINDOW_NO_HOST))?;
+                let app_name = app.clone().unwrap_or_default();
+                let found = match query {
+                    WindowQuery::App => host.app_windows(&app_name).map(Some),
+                    WindowQuery::Window => host
+                        .front_window(&app_name, title.as_deref())
+                        .map(|window| window.map(|window| vec![window])),
+                    WindowQuery::Stage => host.stage_windows().map(Some),
+                }
+                .map_err(Failure::base)?;
+                let list_windows = found.clone().unwrap_or_default();
+                let value = match query {
+                    WindowQuery::Window => {
+                        list_windows.first().map_or(Value::None, Window::to_value)
+                    }
+                    WindowQuery::App | WindowQuery::Stage => {
+                        self.evaluate(thread, |evaluator| {
+                            let list_items: Vec<Constant> = list_windows
+                                .iter()
+                                .map(|window| Constant::Window {
+                                    id: window.id.clone(),
+                                    app: window.app.clone(),
+                                    title: window.title.clone(),
+                                })
+                                .collect();
+                            Ok(evaluator.from_constant(&Constant::List { list_items }))
+                        })?
+                    }
+                };
+                self.emit(
+                    thread,
+                    EventBody::WindowsFound {
+                        query: *query,
+                        app,
+                        title,
+                        list_windows,
+                    },
+                );
+                self.store(thread, &Target::Slot { slot: *dest }, value)?;
+                self.step_past(thread);
+                Ok(Flow::Next)
+            }
+            Op::Assign { target, value } => {
+                let value = self.evaluate(thread, |evaluator| evaluator.eval(value))?;
+                self.store(thread, target, value)?;
+                self.step_past(thread);
+                Ok(Flow::Next)
+            }
+            Op::Eval { value } => {
+                self.evaluate(thread, |evaluator| evaluator.eval(value))?;
+                if let Expr::Method { receiver, .. } = value
+                    && let Expr::Slot { slot } = receiver.as_ref()
+                {
+                    self.log_slot(thread, *slot, WrittenBy::Program);
+                }
+                self.step_past(thread);
+                Ok(Flow::Next)
+            }
+            Op::Print { list_values, sep } => {
+                let text = self.evaluate(thread, |evaluator| {
+                    let mut list_shown = Vec::new();
+                    for value in list_values {
+                        let value = evaluator.eval(value)?;
+                        list_shown.push(evaluator.str_of(&value));
+                    }
+                    let separator = match sep {
+                        None => Machine::MACHINE_PRINT_SEPARATOR.to_string(),
+                        Some(sep) => match evaluator.eval(sep)? {
+                            Value::None => Machine::MACHINE_PRINT_SEPARATOR.to_string(),
+                            Value::Str { value } => value,
+                            other => {
+                                return Err(Failure::type_error(format!(
+                                    "sep must be None or a string, not {}",
+                                    other.type_name()
+                                )));
+                            }
+                        },
+                    };
+                    Ok(list_shown.join(&separator))
+                })?;
+                self.emit(thread, EventBody::Printed { text });
                 self.step_past(thread);
                 Ok(Flow::Next)
             }
@@ -273,59 +479,47 @@ impl Machine {
                 then,
                 otherwise,
             } => {
-                let holds = self.test(thread, test)?;
+                let holds = self.evaluate(thread, |evaluator| {
+                    let value = evaluator.eval(test)?;
+                    Ok(evaluator.truth(&value))
+                })?;
                 let target = if holds { *then } else { *otherwise };
                 self.emit(thread, EventBody::Branch { holds, target });
                 self.go_to(thread, target);
                 Ok(Flow::Next)
             }
-            Op::IterStart { dest, list } => match self.read(thread, list)? {
-                Value::List { list_items } => {
-                    self.emit(
-                        thread,
-                        EventBody::LoopStarted {
-                            list_items: list_items.clone(),
-                        },
-                    );
-                    self.keep_in_slot(
-                        thread,
-                        *dest,
-                        Value::Cursor {
-                            list_items,
-                            next: 0,
-                        },
-                    );
-                    self.step_past(thread);
-                    Ok(Flow::Next)
-                }
-                other => Err(format!(
-                    "for walks a list, and this is {}",
-                    other.kind_name()
-                )),
-            },
+            Op::IterStart { dest, iterable } => {
+                let (cursor, walked) = self.evaluate(thread, |evaluator| {
+                    let value = evaluator.eval(iterable)?;
+                    let cursor = evaluator.start_iter(&value)?;
+                    Ok((cursor, evaluator.to_constant(&value)))
+                })?;
+                self.emit(thread, EventBody::LoopStarted { value: walked });
+                self.keep_in_slot(thread, *dest, cursor);
+                self.step_past(thread);
+                Ok(Flow::Next)
+            }
             Op::IterNext { iter, item, done } => {
-                let Some(Value::Cursor { list_items, next }) = self.slot_value(thread, *iter)
-                else {
-                    return Err("a for loop lost its place in its list".to_string());
+                let Some(mut cursor) = self.slot_value(thread, *iter) else {
+                    return Err(Failure::base("a for loop lost its place"));
                 };
-                match list_items.get(next).cloned() {
-                    Some(text) => {
-                        self.keep_in_slot(
-                            thread,
-                            *iter,
-                            Value::Cursor {
-                                list_items,
-                                next: next + 1,
-                            },
-                        );
+                let next = self.evaluate(thread, |evaluator| evaluator.next_item(&mut cursor))?;
+                let round = match &cursor {
+                    Value::Cursor { next, .. } => *next,
+                    _ => 0,
+                };
+                self.keep_in_slot(thread, *iter, cursor);
+                match next {
+                    Some(value) => {
+                        let constant = self.constant_in(thread, &value);
                         self.emit(
                             thread,
                             EventBody::LoopRound {
-                                round: next + 1,
-                                item: Some(text.clone()),
+                                round,
+                                item: Some(constant),
                             },
                         );
-                        self.write_slot(thread, *item, Value::text(&text), WrittenBy::Program);
+                        self.store(thread, item, value)?;
                         self.step_past(thread);
                     }
                     None => {
@@ -342,15 +536,15 @@ impl Machine {
                 Ok(Flow::Next)
             }
             Op::RoundStart { counter } => {
-                self.keep_in_slot(thread, *counter, Value::Counter { count: 0 });
+                self.keep_in_slot(thread, *counter, Value::int(0));
                 self.step_past(thread);
                 Ok(Flow::Next)
             }
             Op::Round { counter, max, done } => {
-                let Some(Value::Counter { count }) = self.slot_value(thread, *counter) else {
-                    return Err("a while loop lost count of its rounds".to_string());
+                let Some(Value::Int { value: count }) = self.slot_value(thread, *counter) else {
+                    return Err(Failure::base("a while loop lost count of its rounds"));
                 };
-                if count >= *max {
+                if count >= i64::from(*max) {
                     self.emit(
                         thread,
                         EventBody::LoopRound {
@@ -360,7 +554,7 @@ impl Machine {
                     );
                     self.go_to(thread, *done);
                 } else {
-                    self.keep_in_slot(thread, *counter, Value::Counter { count: count + 1 });
+                    self.keep_in_slot(thread, *counter, Value::int(count + 1));
                     self.emit(
                         thread,
                         EventBody::LoopRound {
@@ -377,8 +571,7 @@ impl Machine {
                 list_args,
                 dest,
             } => {
-                let list_args = self.read_all(thread, list_args)?;
-                self.step_past(thread);
+                let list_args = self.arguments(thread, *function, list_args)?;
                 self.push_frame(
                     thread,
                     FrameEntry {
@@ -395,7 +588,7 @@ impl Machine {
                 list_args,
                 dest,
             } => {
-                let list_args = self.read_all(thread, list_args)?;
+                let list_args = self.arguments(thread, *function, list_args)?;
                 self.state.job_count += 1;
                 let job_id = format!("j{}", self.state.job_count);
                 let entry = FrameEntry {
@@ -407,24 +600,28 @@ impl Machine {
                     subject: String::new(),
                 };
                 if let Some(dest) = dest {
-                    self.write_slot(
+                    self.store(
                         thread,
-                        *dest,
-                        Value::Job { job: job_id },
-                        WrittenBy::Program,
-                    );
+                        &Target::Slot { slot: *dest },
+                        Value::Job { id: job_id },
+                    )?;
                 }
                 Ok(self.spawn(thread, entry))
             }
             Op::Wait { jobs } => {
                 let list_jobs = match jobs {
-                    Some(list_slots) => list_slots
-                        .iter()
-                        .map(|slot| match self.slot_value(thread, *slot) {
-                            Some(Value::Job { job }) => Ok(job),
-                            _ => Err("wait names a variable that holds no job".to_string()),
-                        })
-                        .collect::<Result<Vec<String>, String>>()?,
+                    Some(list_exprs) => self.evaluate(thread, |evaluator| {
+                        list_exprs
+                            .iter()
+                            .map(|expr| match evaluator.eval(expr)? {
+                                Value::Job { id } => Ok(id),
+                                other => Err(Failure::type_error(format!(
+                                    "Wait takes jobs, not {}",
+                                    other.type_name()
+                                ))),
+                            })
+                            .collect::<Result<Vec<String>, Failure>>()
+                    })?,
                     None => self
                         .top(thread)
                         .map(|frame| frame.list_jobs.clone())
@@ -438,49 +635,65 @@ impl Machine {
                 Ok(flow)
             }
             Op::Return { value } => {
-                let result = match value {
-                    Some(operand) => Some(self.read(thread, operand)?),
-                    None => None,
-                };
+                let result = self.evaluate(thread, |evaluator| match value {
+                    Some(value) => evaluator.eval(value),
+                    None => Ok(Value::None),
+                })?;
+                let result = self.checked_return(thread, &result)?;
                 self.begin_ending(
                     thread,
                     FrameEnd {
                         how: EndHow::Returned,
-                        error: String::new(),
-                        result,
+                        result: Some(result),
+                        failure: None,
                     },
                 );
                 Ok(Flow::Next)
             }
             Op::Warn { text } => {
-                let text = self.fill(thread, text)?;
+                let text = self.show(thread, text)?;
                 self.thread_mut(thread)
-                    .ok_or_else(Machine::lost)?
+                    .ok_or_else(Machine::lost_failure)?
                     .list_warnings
                     .push(text.clone());
                 self.emit(thread, EventBody::Warned { text });
                 self.step_past(thread);
                 Ok(Flow::Next)
             }
-            Op::Fail { reason } => {
-                let reason = self.fill(thread, reason)?;
-                self.begin_ending(
-                    thread,
-                    FrameEnd {
-                        how: EndHow::Failed,
-                        error: reason,
-                        result: None,
-                    },
-                );
-                Ok(Flow::Next)
+            Op::Raise { value, cause } => {
+                let failure = self.evaluate(thread, |evaluator| {
+                    let raised = match evaluator.eval(value)? {
+                        Value::Failure { failure } => *failure,
+                        other => {
+                            return Err(Failure::type_error(format!(
+                                "only a Failure can be raised, not {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    let cause = match cause {
+                        Some(cause) => evaluator.eval(cause)?,
+                        None => Value::None,
+                    };
+                    match cause {
+                        Value::None => Ok(raised),
+                        Value::Failure { failure } => Ok(raised.with_cause(*failure)),
+                        other => Err(Failure::type_error(format!(
+                            "a failure is raised from a Failure or None, not {}",
+                            other.type_name()
+                        ))),
+                    }
+                })?;
+                Err(failure)
             }
             Op::End => {
+                let result = self.checked_return(thread, &Value::None)?;
                 self.begin_ending(
                     thread,
                     FrameEnd {
                         how: EndHow::RanOut,
-                        error: String::new(),
-                        result: None,
+                        result: (result != Constant::None).then_some(result),
+                        failure: None,
                     },
                 );
                 Ok(Flow::Next)
@@ -490,10 +703,12 @@ impl Machine {
                     .iter()
                     .map(|slot| SlotValue {
                         slot: *slot,
-                        value: self.slot_value(thread, *slot),
+                        value: self
+                            .slot_value(thread, *slot)
+                            .map(|value| self.constant_in(thread, &value)),
                     })
                     .collect();
-                let frame = self.top_mut(thread).ok_or_else(Machine::lost)?;
+                let frame = self.top_mut(thread).ok_or_else(Machine::lost_failure)?;
                 frame.list_defers.push(KeptDefer {
                     region: *region,
                     list_values: list_values.clone(),
@@ -528,7 +743,7 @@ impl Machine {
                     .thread_mut(thread)
                     .and_then(|entry| entry.list_stack.pop())
                 else {
-                    return Err(Machine::lost());
+                    return Err(Machine::lost_failure());
                 };
                 let handler = match frame.caller {
                     Caller::Handler { handler } => handler,
@@ -544,6 +759,194 @@ impl Machine {
                 Ok(Flow::Next)
             }
         }
+    }
+
+    /// The question an `ask` puts, filled in: its text, a choice's options, the windows picked
+    /// among and those the turn gives computer use on.
+    pub(crate) fn question_at(
+        &mut self,
+        thread: usize,
+        form: AskForm,
+        question: &Expr,
+        options: &Option<Expr>,
+        among: &Option<Expr>,
+        on: &Option<Expr>,
+    ) -> Result<Pending, Failure> {
+        let place = self.place_of(thread).ok_or_else(Machine::lost_failure)?;
+        let question = self.show(thread, question)?;
+        let list_options = match options {
+            Some(options) => self.evaluate(thread, |evaluator| {
+                let value = evaluator.eval(options)?;
+                if !matches!(value, Value::List { .. } | Value::Tuple { .. }) {
+                    return Err(Failure::type_error(format!(
+                        "AskChoice's options are a list or tuple of str, not {}",
+                        value.type_name()
+                    )));
+                }
+                evaluator
+                    .items_of(&value)?
+                    .into_iter()
+                    .map(|item| match item {
+                        Value::Str { value } => Ok(value),
+                        other => Err(Failure::type_error(format!(
+                            "AskChoice's options are str, and one is {}",
+                            other.type_name()
+                        ))),
+                    })
+                    .collect::<Result<Vec<String>, Failure>>()
+            })?,
+            None => Vec::new(),
+        };
+        let list_among = match among {
+            Some(among) => Some(self.windows_on(thread, Some(among))?),
+            None => None,
+        };
+        let list_windows = self.windows_on(thread, on.as_ref())?;
+        Ok(Pending::Ask {
+            form,
+            question,
+            line: self.line_of(place),
+            file: self.file_of(place.function),
+            answer: None,
+            list_options,
+            list_among,
+            list_windows,
+            rejected: None,
+        })
+    }
+
+    /// The windows a value names: a `Window`, a list or tuple of them, or none for `None`.
+    fn windows_on(&mut self, thread: usize, on: Option<&Expr>) -> Result<Vec<Window>, Failure> {
+        let Some(on) = on else {
+            return Ok(Vec::new());
+        };
+        self.evaluate(thread, |evaluator| {
+            let value = evaluator.eval(on)?;
+            let list_items = match value {
+                Value::None => Vec::new(),
+                Value::Window { .. } => vec![value],
+                Value::List { .. } | Value::Tuple { .. } => evaluator.items_of(&value)?,
+                other => {
+                    return Err(Failure::type_error(format!(
+                        "windows are a Window or a list of Window, not {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            list_items
+                .iter()
+                .map(|item| {
+                    Window::of_value(item).ok_or_else(|| {
+                        Failure::type_error(format!(
+                            "windows are a Window or a list of Window, and one is {}",
+                            item.type_name()
+                        ))
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// A value shown as text, as `do` shows its text.
+    fn show(&mut self, thread: usize, expr: &Expr) -> Result<String, Failure> {
+        self.evaluate(thread, |evaluator| {
+            let value = evaluator.eval(expr)?;
+            evaluator.show(&value)
+        })
+    }
+
+    /// A value that must be a `str`.
+    fn text_of(&mut self, thread: usize, expr: &Expr, what: &str) -> Result<String, Failure> {
+        match self.evaluate(thread, |evaluator| evaluator.eval(expr))? {
+            Value::Str { value } => Ok(value),
+            other => Err(Failure::type_error(format!(
+                "{what} is a str, not {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// A value that must be a `str` or `None`.
+    fn optional_text(&mut self, thread: usize, expr: &Expr) -> Result<Option<String>, Failure> {
+        match self.evaluate(thread, |evaluator| evaluator.eval(expr))? {
+            Value::None => Ok(None),
+            Value::Str { value } => Ok(Some(value)),
+            other => Err(Failure::type_error(format!(
+                "a title is a str or None, not {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// The arguments of a call or a spawn, evaluated, checked against the task's annotated
+    /// parameters and copied out of the frame.
+    fn arguments(
+        &mut self,
+        thread: usize,
+        function: FunctionId,
+        list_args: &[Expr],
+    ) -> Result<Vec<Constant>, Failure> {
+        let callee = self
+            .program
+            .function(function)
+            .cloned()
+            .ok_or_else(|| Failure::base(format!("no task {}", function.0)))?;
+        self.evaluate(thread, |evaluator| {
+            let mut list_constants = Vec::new();
+            for (index, arg) in list_args.iter().enumerate() {
+                let value = evaluator.eval(arg)?;
+                if let Some(param) = callee.list_params.get(index)
+                    && let Some(spec) = &param.type_spec
+                    && !evaluator.check_type(&value, spec)
+                {
+                    return Err(Failure::type_error(format!(
+                        "{}() takes {} as {}, not {}",
+                        callee.name,
+                        param.name,
+                        Typed::spec_text(spec),
+                        evaluator.repr_of(&value)
+                    )));
+                }
+                list_constants.push(evaluator.to_constant(&value));
+            }
+            Ok(list_constants)
+        })
+    }
+
+    /// A value a frame returns, checked against its task's annotated return type, copied out.
+    fn checked_return(&mut self, thread: usize, value: &Value) -> Result<Constant, Failure> {
+        let function = self.top(thread).map(|frame| frame.function);
+        let task = function.and_then(|function| self.program.function(function));
+        let returns = task.and_then(|task| task.returns.clone());
+        let name = task.map(|task| task.name.clone()).unwrap_or_default();
+        self.evaluate(thread, |evaluator| {
+            if let Some(spec) = &returns
+                && !evaluator.check_type(value, spec)
+            {
+                return Err(Failure::type_error(format!(
+                    "{name}() returns {}, not {}",
+                    Typed::spec_text(spec),
+                    evaluator.repr_of(value)
+                )));
+            }
+            Ok(evaluator.to_constant(value))
+        })
+    }
+
+    /// Keep a value in a target of the thread's innermost frame, logging each slot it writes.
+    fn store(&mut self, thread: usize, target: &Target, value: Value) -> Result<(), Failure> {
+        self.evaluate(thread, |evaluator| evaluator.assign(target, value))?;
+        let mut list_slots = Vec::new();
+        target.collect_own_slots(&mut list_slots);
+        if let Target::Index { value, .. } = target
+            && let Expr::Slot { slot } = value
+        {
+            list_slots.push(*slot);
+        }
+        for slot in list_slots {
+            self.log_slot(thread, slot, WrittenBy::Program);
+        }
+        Ok(())
     }
 
     fn spawn(&mut self, thread: usize, entry: FrameEntry) -> Flow {
@@ -576,6 +979,7 @@ impl Machine {
                 thread: None,
                 result: None,
                 error: String::new(),
+                failure: None,
             },
         );
         if let Some(frame) = self.top_mut(thread) {
@@ -620,6 +1024,7 @@ impl Machine {
                 line,
                 file,
                 job: Some(job_id),
+                list_windows: Vec::new(),
             });
         }
         let prompt = self.prompt_for(thread);
@@ -669,13 +1074,109 @@ impl Machine {
         Flow::Yield(prompt)
     }
 
+    /// Raise a failure at the thread's innermost frame's instruction: the first clause of the
+    /// innermost try region holding it that matches catches it; else, in a defer region, it is
+    /// recorded and the next defer runs; else the frame ends failed.
+    pub(crate) fn raise(&mut self, thread: usize, failure: Failure) {
+        self.emit(
+            thread,
+            EventBody::Raised {
+                failure: failure.clone(),
+            },
+        );
+        let Some(frame) = self.top(thread) else {
+            return;
+        };
+        let pc = frame.pc;
+        let ending = frame.ending;
+        let caught = self.program.function(frame.function).and_then(|function| {
+            function
+                .list_try_regions
+                .iter()
+                .filter(|region| region.start <= pc && pc < region.end)
+                .find_map(|region| {
+                    region.list_clauses.iter().find(|clause| {
+                        clause.kinds.as_ref().is_none_or(|list_kinds| {
+                            list_kinds.iter().any(|kind| kind.catches(failure.kind))
+                        })
+                    })
+                })
+                .cloned()
+        });
+        if let Some(clause) = caught {
+            if let Some(dest) = clause.dest {
+                let value = Value::Failure {
+                    failure: Box::new(failure),
+                };
+                if let Some(frame) = self.top_mut(thread)
+                    && let Some(cell) = frame.memory.list_slots.get_mut(dest.0)
+                {
+                    *cell = Some(value);
+                }
+                self.log_slot(thread, dest, WrittenBy::Program);
+            }
+            self.emit(
+                thread,
+                EventBody::Caught {
+                    target: clause.target,
+                },
+            );
+            self.go_to(thread, clause.target);
+            return;
+        }
+        match ending {
+            Some(Ending {
+                stage: EndStage::InDefer { region },
+                ..
+            }) => {
+                let frame_id = self.top(thread).map_or(0, |frame| frame.id);
+                self.emit(
+                    thread,
+                    EventBody::DeferFailed {
+                        frame: frame_id,
+                        region,
+                        failure,
+                    },
+                );
+                if let Some(ending) = self.top_mut(thread).and_then(|frame| frame.ending.as_mut()) {
+                    ending.stage = EndStage::Defers;
+                }
+            }
+            Some(_) => {
+                self.emit(
+                    thread,
+                    EventBody::RuntimeError {
+                        message: failure.message,
+                    },
+                );
+            }
+            None => self.begin_ending(
+                thread,
+                FrameEnd {
+                    how: EndHow::Failed,
+                    result: None,
+                    failure: Some(failure),
+                },
+            ),
+        }
+    }
+
     fn begin_ending(&mut self, thread: usize, end: FrameEnd) {
-        let FrameEnd { how, error, result } = end;
+        let FrameEnd {
+            how,
+            result,
+            failure,
+        } = end;
+        let error = failure
+            .as_ref()
+            .map(|failure| failure.message.clone())
+            .unwrap_or_default();
         let Some(frame) = self.top_mut(thread) else {
             return;
         };
         frame.error = error.clone();
         frame.result = result.clone();
+        frame.failure = failure.clone();
         frame.ending = Some(Ending {
             how,
             stage: EndStage::Jobs,
@@ -688,6 +1189,7 @@ impl Machine {
                 how,
                 error,
                 result,
+                failure,
             },
         );
     }
@@ -732,8 +1234,12 @@ impl Machine {
             return;
         };
         for captured in &kept.list_values {
-            if let Some(slot) = frame.list_slots.get_mut(captured.slot.0) {
-                slot.clone_from(&captured.value);
+            let value = captured
+                .value
+                .as_ref()
+                .map(|constant| Typed::into_frame(&mut frame.memory, constant));
+            if let Some(slot) = frame.memory.list_slots.get_mut(captured.slot.0) {
+                *slot = value;
             }
         }
         let frame_id = frame.id;
@@ -767,9 +1273,12 @@ impl Machine {
         let Some(function) = self.program.function(entry.function) else {
             return;
         };
-        let mut list_slots: Vec<Option<Value>> = vec![None; function.slot_count];
-        for (slot, value) in list_slots.iter_mut().zip(&entry.list_args) {
-            *slot = Some(value.clone());
+        let mut memory = Memory::new(function.slot_count);
+        for (index, constant) in entry.list_args.iter().enumerate() {
+            let value = Typed::into_frame(&mut memory, constant);
+            if let Some(slot) = memory.list_slots.get_mut(index) {
+                *slot = Some(value);
+            }
         }
         let name = function.name.clone();
         let list_held = self.stack_rules(thread);
@@ -786,9 +1295,10 @@ impl Machine {
             id: self.state.frame_count,
             function: entry.function,
             pc: InstructionId(0),
-            list_slots,
+            memory,
             error: String::new(),
             result: None,
+            failure: None,
             list_defers: Vec::new(),
             list_jobs: Vec::new(),
             ending: None,
@@ -853,23 +1363,32 @@ impl Machine {
                 frame: frame.id,
                 error: frame.error.clone(),
                 result: frame.result.clone(),
+                failure: frame.failure.clone(),
             },
         );
         match frame.caller {
-            Caller::Call { dest } => {
-                if let Some(caller) = self.top_mut(thread) {
-                    caller.error.clone_from(&frame.error);
+            Caller::Call { dest } => match frame.failure {
+                Some(failure) => self.raise(thread, failure),
+                None => {
+                    if let Some(dest) = dest {
+                        let constant = frame.result.unwrap_or(Constant::None);
+                        let stored = self.evaluate(thread, |evaluator| {
+                            let value = evaluator.from_constant(&constant);
+                            evaluator.assign(&Target::Slot { slot: dest }, value)
+                        });
+                        if stored.is_ok() {
+                            self.log_slot(thread, dest, WrittenBy::Call);
+                        }
+                    }
+                    self.step_past(thread);
                 }
-                if let Some(dest) = dest {
-                    let value = frame.result.unwrap_or_else(|| Value::text(""));
-                    self.write_slot(thread, dest, value, WrittenBy::Call);
-                }
-            }
+            },
             Caller::Job { job } => {
                 if let Some(entry) = self.state.map_jobs.get_mut(&job) {
                     entry.status = JobStatus::Done;
                     entry.result.clone_from(&frame.result);
                     entry.error.clone_from(&frame.error);
+                    entry.failure.clone_from(&frame.failure);
                 }
                 self.emit(
                     thread,
@@ -877,34 +1396,19 @@ impl Machine {
                         job,
                         result: frame.result,
                         error: frame.error,
+                        failure: frame.failure,
                     },
                 );
             }
-            Caller::Start | Caller::Handler { .. } => {}
-        }
-    }
-
-    /// End the thread's innermost frame on an error; in a defer, go on to the next defer.
-    pub(crate) fn fault(&mut self, thread: usize, message: String) {
-        self.emit(
-            thread,
-            EventBody::RuntimeError {
-                message: message.clone(),
-            },
-        );
-        let Some(frame) = self.top_mut(thread) else {
-            return;
-        };
-        match frame.ending.as_mut() {
-            Some(ending) => ending.stage = EndStage::Defers,
-            None => self.begin_ending(
-                thread,
-                FrameEnd {
-                    how: EndHow::Errored,
-                    error: message,
-                    result: None,
-                },
-            ),
+            Caller::Start | Caller::Handler { .. } => {
+                if let Some(failure) = frame.failure {
+                    let error = failure.message;
+                    self.state.status = RunStatus::Failed {
+                        error: error.clone(),
+                    };
+                    self.emit(thread, EventBody::RunFailed { error });
+                }
+            }
         }
     }
 
@@ -982,15 +1486,34 @@ impl Machine {
         self.pause(thread, crate::debug::PauseReason::Fork);
     }
 
-    /// Write a slot of the thread's innermost frame, and the event that says so.
-    pub(crate) fn write_slot(&mut self, thread: usize, slot: Slot, value: Value, by: WrittenBy) {
+    /// Put a constant in a slot of the thread's innermost frame, and the event that says so.
+    pub(crate) fn write_slot(
+        &mut self,
+        thread: usize,
+        slot: Slot,
+        constant: &Constant,
+        by: WrittenBy,
+    ) {
         let Some(frame) = self.top_mut(thread) else {
             return;
         };
-        let Some(cell) = frame.list_slots.get_mut(slot.0) else {
+        let value = Typed::into_frame(&mut frame.memory, constant);
+        let Some(cell) = frame.memory.list_slots.get_mut(slot.0) else {
             return;
         };
-        *cell = Some(value.clone());
+        *cell = Some(value);
+        self.log_slot(thread, slot, by);
+    }
+
+    /// Write the event that a slot of the thread's innermost frame was written, with its value now.
+    pub(crate) fn log_slot(&mut self, thread: usize, slot: Slot, by: WrittenBy) {
+        let Some(frame) = self.top_mut(thread) else {
+            return;
+        };
+        let Some(Some(value)) = frame.memory.list_slots.get(slot.0).cloned() else {
+            return;
+        };
+        let value = Typed::constant_of(&mut frame.memory, &value);
         let frame_id = frame.id;
         let place = Place {
             function: frame.function,
@@ -1013,14 +1536,22 @@ impl Machine {
     fn keep_in_slot(&mut self, thread: usize, slot: Slot, value: Value) {
         if let Some(cell) = self
             .top_mut(thread)
-            .and_then(|frame| frame.list_slots.get_mut(slot.0))
+            .and_then(|frame| frame.memory.list_slots.get_mut(slot.0))
         {
             *cell = Some(value);
         }
     }
 
+    /// A slot's value in the thread's innermost frame.
     pub(crate) fn slot_value(&self, thread: usize, slot: Slot) -> Option<Value> {
-        self.top(thread)?.list_slots.get(slot.0)?.clone()
+        self.top(thread)?.memory.list_slots.get(slot.0)?.clone()
+    }
+
+    /// A value of the thread's innermost frame, copied out as a constant.
+    fn constant_in(&mut self, thread: usize, value: &Value) -> Constant {
+        self.top_mut(thread).map_or(Constant::None, |frame| {
+            Typed::constant_of(&mut frame.memory, value)
+        })
     }
 
     pub(crate) fn place_of(&self, thread: usize) -> Option<Place> {
@@ -1042,7 +1573,11 @@ impl Machine {
         }
     }
 
-    fn lost() -> String {
+    pub(crate) fn lost() -> String {
         "the frame running went missing".to_string()
+    }
+
+    fn lost_failure() -> Failure {
+        Failure::base(Machine::lost())
     }
 }

@@ -1,7 +1,11 @@
 use crate::debug::{Breakpoint, DebugCommand, PauseReason};
 use crate::state::{Caller, EndHow, GivenAnswer, PromptSource, RunOptions, SlotValue};
-use crate::value::Value;
-use runa_bin::{AskForm, Event as HandlerEvent, FunctionId, InstructionId, RegionId, Slot, Span};
+use crate::windows::Window;
+use runa_bin::{
+    AskForm, Constant, Event as HandlerEvent, FunctionId, InstructionId, RegionId, Slot, Span,
+    WindowQuery,
+};
+use runa_eval::Failure;
 use serde::{Deserialize, Serialize};
 
 /// One line of a run's event log: an input that moved the run, or an effect it had.
@@ -98,7 +102,7 @@ pub enum EventBody {
         /// The name the program reads it by, when it has one.
         name: Option<String>,
         /// The value written.
-        value: Value,
+        value: Constant,
         /// What wrote it.
         by: WrittenBy,
     },
@@ -109,18 +113,17 @@ pub enum EventBody {
         /// Where the run went on.
         target: InstructionId,
     },
-    /// A `for` loop began walking a list.
+    /// A `for` loop began walking a value.
     LoopStarted {
-        /// The list.
-        #[serde(rename = "items")]
-        list_items: Vec<String>,
+        /// What it walks, as it was when the walk began.
+        value: Constant,
     },
     /// A loop began a round, or found none left.
     LoopRound {
         /// The round begun, from 1; 0 when the loop is over.
         round: usize,
         /// A `for` loop's item for the round.
-        item: Option<String>,
+        item: Option<Constant>,
     },
     /// A frame was pushed.
     FramePushed {
@@ -134,7 +137,7 @@ pub enum EventBody {
         caller: Caller,
         /// The arguments in its first slots.
         #[serde(rename = "args")]
-        list_args: Vec<Value>,
+        list_args: Vec<Constant>,
         /// What set a handler off.
         subject: String,
     },
@@ -144,10 +147,13 @@ pub enum EventBody {
         frame: u64,
         /// Why.
         how: EndHow,
-        /// Its error: the reason for `fail`, the message for a runtime error, else empty.
+        /// Its error: the message of the failure it ends with, else empty.
         error: String,
         /// What it returned.
-        result: Option<Value>,
+        result: Option<Constant>,
+        /// The failure it ends with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
     },
     /// A frame was popped.
     FramePopped {
@@ -156,7 +162,10 @@ pub enum EventBody {
         /// Its error.
         error: String,
         /// What it returned.
-        result: Option<Value>,
+        result: Option<Constant>,
+        /// The failure it ended with, which its caller raises again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
     },
     /// A defer was kept.
     DeferKept {
@@ -227,16 +236,19 @@ pub enum EventBody {
         /// The job.
         job: String,
         /// What its task returned.
-        result: Option<Value>,
+        result: Option<Constant>,
         /// Why it failed; empty when it did not.
         error: String,
+        /// The failure it ended with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
     },
     /// A job that returned nothing took its subagent's last reply as its result.
     JobResult {
         /// The job.
         job: String,
         /// The reply.
-        result: Value,
+        result: Constant,
     },
     /// A thread began waiting for jobs.
     Waiting {
@@ -284,6 +296,44 @@ pub enum EventBody {
         prompt: String,
         /// Where it came from.
         by: PromptSource,
+    },
+    /// `print` wrote a line to the trace.
+    Printed {
+        /// The line.
+        text: String,
+    },
+    /// The window host found windows for a window query.
+    WindowsFound {
+        /// Which query.
+        query: WindowQuery,
+        /// The app asked about.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        /// The text the title was to contain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// The windows found, in the host's order.
+        #[serde(rename = "windows")]
+        list_windows: Vec<Window>,
+    },
+    /// A failure was raised at the instruction.
+    Raised {
+        /// The failure.
+        failure: Failure,
+    },
+    /// A try region of the frame caught the failure just raised.
+    Caught {
+        /// Where the run went on.
+        target: InstructionId,
+    },
+    /// A failure escaped a defer region; the frame's next defer runs.
+    DeferFailed {
+        /// The frame.
+        frame: u64,
+        /// The region.
+        region: RegionId,
+        /// The failure.
+        failure: Failure,
     },
 }
 
@@ -430,8 +480,8 @@ pub enum ForkChange {
     Variable {
         /// The variable.
         name: String,
-        /// The new value, as JSON.
-        value: serde_json::Value,
+        /// The new value, as a Python literal.
+        value: String,
         /// The job whose thread it is in; `None` for the session's own agent.
         job: Option<String>,
     },

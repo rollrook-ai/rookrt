@@ -3,11 +3,27 @@
 mod common;
 use common::*;
 use runa_rt_core::{
-    AnsweredBy, DataFlow, Env, EventBody, FlowError, ForkChange, ForkRequest, Input, Place, Point,
-    Replay, RunDiff, RunStatus, ScriptedShell, ToldKind, Value,
+    AnsweredBy, Constant, DataFlow, Env, EventBody, FlowError, ForkChange, ForkRequest, Input,
+    Place, Point, Replay, RunDiff, RunStatus, ScriptedShell, ToldKind,
 };
 
-const RELEASE: &str = "let repo = \"web\"\ntask release\n  let version = ask text \"Which version?\"\n  let tests = sh \"make test\"\n  if ask \"Do the tests pass?\"\n    do \"Tag {repo} {version}.\"\n  else\n    warn \"tests failed on {version}\"\n    do \"Fix the tests.\"\nstart release\n";
+const RELEASE: &str = "from runa import Ask, AskText, Do, Sh, Start, Warn
+
+repo = \"web\"
+
+
+def release():
+    version = AskText(\"Which version?\")
+    tests = Sh(\"make test\")
+    if Ask(\"Do the tests pass?\"):
+        Do(f\"Tag {repo} {version}.\")
+    else:
+        Warn(f\"tests failed on {version}\")
+        Do(\"Fix the tests.\")
+
+
+Start(release)
+";
 
 fn release() -> Driver {
     let shell = ScriptedShell::new().on("make test", true, "12 passed\n");
@@ -44,21 +60,24 @@ fn fork(run: &Driver, request: &ForkRequest) -> runa_rt_core::Forked {
 fn the_context_at_a_point_holds_variables_globals_steps_answers_and_commands() {
     let run = release();
     let flow = DataFlow::new(run.machine.program(), &run.list_log);
-    let sh = seq_of(&run, |body| matches!(body, EventBody::Sh { .. }));
-    let context = flow.context_at(Point::Seq { seq: sh }).unwrap();
+    let tests_written = seq_of(
+        &run,
+        |body| matches!(body, EventBody::SlotWritten { name: Some(name), .. } if name == "tests"),
+    );
+    let context = flow.context_at(Point::Seq { seq: tests_written }).unwrap();
     let frame = &context.list_threads[0].list_frames[0];
-    assert_eq!(frame.map_variables["version"], Value::text("2.4"));
+    assert_eq!(frame.map_variables["version"], Constant::str("2.4"));
     assert!(matches!(
         frame.map_variables["tests"],
-        Value::Command { ok: true, .. }
+        Constant::ShResult { ok: true, .. }
     ));
-    assert_eq!(context.map_globals["repo"], Value::text("web"));
+    assert_eq!(context.map_globals["repo"], Constant::str("web"));
     assert_eq!(context.list_told.len(), 1);
     assert_eq!(context.list_told[0].what, ToldKind::Question);
     assert_eq!(context.list_answers.len(), 1);
     assert_eq!(context.list_answers[0].answer.why, "because");
     assert_eq!(context.list_commands[0].result.out, "12 passed\n");
-    assert_eq!(context.line, Some(4));
+    assert_eq!(context.line, Some(line_with(RELEASE, "Sh(")));
     let end = flow.context_at(Point::End).unwrap();
     assert_eq!(end.list_told.len(), 3);
     assert!(end.list_told[2].text.contains("Tag web 2.4."));
@@ -74,7 +93,18 @@ fn the_context_at_a_point_holds_variables_globals_steps_answers_and_commands() {
 
 #[test]
 fn a_point_can_be_named_by_the_instruction_and_the_time_the_run_was_there() {
-    let mut run = Driver::new("task t\n  for x in [\"a\", \"b\"]\n    do \"{x}\"\nstart t\n");
+    let mut run = Driver::new(
+        "from runa import Do, Start
+
+
+def t():
+    for x in [\"a\", \"b\"]:
+        Do(f\"{x}\")
+
+
+Start(t)
+",
+    );
     run.stop();
     run.stop();
     run.stop();
@@ -95,7 +125,7 @@ fn a_point_can_be_named_by_the_instruction_and_the_time_the_run_was_there() {
     let first = flow.context_at(Point::Place { place, hit: 1 }).unwrap();
     assert_eq!(
         first.list_threads[0].list_frames[0].map_variables["x"],
-        Value::text("a")
+        Constant::str("a")
     );
     assert!(second.seq > first.seq);
     assert!(matches!(
@@ -191,7 +221,7 @@ fn a_fork_that_changes_a_variable_stops_just_after_the_point_and_goes_on_from_th
             at_seq: set_version,
             change: ForkChange::Variable {
                 name: "version".to_string(),
-                value: serde_json::json!("9.9"),
+                value: "\"9.9\"".to_string(),
                 job: None,
             },
         },
@@ -221,8 +251,8 @@ fn a_fork_that_changes_a_variable_stops_just_after_the_point_and_goes_on_from_th
         diff.list_variables
             .iter()
             .any(|variable| variable.name == "version"
-                && variable.a == Some(Value::text("2.4"))
-                && variable.b == Some(Value::text("9.9")))
+                && variable.a == Some(Constant::str("2.4"))
+                && variable.b == Some(Constant::str("9.9")))
     );
 }
 
@@ -275,7 +305,18 @@ fn a_fork_with_an_answer_must_be_made_at_an_answer() {
     assert_eq!(error, FlowError::NotAnAnswer { seq: 2 });
 }
 
-const ASKED_AT_A_STOP: &str = "task t\n  let ok = ask \"Ready to ship?\"\n  if ok\n    do \"Ship.\"\n  do \"Done.\"\n\nstart t\n";
+const ASKED_AT_A_STOP: &str = "from runa import Ask, Do, Start
+
+
+def t():
+    ok = Ask(\"Ready to ship?\")
+    if ok:
+        Do(\"Ship.\")
+    Do(\"Done.\")
+
+
+Start(t)
+";
 
 fn debugger_answer(run: &mut Driver, yes: bool) {
     run.command(runa_rt_core::DebugCommand::Answer {
