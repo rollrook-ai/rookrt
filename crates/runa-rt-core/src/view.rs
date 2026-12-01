@@ -101,7 +101,7 @@ pub struct FrameView {
 
 impl Machine {
     /// How many of the latest events an inspection shows.
-    pub const MACHINE_TRACE_SHOWN: usize = 40;
+    pub const MACHINE_TRACE_SHOWN: usize = 300;
 
     /// The run as the debugger shows it.
     ///

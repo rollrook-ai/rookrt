@@ -604,7 +604,7 @@ Start(t)
         RunError::NotDebugMode
     );
     assert_eq!(run.machine.inspect(&run.list_log).mode, Mode::Use);
-    assert!(run.machine.inspect(&run.list_log).list_trace.len() <= 40);
+    assert!(run.machine.inspect(&run.list_log).list_trace.len() <= Machine::MACHINE_TRACE_SHOWN);
 }
 
 #[test]
