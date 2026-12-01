@@ -62,7 +62,37 @@ impl<'a> ExpressionParser<'a> {
     ///
     /// What the text is not, or that it names something a literal cannot.
     pub fn parse_literal(text: &str) -> Result<Expr, String> {
-        ExpressionParser::parse(text, &|_| None)
+        let expr = ExpressionParser::parse(text, &|_| None)?;
+        if ExpressionParser::is_literal(&expr) {
+            Ok(expr)
+        } else {
+            Err("it computes; give the value itself".to_string())
+        }
+    }
+
+    /// Whether an expression is a literal: a constant, a signed number, or a list, tuple or dict of
+    /// literals.
+    fn is_literal(expr: &Expr) -> bool {
+        match expr {
+            Expr::Const { .. } => true,
+            Expr::Unary {
+                op: UnaryOp::Neg | UnaryOp::Pos,
+                operand,
+            } => matches!(
+                operand.as_ref(),
+                Expr::Const {
+                    value: Constant::Int { .. } | Constant::Float { .. }
+                }
+            ),
+            Expr::List { list_items } | Expr::Tuple { list_items } => {
+                list_items.iter().all(ExpressionParser::is_literal)
+            }
+            Expr::Dict { list_entries } => list_entries.iter().all(|entry| {
+                ExpressionParser::is_literal(&entry.key)
+                    && ExpressionParser::is_literal(&entry.value)
+            }),
+            _ => false,
+        }
     }
 
     fn tokens(text: &str) -> Result<Vec<Token>, String> {

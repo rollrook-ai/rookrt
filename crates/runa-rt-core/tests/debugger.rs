@@ -899,4 +899,24 @@ fn a_value_that_is_not_a_literal_is_refused_with_how_to_write_text() {
         Machine::parse_literal("[1,").unwrap_err().to_string(),
         "[1, is not a Python literal: the expression ends too soon"
     );
+    assert_eq!(
+        Machine::parse_literal("len('abc') * 2")
+            .unwrap_err()
+            .to_string(),
+        "len('abc') * 2 is not a Python literal: it computes; give the value itself"
+    );
+    assert_eq!(
+        Machine::parse_literal("[-1, (2.5, None), {'k': True}]").unwrap(),
+        Constant::List {
+            list_items: vec![
+                Constant::Int { value: -1 },
+                Constant::Tuple {
+                    list_items: vec![Constant::Float { value: 2.5 }, Constant::None],
+                },
+                Constant::Dict {
+                    list_entries: vec![(Constant::str("k"), Constant::Bool { value: true })],
+                },
+            ],
+        }
+    );
 }
