@@ -231,6 +231,7 @@ dependencies = [
 [[package]]
 name = "runa-bin"
 version = "0.3.0"
+source = "git+https://github.com/rollrook-ai/runa-cc.git?rev=9ac6cbf#9ac6cbf95530346d54e167ce78a014cc7cfd57dd"
 dependencies = [
  "serde",
  "serde_json",
@@ -240,6 +241,7 @@ dependencies = [
 [[package]]
 name = "runa-cc"
 version = "0.3.0"
+source = "git+https://github.com/rollrook-ai/runa-cc.git?rev=9ac6cbf#9ac6cbf95530346d54e167ce78a014cc7cfd57dd"
 dependencies = [
  "runa-bin",
  "runa-eval",
@@ -254,6 +256,7 @@ dependencies = [
 [[package]]
 name = "runa-eval"
 version = "0.3.0"
+source = "git+https://github.com/rollrook-ai/runa-cc.git?rev=9ac6cbf#9ac6cbf95530346d54e167ce78a014cc7cfd57dd"
 dependencies = [
  "runa-bin",
  "serde",
