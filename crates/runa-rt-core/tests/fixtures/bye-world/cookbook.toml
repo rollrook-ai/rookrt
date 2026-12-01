@@ -1,0 +1,5 @@
+[cookbook]
+name = "bye-world"
+version = "0.1.0"
+description = "Build bye-world, a timeline of the math problems frontier AI labs have helped close, each checked against its primary source."
+entry = "main.runa"

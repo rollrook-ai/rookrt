@@ -1,0 +1,76 @@
+# Checking every lead against its primary source, and naming what the AI actually did.
+
+from runa import Ask, AskList, AskText, Defer, Do, Failure, MaxRounds, Sh, Warn
+
+CANDIDATES = 32
+LIMIT = 24
+KINDS = ["solved", "improved bound", "competition", "formalized", "found in literature"]
+NEEDED = ["id", "date", "lab", "system", "problem", "field", "kind", "summary", "sources"]
+
+
+def verify_all(scope: str) -> list[str]:
+    started = Sh(f"""
+        test -f data/events.json || echo '[]' > data/events.json
+        cat > .bye-world/check.py <<'EOF'
+        import json, sys
+        events = json.load(open("data/events.json"))
+        need = {NEEDED!r}
+        kinds = {KINDS!r}
+        for event in events:
+            missing = [key for key in need if not event.get(key)]
+            if missing:
+                print(event.get("id", "an event"), "lacks", ", ".join(missing))
+                sys.exit(1)
+            if event["kind"] not in kinds:
+                print(event["id"], "has kind", repr(event["kind"]), "which is none of", ", ".join(kinds))
+                sys.exit(1)
+        dates = [event["date"] for event in events]
+        if dates != sorted(dates):
+            print("the events are not in date order")
+            sys.exit(1)
+        print(len(events), "events")
+        EOF
+        """)
+    if not started.ok:
+        raise Failure(f"could not start data/events.json: {started.out}")
+    lead_ids = AskList(f"Of the leads in data/leads.json within {scope}, pick the {CANDIDATES} that matter most, spread across the whole span and across the labs, and list their ids in date order.")
+    added = 0
+    for position, lead_id in enumerate(lead_ids):
+        if added >= LIMIT:
+            Warn(f"the timeline holds {LIMIT} events; {', '.join(lead_ids[position:])} were left out")
+            break
+        try:
+            verdict = verify(lead_id)
+        except Failure as failure:
+            Warn(f"could not verify {lead_id}: {failure}")
+            continue
+        if verdict == "dropped":
+            continue
+        Do(f"Add {lead_id} to data/events.json as a {verdict} event from what .bye-world/verified.md holds for it, keeping the array in date order.")
+        added += 1
+    for _ in range(3):
+        checked = Sh("python3 .bye-world/check.py")
+        if checked.ok:
+            break
+        Do(f"data/events.json does not hold: {checked.out}\nFix what it names.")
+    return AskList("List the id of every event now in data/events.json.")
+
+
+def verify(lead_id: str) -> str:
+    Defer(Do, f"Note under {lead_id} in .bye-world/verified.md whether it was kept or dropped, and the sources you opened.")
+    while MaxRounds(3) and Ask(f"Is the lead {lead_id} in data/leads.json still without a primary source you have opened yourself?"):
+        Do(f"Find and open the primary source for {lead_id}: the paper, the preprint, the lab's own post or the problem's own record.")
+    if Ask(f"Is {lead_id} still without a primary source, or does the source say something other than the lead claims?"):
+        Warn(f"dropped {lead_id}: no primary source backs it")
+        return "dropped"
+    kind = AskText(f"Which one kind fits what the AI did in {lead_id}: {', '.join(KINDS)}? Answer with the kind alone.").strip().lower()
+    notes: dict[str, str] = {
+        "found in literature": "which earlier work already held the answer, and who found that out",
+        "competition": "the score, the medal and whether it ran within the contest's rules and time",
+        "improved bound": "the bound before and after, in the source's own figures",
+    }
+    if kind in notes:
+        Do(f"Write down under {lead_id} in .bye-world/verified.md {notes[kind]}.")
+    if Ask(f"Did mathematicians dispute or qualify the claim in {lead_id} after it was announced?"):
+        Do(f"Write down under {lead_id} in .bye-world/verified.md what was disputed, with the source of the dispute.")
+    return kind

@@ -1,0 +1,45 @@
+# Making the page, trying it in a browser, and leaving one behind whatever happened.
+
+from typing import Literal
+from runa import Ask, Defer, Do, MaxRounds, Rule, Sh, Skill, Warn
+
+design = Skill("./skills/skills/skills/frontend-design")
+testing = Skill("./skills/skills/skills/webapp-testing")
+
+Rule("The page is one file, site/index.html, with its data, styles and scripts inline and nothing loaded from the network.")
+
+
+def build(scope: str) -> None:
+    Do(f"""
+        Read {design}, then write site/index.html: a timeline titled bye-world, one card per event in data/events.json,
+        each card a goodbye to a problem's "open": the date, the lab, the system, the problem, a label for its kind,
+        two or three sentences and links to its sources. Covering: {scope}
+        """)
+    Do("Add filters by lab and by kind, a short line on what the kinds mean, and a light and a dark theme that follow the system.")
+    Do("Make it read at a phone's width of 390 pixels: the cards in one column, no text cut off and no sideways scrolling.")
+
+
+def try_page() -> Literal["skipped", "tried"]:
+    if not Sh("python3 -c 'import playwright.sync_api'"):
+        return "skipped"
+    server = Sh("python3 -m http.server 0 --bind 127.0.0.1 --directory site > .bye-world/server.log 2>&1 & echo $! > .bye-world/server.pid; sleep 1; cat .bye-world/server.log")
+
+    @Defer
+    def stop_server():
+        stopped = Sh("kill $(cat .bye-world/server.pid)")
+        if not stopped.ok:
+            Warn(f"the page's server did not stop: {stopped.out}")
+
+    Do(f"""
+        Read {testing}, then write .bye-world/try.py and run it against the page this server serves: {server.out}
+        Open it light and dark at 1280 and at 390 pixels wide, save a screenshot of each in .bye-world/shots,
+        pick each filter once, and fail on a console error, cards out of date order or a page wider than the window.
+        """)
+    while MaxRounds(3) and Ask("Did the page fail any check, or does any screenshot look broken?"):
+        Do("Fix site/index.html for what failed, then run .bye-world/try.py again.")
+    return "tried"
+
+
+def keep_a_page() -> None:
+    if not Sh("test -s site/index.html"):
+        Do("Write a plain site/index.html titled bye-world from whatever data/events.json holds, and say on it that the run did not finish.")

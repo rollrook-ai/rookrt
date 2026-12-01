@@ -1,0 +1,42 @@
+# bye-world: a timeline of the math problems frontier AI labs have helped close, each card a goodbye to "open".
+
+from runa import AskText, Defer, Do, Fail, OnEdit, OnIdle, Rule, Start, Warn
+from research import gather
+from verify import verify_all
+from build import build, try_page, keep_a_page
+
+OWN_PATHS = ("research/", "data/", "site/", ".bye-world/", "report.md")
+
+Rule("Every claim on the page comes from a source you opened yourself: a paper, an arXiv preprint, the lab's own post or the problem's own record. A news story or a social media post is a lead, never a source.")
+Rule("Say what the AI did and no more: solved, improved a bound, solved competition problems, formalized a proof, or found an answer already in the literature. When the record is disputed, say so.")
+Rule(f"Write only {', '.join(OWN_PATHS)} in this project.")
+
+
+@OnEdit("**", when=not any(path in subject for path in OWN_PATHS))
+def stay_in_lane():
+    Do(f"You changed {subject}, which bye-world does not write. Put it back as it was.")
+
+
+@OnIdle
+def point_to_page():
+    Do("Tell the user, in two lines, that the timeline is at site/index.html and what report.md says was kept and dropped.")
+
+
+def main() -> None:
+    Defer(keep_a_page)
+
+    @Defer
+    def write_report():
+        Do(f"Write report.md: the scope, every event kept with its kind, every lead dropped and why, whether the page was tried in a browser, and, if the run failed, why: {error}")
+
+    scope = AskText(f"What should the timeline cover, from the user's words: {prompt}? Give the years, the labs and the fields in one line, or 'every lab, every field, from December 2023 to today' when the words name none.")
+    gather(scope)
+    kept = verify_all(scope)
+    if not kept:
+        Fail("no event survived verification")
+    build(scope)
+    if try_page() == "skipped":
+        Warn("the page was not tried in a browser: Playwright is not installed here")
+
+
+Start(main)

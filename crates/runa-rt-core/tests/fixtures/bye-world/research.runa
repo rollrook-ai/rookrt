@@ -1,0 +1,46 @@
+# Finding the leads: three researchers at once, one per group of labs, then one list without repeats.
+
+from runa import AskText, Async, Do, Fail, Rule, Sh, Wait, Warn
+
+Rule("A lead is one result on one problem: who, which system, which problem, when, and where it was announced.")
+
+LAB_GROUPS = {
+    "deepmind": "Google DeepMind (FunSearch, AlphaGeometry, AlphaProof, AlphaEvolve, Gemini Deep Think and others)",
+    "openai": "OpenAI (its reasoning models at competitions and on open problems, Erdős problems included)",
+    "others": "every other lab and group using frontier models: Meta, Harmonic, ByteDance Seed, Anthropic, xAI, Mistral, and mathematicians working with these models",
+}
+
+
+def gather(scope: str) -> None:
+    preparing = Sh("mkdir -p research data site .bye-world")
+    if not preparing.ok:
+        Fail(f"could not make the working folders: {preparing.out}")
+    jobs = {
+        group: Async(leads, labs, f"research/{group}.json", scope)
+        for group, labs in LAB_GROUPS.items()
+    }
+    Do("While the researchers search, write the plan for the page in .bye-world/plan.md: the sections, the filters (by lab, by kind) and how a card reads.")
+    Wait()
+    for group, job in jobs.items():
+        if job.error:
+            Warn(f"the {group} researcher failed: {job.error}")
+        elif "none found" in job.result:
+            Warn(f"a researcher found no leads: {job.result}")
+    files = ", ".join(f"research/{group}.json" for group in LAB_GROUPS)
+    Do(f"""
+        Merge {files} into data/leads.json.
+        Two leads about the same result on the same problem are one lead: keep every source either gave.
+        Give each lead an id of a few lowercase words joined by dashes, such as alphaproof-imo-2024, and sort by date.
+        """)
+
+
+def leads(labs: str, file: str, scope: str) -> str:
+    Do(f"""
+        Search the web for results that {labs} announced on mathematical problems, within: {scope}.
+        Look for open problems solved or advanced, bounds improved, olympiad results and formal proofs.
+        """)
+    Do(f"""
+        Write {file} as a JSON array, one object per lead: "date" (YYYY-MM), "lab", "system", "problem",
+        "field", "claim" (what was announced, in one sentence) and "leads" (the URLs where you saw it).
+        """)
+    return AskText(f"How many leads did you write to {file}, and which are the three most important? Say 'none found' if there were none.")
