@@ -36,6 +36,16 @@ LOADER.exec_module(rook_client)
 
 SESSION = "a07f54b5-e80e-467c-a551-073b8b330911"
 
+"""A stand-in for Antigravity's `agy`, first on PATH in every test, so no test runs the real one: it logs how it
+was called, and installs and uninstalls a plugin as agy does, under the fake home."""
+FAKE_AGY = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/agy-calls"
+case "$1 $2" in
+  "plugin install") mkdir -p "$HOME/.gemini/config/plugins/rook" && cp "$3"/*.json "$HOME/.gemini/config/plugins/rook/" ;;
+  "plugin uninstall") rm -rf "$HOME/.gemini/config/plugins/$3" ;;
+esac
+"""
+
 
 class RookHomeTest(unittest.TestCase):
     """A fake home for rook's configuration and state, outside tmux."""
@@ -55,6 +65,11 @@ class RookHomeTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("TMUX_PANE", None)
+        stubs = self.home / "stubs"
+        stubs.mkdir()
+        (stubs / "agy").write_text(FAKE_AGY)
+        (stubs / "agy").chmod(0o755)
+        os.environ["PATH"] = f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}"
         (self.home / "config" / "rook").mkdir(parents=True)
         (self.home / "config" / "rook" / "config.json").write_text(json.dumps({"name": "studio"}))
 
