@@ -93,6 +93,42 @@ impl<'a> EventMapper<'a> {
                 EventMapper::CATEGORY_STDOUT,
                 &format!("$ {command} (exit {})", result.code),
             ),
+            EventBody::RollRookCalled {
+                call,
+                map_args,
+                answer,
+                failure,
+            } => {
+                let shown_args = map_args
+                    .iter()
+                    .map(|(name, value)| {
+                        format!(
+                            "{name}={}",
+                            serde_json::to_string(value).unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                match (answer, failure) {
+                    (_, Some(failure)) => self.output(
+                        event,
+                        EventMapper::CATEGORY_STDERR,
+                        &format!("rollrook {}({shown_args}) failed: {failure}", call.as_str()),
+                    ),
+                    (answer, None) => self.output(
+                        event,
+                        EventMapper::CATEGORY_CONSOLE,
+                        &format!(
+                            "rollrook {}({shown_args}): {}",
+                            call.as_str(),
+                            answer
+                                .as_ref()
+                                .map(|answer| serde_json::to_string(answer).unwrap_or_default())
+                                .unwrap_or_default()
+                        ),
+                    ),
+                }
+            }
             EventBody::Warned { text } => self.output(
                 event,
                 EventMapper::CATEGORY_IMPORTANT,

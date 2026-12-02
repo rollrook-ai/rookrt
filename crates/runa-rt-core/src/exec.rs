@@ -1,5 +1,6 @@
 use crate::event::{EventBody, ToldKind, WrittenBy};
 use crate::machine::Machine;
+use crate::rollrook::{RollRookClient, RollRookRequest, RollRookSender};
 use crate::shell::Shell;
 use crate::state::{
     AnswerValue, Caller, EndHow, EndStage, Ending, Frame, FrameEnd, FrameEntry, GivenAnswer, Job,
@@ -9,9 +10,10 @@ use crate::typed::Typed;
 use crate::windows::Window;
 use runa_bin::{
     AskForm, Constant, Event as HandlerEvent, Expr, FunctionId, FunctionKind, InstructionId, Op,
-    Slot, Target, WindowQuery,
+    RollRookCall, Slot, Target, WindowQuery,
 };
 use runa_eval::{Failure, Frame as Memory, Value};
+use std::collections::BTreeMap;
 
 /// What running one instruction leaves the run to do next.
 pub(crate) enum Flow {
@@ -456,6 +458,51 @@ impl Machine {
                 self.step_past(thread);
                 Ok(Flow::Next)
             }
+            Op::RollRook {
+                call,
+                list_args,
+                dest,
+            } => {
+                let mut map_args = BTreeMap::new();
+                for ((name, _), arg) in call.params().into_iter().zip(list_args) {
+                    let constant = if matches!(name, "title" | "body" | "question") {
+                        Constant::str(self.show(thread, arg)?)
+                    } else {
+                        self.evaluate(thread, |evaluator| {
+                            let value = evaluator.eval(arg)?;
+                            Ok(evaluator.to_constant(&value))
+                        })?
+                    };
+                    map_args.insert(name.to_string(), constant);
+                }
+                let request = Machine::rollrook_request(*call, &map_args)?;
+                let sender = RollRookSender {
+                    run_id: self.state.run_id.clone(),
+                    cookbook: self.state.cookbook.clone(),
+                    line: (line > 0).then_some(line),
+                };
+                let answered = match shell.rollrook_host() {
+                    Some(host) => host.call(&sender, &request),
+                    None => Err(RollRookClient::ROLLROOK_NO_HOST.to_string()),
+                };
+                self.emit(
+                    thread,
+                    EventBody::RollRookCalled {
+                        call: *call,
+                        map_args,
+                        answer: answered.as_ref().ok().cloned(),
+                        failure: answered.as_ref().err().cloned(),
+                    },
+                );
+                let answer = answered.map_err(Failure::base)?;
+                if let Some(dest) = dest {
+                    let value =
+                        self.evaluate(thread, |evaluator| Ok(evaluator.from_constant(&answer)))?;
+                    self.store(thread, &Target::Slot { slot: *dest }, value)?;
+                }
+                self.step_past(thread);
+                Ok(Flow::Next)
+            }
             Op::Assign { target, value } => {
                 let value = self.evaluate(thread, |evaluator| evaluator.eval(value))?;
                 self.store(thread, target, value)?;
@@ -859,6 +906,110 @@ impl Machine {
             list_among,
             list_windows,
             rejected: None,
+        })
+    }
+
+    /// The request a call of `rollrook` makes of its arguments, by parameter, each checked against
+    /// the parameter's type and range.
+    ///
+    /// # Errors
+    ///
+    /// `TypeError` for an argument of the wrong type, `ValueError` for one out of range.
+    fn rollrook_request(
+        call: RollRookCall,
+        map_args: &BTreeMap<String, Constant>,
+    ) -> Result<RollRookRequest, Failure> {
+        let text = |name: &str| match map_args.get(name) {
+            Some(Constant::Str { value }) => Ok(value.clone()),
+            _ => Err(Failure::type_error(format!(
+                "{}'s {name} is a str",
+                call.as_str()
+            ))),
+        };
+        let integer = |name: &str, low: i64, high: i64| match map_args.get(name) {
+            Some(Constant::Int { value }) if (low..=high).contains(value) => Ok(*value),
+            Some(Constant::Int { value }) => Err(Failure::value_error(format!(
+                "{}'s {name} is from {low} to {high}, not {value}",
+                call.as_str()
+            ))),
+            _ => Err(Failure::type_error(format!(
+                "{}'s {name} is an int",
+                call.as_str()
+            ))),
+        };
+        Ok(match call {
+            RollRookCall::Notify => {
+                let level = text("level")?;
+                if !RollRookCall::ROLLROOK_NOTIFY_LEVELS.contains(&level.as_str()) {
+                    return Err(Failure::value_error(format!(
+                        "Notify's level is info, warning or error, not {level:?}"
+                    )));
+                }
+                RollRookRequest::Notify {
+                    title: text("title")?,
+                    body: text("body")?,
+                    level,
+                }
+            }
+            RollRookCall::AskUser => {
+                let list_choices = match map_args.get("choices") {
+                    None | Some(Constant::None) => None,
+                    Some(Constant::List { list_items } | Constant::Tuple { list_items }) => {
+                        let mut list_choices = Vec::new();
+                        for item in list_items {
+                            let Constant::Str { value } = item else {
+                                return Err(Failure::type_error(
+                                    "AskUser's choices are each a str",
+                                ));
+                            };
+                            list_choices.push(value.clone());
+                        }
+                        if list_choices.is_empty() {
+                            return Err(Failure::value_error(
+                                "AskUser's choices are None or at least one",
+                            ));
+                        }
+                        Some(list_choices)
+                    }
+                    Some(_) => {
+                        return Err(Failure::type_error(
+                            "AskUser's choices are a list of str, or None",
+                        ));
+                    }
+                };
+                RollRookRequest::AskUser {
+                    question: text("question")?,
+                    list_choices,
+                }
+            }
+            RollRookCall::ListEvents => RollRookRequest::ListEvents {
+                days: integer("days", 1, RollRookRequest::ROLLROOK_EVENT_DAYS_MAX)?,
+            },
+            RollRookCall::ListMail => RollRookRequest::ListMail {
+                query: match map_args.get("query") {
+                    None | Some(Constant::None) => None,
+                    Some(Constant::Str { value }) => Some(value.clone()),
+                    Some(_) => {
+                        return Err(Failure::type_error("ListMail's query is a str, or None"));
+                    }
+                },
+                limit: integer("limit", 1, RollRookRequest::ROLLROOK_MAIL_LIMIT_MAX)?,
+                is_unread_only: match map_args.get("unread") {
+                    Some(Constant::Bool { value }) => *value,
+                    _ => return Err(Failure::type_error("ListMail's unread is a bool")),
+                },
+            },
+            RollRookCall::ReadMail => RollRookRequest::ReadMail {
+                id: match map_args.get("id") {
+                    Some(Constant::Int { value }) => *value,
+                    Some(Constant::Str { value }) => value.trim().parse().map_err(|_| {
+                        Failure::value_error(format!(
+                            "ReadMail's id is a message's id, not {value:?}"
+                        ))
+                    })?,
+                    _ => return Err(Failure::type_error("ReadMail's id is a str")),
+                },
+            },
         })
     }
 

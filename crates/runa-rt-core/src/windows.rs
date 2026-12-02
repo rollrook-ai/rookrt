@@ -1,8 +1,6 @@
 use runa_eval::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::time::Duration;
 
 /// A window a program selected: the window host's id for it, its app and its title when it was
 /// selected. A `Window` value of the program, as the run keeps it outside a frame.
@@ -156,102 +154,11 @@ impl WindowHost for RecordedWindows {
     }
 
     fn front_window(&mut self, _app: &str, _title: Option<&str>) -> Result<Option<Window>, String> {
-        self.next().map(|list_windows| list_windows.into_iter().next())
-    }
-
-    fn stage_windows(&mut self) -> Result<Vec<Window>, String> {
         self.next()
-    }
-}
-
-/// RollRook's window host on this Mac, asked over RollRook's control socket, one connection a
-/// query, each held to [`RollRookWindows::WINDOWS_TIMEOUT`]. Found where the socket is; a query
-/// while RollRook is not running finds no host.
-#[derive(Debug, Clone)]
-pub struct RollRookWindows {
-    socket: PathBuf,
-}
-
-impl RollRookWindows {
-    /// The variable naming another socket to ask, for tests.
-    pub const WINDOWS_SOCKET_ENV: &'static str = "RUNA_RT_WINDOW_SOCKET";
-    /// Where RollRook listens, under the user's home.
-    pub const WINDOWS_SOCKET_PATH: &'static str = "Library/Application Support/RollRook/control.sock";
-    /// The longest a query waits for RollRook's answer.
-    pub const WINDOWS_TIMEOUT: Duration = Duration::from_secs(5);
-
-    /// RollRook's host listening on a socket.
-    pub fn at(socket: PathBuf) -> RollRookWindows {
-        RollRookWindows { socket }
-    }
-
-    /// RollRook's host, where its socket is: the one the variable names, else RollRook's own.
-    pub fn find() -> Option<RollRookWindows> {
-        let socket = match std::env::var_os(RollRookWindows::WINDOWS_SOCKET_ENV) {
-            Some(path) => PathBuf::from(path),
-            None => PathBuf::from(std::env::var_os("HOME")?).join(RollRookWindows::WINDOWS_SOCKET_PATH),
-        };
-        socket.exists().then_some(RollRookWindows { socket })
-    }
-
-    /// Ask RollRook one query, as its `ControlRequest.windows` is written, and read the windows it
-    /// found.
-    #[cfg(unix)]
-    fn ask(&self, query: serde_json::Value) -> Result<Vec<Window>, String> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixStream;
-        let mut stream =
-            UnixStream::connect(&self.socket).map_err(|_| Window::WINDOW_NO_HOST.to_string())?;
-        stream
-            .set_read_timeout(Some(RollRookWindows::WINDOWS_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(RollRookWindows::WINDOWS_TIMEOUT)))
-            .map_err(|error| format!("the window host: {error}"))?;
-        let request = serde_json::json!({ "windows": { "query": query } });
-        writeln!(stream, "{request}").map_err(|error| format!("the window host: {error}"))?;
-        let mut line = String::new();
-        BufReader::new(&stream)
-            .read_line(&mut line)
-            .map_err(|error| format!("the window host did not answer: {error}"))?;
-        RollRookWindows::read_answer(&line)
-    }
-
-    #[cfg(not(unix))]
-    fn ask(&self, _query: serde_json::Value) -> Result<Vec<Window>, String> {
-        Err(Window::WINDOW_NO_HOST.to_string())
-    }
-
-    /// The windows in RollRook's answer, or why it found none.
-    pub fn read_answer(line: &str) -> Result<Vec<Window>, String> {
-        let answer: serde_json::Value = serde_json::from_str(line.trim())
-            .map_err(|error| format!("the window host answered what is not JSON: {error}"))?;
-        if let Some(message) = answer["failure"]["message"].as_str() {
-            return Err(message.to_string());
-        }
-        let list_windows = answer["windows"]["listWindows"]
-            .as_array()
-            .ok_or_else(|| "the window host answered no windows".to_string())?;
-        Ok(list_windows
-            .iter()
-            .map(|window| Window {
-                id: window["id"].as_str().unwrap_or_default().to_string(),
-                app: window["app"].as_str().unwrap_or_default().to_string(),
-                title: window["title"].as_str().unwrap_or_default().to_string(),
-            })
-            .collect())
-    }
-}
-
-impl WindowHost for RollRookWindows {
-    fn app_windows(&mut self, app: &str) -> Result<Vec<Window>, String> {
-        self.ask(serde_json::json!({ "app": { "name": app } }))
-    }
-
-    fn front_window(&mut self, app: &str, title: Option<&str>) -> Result<Option<Window>, String> {
-        self.ask(serde_json::json!({ "front": { "app": app, "title": title } }))
             .map(|list_windows| list_windows.into_iter().next())
     }
 
     fn stage_windows(&mut self) -> Result<Vec<Window>, String> {
-        self.ask(serde_json::json!({ "stage": {} }))
+        self.next()
     }
 }

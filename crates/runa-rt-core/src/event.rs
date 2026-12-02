@@ -2,11 +2,12 @@ use crate::debug::{Breakpoint, DebugCommand, PauseReason};
 use crate::state::{Caller, EndHow, GivenAnswer, PromptSource, RunOptions, SlotValue};
 use crate::windows::Window;
 use runa_bin::{
-    AskForm, Constant, Event as HandlerEvent, FunctionId, InstructionId, RegionId, Slot, Span,
-    WindowQuery,
+    AskForm, Constant, Event as HandlerEvent, FunctionId, InstructionId, RegionId, RollRookCall,
+    Slot, Span, WindowQuery,
 };
 use runa_eval::Failure;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// One line of a run's event log: an input that moved the run, or an effect it had.
 ///
@@ -321,6 +322,22 @@ pub enum EventBody {
         /// The windows found, in the host's order.
         #[serde(rename = "windows")]
         list_windows: Vec<Window>,
+    },
+    /// RollRook answered a call of `rollrook`, or the call failed: where RollRook is not, when it
+    /// could not do it, or when the user declined to answer.
+    #[serde(rename = "rollrook_called")]
+    RollRookCalled {
+        /// The function called.
+        call: RollRookCall,
+        /// Its arguments, by parameter, as the call read them.
+        #[serde(rename = "args")]
+        map_args: BTreeMap<String, Constant>,
+        /// What it gave the program; left out when it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<Constant>,
+        /// Why it failed, the message of the failure raised; left out when it gave an answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
     },
     /// A failure was raised at the instruction.
     Raised {

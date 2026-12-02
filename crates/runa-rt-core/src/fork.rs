@@ -4,8 +4,9 @@ use crate::event::{Event, EventBody, ForkChange, ForkOrigin, Input, ShResult};
 use crate::machine::{Env, Machine, Reply};
 use crate::replay::ReplayError;
 use crate::shell::RecordedShell;
-use crate::windows::Window;
 use crate::state::{AnswerValue, AnsweredBy, GivenAnswer, Pending, RunStatus};
+use crate::windows::Window;
+use runa_bin::Constant;
 
 /// A fork to make of a run: where, what it changes, and what the new run is called.
 #[derive(Debug, Clone, PartialEq)]
@@ -157,7 +158,22 @@ impl DataFlow<'_> {
                 _ => None,
             })
             .collect();
-        let mut shell = RecordedShell::with_windows(list_results, list_found);
+        let list_answers: Vec<Result<Constant, String>> = self
+            .list_events
+            .iter()
+            .filter(|event| event.seq <= cut)
+            .filter_map(|event| match &event.body {
+                EventBody::RollRookCalled {
+                    answer, failure, ..
+                } => Some(match failure {
+                    Some(failure) => Err(failure.clone()),
+                    None => Ok(answer.clone().unwrap_or(Constant::None)),
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut shell =
+            RecordedShell::with_windows(list_results, list_found).with_answers(list_answers);
         for event in self.list_events.iter().filter(|event| event.seq <= cut) {
             let Some(input) = event.input() else {
                 continue;
