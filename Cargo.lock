@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "runa-rt"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "clap",
  "runa-bin",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "runa-rt-core"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "runa-bin",
  "runa-cc",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "runa-rt-debug"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "runa-bin",
  "runa-cc",
