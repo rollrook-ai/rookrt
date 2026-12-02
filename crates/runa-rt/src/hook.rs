@@ -37,6 +37,8 @@ impl Hook {
     /// What the agent woke by rook is told when nothing of its run is for it by then.
     pub const HOOK_WAKE_NOTHING: &'static str =
         "[rook] Nothing of the cookbook is for you now. End your turn.";
+    /// The payload field a host that names the session itself gives the harness's own id for it in.
+    pub const HOOK_HARNESS_SESSION: &'static str = "harness_session_id";
     /// How much of a subagent's transcript is read for the job its prompt names.
     pub const HOOK_TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
     /// How much of the end of an Antigravity transcript is read for its last steps.
@@ -145,6 +147,9 @@ impl Hook {
             }
             return Ok(self.woken(Reply::default()));
         };
+        if let Some(other) = self.other_agent(app, &run_id)? {
+            return other.handle(app);
+        }
         app.note_pane(&session_id);
         let mut run = app.store().open(&run_id)?;
         self.note_agent(app, &run_id);
@@ -166,6 +171,63 @@ impl Hook {
             return Ok(self.woken(reply));
         }
         Ok(self.output(&reply))
+    }
+
+    /// The hook as another agent's than the session's own, when the host that runs the hooks names
+    /// the session itself and puts the harness's own id for it in `harness_session_id`, as RollRook
+    /// does for Raven's conversations: one session of the host's may then hold several of the
+    /// harness's, as an Antigravity subagent's conversation fires its hooks under its own id. The
+    /// first harness session a run's hooks carry is its agent's, noted in the run's `agent.json`
+    /// (`harness_session`) and attached to the run, so the harness's own id finds the run too; a
+    /// later one is the agent's when its hook carries the user's words (`prompt`), as a new
+    /// conversation the host starts for the session does, and is noted and attached in its place,
+    /// the one before let go of. Any other is
+    /// handed back with the harness's own id as its session, for runa-rt to take as the harness
+    /// gave it: a subagent's, or nothing to the run.
+    ///
+    /// # Errors
+    ///
+    /// A [`CliError`] when the harness session cannot be attached to the run.
+    fn other_agent(&self, app: &App, run_id: &str) -> Result<Option<Hook>, CliError> {
+        let harness_session = Hook::text(&self.payload, Hook::HOOK_HARNESS_SESSION);
+        if harness_session.is_empty() || harness_session == Hook::text(&self.payload, "session_id")
+        {
+            return Ok(None);
+        }
+        let noted = app
+            .store()
+            .agent_record(run_id)
+            .and_then(|record| record.harness_session);
+        if noted.as_deref() == Some(harness_session.as_str()) {
+            return Ok(None);
+        }
+        let has_words = !Hook::text(&self.payload, "prompt").trim().is_empty();
+        if noted.is_none() || has_words {
+            if let Some(noted) = &noted {
+                app.store().detach(noted, run_id)?;
+            }
+            app.store().attach(&harness_session, run_id)?;
+            let record = AgentRecord {
+                harness_session: Some(harness_session),
+                ..AgentRecord::default()
+            };
+            if let Err(error) = app.store().keep_agent_record(run_id, &record) {
+                app.log(&format!(
+                    "could not keep the agent record of run {run_id}: {error}"
+                ));
+            }
+            return Ok(None);
+        }
+        let Json::Object(mut map_payload) = self.payload.clone() else {
+            return Ok(None);
+        };
+        map_payload.remove(Hook::HOOK_HARNESS_SESSION);
+        map_payload.insert("session_id".to_string(), json!(harness_session));
+        Ok(Some(Hook {
+            harness: self.harness,
+            event: self.event.clone(),
+            payload: Json::Object(map_payload),
+        }))
     }
 
     /// Whether this is the prompt rook-link types to wake an idle agent for its run's time.

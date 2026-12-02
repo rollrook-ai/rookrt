@@ -38,6 +38,10 @@ pub struct AgentRecord {
     /// Each subagent's transcript, by its agent id.
     #[serde(rename = "subagents", default)]
     pub map_subagents: BTreeMap<String, String>,
+    /// The harness's own id for the session's agent, when the host that runs the hooks names the
+    /// session otherwise (`harness_session_id` in a hook's payload).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_session: Option<String>,
 }
 
 /// What to read of the agent's context: at a point, for the session's agent or a job's subagent,
@@ -135,6 +139,7 @@ impl AgentRecord {
         take(&mut self.transcript, &newer.transcript);
         take(&mut self.cwd, &newer.cwd);
         take(&mut self.config_dir, &newer.config_dir);
+        take(&mut self.harness_session, &newer.harness_session);
         for (agent_id, transcript) in &newer.map_subagents {
             if !agent_id.is_empty() && !transcript.is_empty() {
                 self.map_subagents

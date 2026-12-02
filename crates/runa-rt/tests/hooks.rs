@@ -775,6 +775,147 @@ fn agy_transcript(rt: &Rt, name: &str, list_steps: &[serde_json::Value]) -> std:
     path
 }
 
+/// A hook through a host that names the session itself, as RollRook does for Raven: the payload's
+/// session is the host's, and the harness's own id for it goes in `harness_session_id`.
+fn hosted_hook(
+    rt: &Rt,
+    harness: &str,
+    host_session: &str,
+    harness_session: &str,
+    payload: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut payload = payload;
+    payload["session_id"] = json!(host_session);
+    payload["harness_session_id"] = json!(harness_session);
+    payload["cwd"] = json!(rt.project.path.to_string_lossy());
+    if harness == "agy" {
+        payload["conversationId"] = json!(harness_session);
+    }
+    let event = payload
+        .get("hook_event_name")
+        .or_else(|| payload.get("hookEventName"))
+        .and_then(|event| event.as_str())
+        .unwrap()
+        .to_string();
+    let ran = rt.run(&["hook", harness, &event], &payload.to_string());
+    assert!(ran.is_ok, "the hook failed: {}", ran.stderr);
+    if ran.stdout.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_str(&ran.stdout).unwrap())
+    }
+}
+
+#[test]
+fn an_agy_subagent_of_a_session_the_host_names_runs_its_job() {
+    let rt = Rt::new("hosted-agy");
+    let host = "raven-c1";
+    let parent = "5fb8232b-1c06-4686-916e-5e0cb8f8a612";
+    let subagent = "67537f5e-2e4e-4468-b150-f1035a115d36";
+    let run = rt.start(SHIP, host, &[]);
+    let start = json!({"hookEventName": "SessionStart", "lastUserInput": "go"});
+    hosted_hook(&rt, "agy", host, parent, start);
+    let stop = || {
+        hosted_hook(
+            &rt,
+            "agy",
+            host,
+            parent,
+            json!({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}),
+        )
+        .map(|output| output["reason"].as_str().unwrap().to_string())
+    };
+    assert_has(&stop(), "the invoke_subagent tool");
+    let message = format!(
+        "[Message] timestamp=2026-12-02T05:48:56Z sender={parent} priority=MESSAGE_PRIORITY_HIGH \
+         content=[rook job j1 of cookbook pb] You carry out task ship.check"
+    );
+    let transcript = agy_transcript(
+        &rt,
+        "sub.jsonl",
+        &[
+            json!({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": message}),
+            json!({"type": "PLANNER_RESPONSE", "content": "ready"}),
+        ],
+    );
+    let sub = |event: &str| {
+        hosted_hook(
+            &rt,
+            "agy",
+            host,
+            subagent,
+            json!({"hookEventName": event, "lastUserInput": "", "invocationNum": 0,
+                   "transcriptPath": transcript.to_string_lossy()}),
+        )
+    };
+    assert_eq!(sub("SessionStart"), None);
+    assert_eq!(sub("PreInvocation"), None);
+    let output = sub("Stop").unwrap();
+    assert_eq!(output["decision"], "continue");
+    assert_has(
+        &output["reason"].as_str().map(str::to_string),
+        "Is the build clean?",
+    );
+    assert_has(&stop(), "Write the changelog.");
+    assert_has(&stop(), "Wait for the subagents running ship.check");
+    rt.ok(&[
+        "answer",
+        "--session",
+        host,
+        "--job",
+        "j1",
+        "no",
+        "--why",
+        "warnings",
+    ]);
+    assert_eq!(sub("Stop"), None);
+    assert_has(&stop(), "Check said: all pass []");
+    let kept: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(rt.state.path.join("runs").join(&run).join("agent.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kept["harness_session"], parent);
+    assert_eq!(
+        kept["subagents"][subagent],
+        json!(transcript.to_string_lossy())
+    );
+}
+
+#[test]
+fn a_new_conversation_the_host_gives_its_session_takes_over_with_the_users_words() {
+    let rt = Rt::new("hosted-codex");
+    let host = "raven-c2";
+    rt.start(SHIP, host, &[]);
+    hosted_hook(
+        &rt,
+        "codex",
+        host,
+        "thread-1",
+        json!({"hook_event_name": "SessionStart"}),
+    );
+    let stop = |thread: &str| {
+        hosted_hook(
+            &rt,
+            "codex",
+            host,
+            thread,
+            json!({"hook_event_name": "Stop"}),
+        )
+        .map(|output| output["reason"].as_str().unwrap().to_string())
+    };
+    assert_has(&stop("thread-1"), "the spawn_agent tool");
+    assert_eq!(stop("thread-2"), None);
+    hosted_hook(
+        &rt,
+        "codex",
+        host,
+        "thread-2",
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": "go on"}),
+    );
+    assert_has(&stop("thread-2"), "Write the changelog.");
+    assert_eq!(stop("thread-1"), None);
+}
+
 #[test]
 fn an_agy_subagent_runs_its_job_through_its_own_conversations_hooks() {
     let rt = Rt::new("agy-subagent");

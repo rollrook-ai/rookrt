@@ -302,6 +302,24 @@ impl RunStore {
         RunStore::write_atomically(&path, format!("{run_id}\n").as_bytes())
     }
 
+    /// Let a session go of the run it drives, when it drives that run; a session that drives none,
+    /// or another, is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] when the session's file cannot be read or removed.
+    pub fn detach(&self, session_id: &str, run_id: &str) -> Result<(), StoreError> {
+        if self.run_of_session(session_id)?.as_deref() != Some(run_id) {
+            return Ok(());
+        }
+        let path = self.session_path(session_id);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(StoreError::Io { path, source }),
+        }
+    }
+
     /// The ids of every kept run.
     ///
     /// # Errors
