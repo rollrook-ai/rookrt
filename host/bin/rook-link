@@ -1131,10 +1131,13 @@ class DeliveryDesk:
 
     DESK_READY_STATES = frozenset({"idle", "done", "error", "rate_limited"})
     DESK_APPROVAL_STATE = "needs_approval"
-    """The keys that answer Claude Code's approval prompt: its first choice is always to allow this once, and
-    Escape declines; no other is pressed, as the prompt's other choices vary."""
-    DESK_APPROVAL_KEYS = {"once": "1", "deny": "Escape"}
-    DESK_APPROVAL_HARNESSES = frozenset({"claude"})
+    """The keys that answer each harness's approval prompt: Claude Code's first choice is always to allow
+    this once, codex's `y` is "Yes, proceed", and Escape declines on both; no other is pressed, as the
+    prompts' other choices vary."""
+    DESK_APPROVAL_KEYS = {
+        "claude": {"once": "1", "deny": "Escape"},
+        "codex": {"once": "y", "deny": "Escape"},
+    }
     """What a session whose state went unrecorded counts as while its pane still runs it."""
     DESK_UNKNOWN_STATE = "idle"
     """The rook Raven's messages come from: RollRook's own, and `rookery` from before the app was renamed."""
@@ -1500,12 +1503,13 @@ class DeliveryDesk:
 
     def _approve(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> None:
         choice = str((map_record["delivery"].get("options") or {}).get("choice") or "")
-        key = self.DESK_APPROVAL_KEYS.get(choice)
+        map_keys = self.DESK_APPROVAL_KEYS.get(agent_pane.harness)
+        if map_keys is None:
+            self._finish(map_record, "failed", f"approvals are answered for Claude Code and codex only, not {agent_pane.harness}")
+            return
+        key = map_keys.get(choice)
         if key is None:
             self._finish(map_record, "failed", f"no such answer to an approval: {choice!r}")
-            return
-        if agent_pane.harness not in self.DESK_APPROVAL_HARNESSES:
-            self._finish(map_record, "failed", f"approvals are answered for Claude Code only, not {agent_pane.harness}")
             return
         state = rook_client.AgentStateMemo.current(agent_pane.session_id)
         if state != self.DESK_APPROVAL_STATE:

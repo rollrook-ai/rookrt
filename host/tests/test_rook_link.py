@@ -382,14 +382,24 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertEqual(self.typer.list_pressed, ["1", "Escape"])
         self.assertEqual(self.outcome("d-22")["status"], "delivered")
 
-    def test_an_approval_is_not_guessed_for_another_harness(self) -> None:
+    def test_a_codex_approval_is_answered_with_codexs_own_keys(self) -> None:
         with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
             rook_client.AgentPane.record(SESSION, "codex")
         rook_client.AgentStateMemo.is_new(SESSION, "needs_approval")
         self.desk.accept(self.delivery("d-1", "", kind="approve", options={"choice": "once"}))
+        self.desk.accept(self.delivery("d-2", "", kind="approve", options={"choice": "deny"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["y", "Escape"])
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+
+    def test_an_approval_is_not_guessed_for_another_harness(self) -> None:
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "gemini")
+        rook_client.AgentStateMemo.is_new(SESSION, "needs_approval")
+        self.desk.accept(self.delivery("d-1", "", kind="approve", options={"choice": "once"}))
         self.desk.process(accepts_prompts=True)
         self.assertEqual(self.typer.list_pressed, [])
-        self.assertIn("Claude Code only", self.outcome("d-1")["reason"])
+        self.assertIn("Claude Code and codex only", self.outcome("d-1")["reason"])
 
     def test_a_new_session_opens_a_window_running_its_harness_with_the_prompt(self) -> None:
         directory = tempfile.mkdtemp()
