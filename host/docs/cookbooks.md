@@ -99,3 +99,32 @@ switching back to a cookbook you have used before costs no network at all.
 ## Private repositories
 
 A skill in a private repository installs like any other once the user registers a token for the repository's host in RollRook (Settings, Roost, Git Credentials), which keeps it on roost (../../server/API.md#git-credentials). Before fetching a skill from a repository reached over `https`, `rook-cookbook` asks roost for the token of its host and hands it to git through its environment and a helper on git's command line, for those fetches alone: it is never written to disk here and never shows in a process listing. A repository reached over ssh uses the machine's own keys.
+
+## Fetching without anyone at the keyboard
+
+A cookbook is often installed where no one can answer a prompt: by rook-link before a new session's agent starts, or into a running agent's project. Every git command `rook-cookbook` runs to fetch a skill therefore asks nothing of anyone: `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS` and `SSH_ASKPASS` empty, `GCM_INTERACTIVE=never` for Git Credential Manager, ssh in batch mode with a 15-second connect timeout (`-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new`, added to any `GIT_SSH_COMMAND` already set, so a host never seen before is trusted as typing yes would, and a changed host key fails), standard input from `/dev/null`, and each fetch bounded to two minutes (`timeout`, else `perl`'s alarm). The whole install gives up after ten minutes. A machine with no credentials for a private repository fails at once instead of waiting for a username that never comes.
+
+Every skill is fetched before anything in the project changes. When one cannot be, the install fails, leaving the project and the pane as they were, and says which repository could not be read and why, from `rook-client github-access --explain` (below): `could not install cookbook marsrover-optimization: needs GitHub access to mars-compute-ai/MarsRover: no credentials on this machine`. With `--result <file>` it also writes what it came to as `{"status": "installed" | "failed", "reason": "..."}`. A spawn that installs a cookbook first runs the install in the new window before its agent, with `--result`, and rook-link holds the delivery `waiting` (`installing cookbook <id> in pane %N before <harness> starts`) until the file says how it went: `delivered` as the agent starts, or `failed` with the install's reason and the agent never started, the window left at a shell showing the error ([link.md](link.md)). A cookbook loaded into a running agent fails its delivery with the same reason.
+
+## Checking access to repositories
+
+`rook-client github-access <repo>...` reads each repository's head with `git ls-remote` exactly as an install would fetch it (the same environment, the token roost holds for an `https` repository's host, else this machine's own git credentials and ssh keys), and prints one JSON object of each repository's status by the name it was given, its reasons on standard error, one line each. It exits 0 when every repository can be read, 1 otherwise. RollRook runs it over ssh to test a machine before installing a cookbook on it; it needs only `python3` and `git`, not a running rook-link or a roost.
+
+```bash
+$ rook-client github-access mars-compute-ai/MarsRover octocat/Hello-World
+{"mars-compute-ai/MarsRover": "no-credentials", "octocat/Hello-World": "ok"}
+mars-compute-ai/MarsRover: needs GitHub access to mars-compute-ai/MarsRover: no credentials on this machine (gh is not signed in: run gh auth login, then gh auth setup-git)
+```
+
+A repository is `owner/repo` on GitHub (read over `https`), `github.com/owner/repo`, or any git URL. Each status is one of:
+
+| Status | |
+|---|---|
+| `ok` | it can be read |
+| `no-credentials` | the host asked for credentials and this machine has none, or none its ssh server accepts (`Permission denied (publickey)`); GitHub answers a private repository and one that does not exist alike, so a missing repository read without credentials shows here too |
+| `denied` | the credentials given were refused, or a host key changed |
+| `not-found` | the host says there is no such repository, or the credentials given cannot see it |
+| `unreachable` | the host could not be reached, or gave no answer in 30 seconds |
+| `error` | anything else; the reason carries git's last line |
+
+`--explain <repo>` prints the one repository's reason alone, or `ok`; `rook-cookbook` uses it to say why a fetch failed. When `gh` is installed and a GitHub repository needs credentials, the reason says whether `gh` is signed in and how to have git use it. Before rook is installed at all, the same answer comes from `GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes" git ls-remote <url> HEAD </dev/null`, read by its exit status and its last line.

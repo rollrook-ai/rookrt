@@ -531,7 +531,9 @@ rook_binary_install() {
       warn "cargo could not build $name in $(cd "$checkout" && pwd)"
     fi
   elif command -v cargo >/dev/null 2>&1 \
-    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --quiet --locked --git "https://github.com/$repo" "$name" --root "$work/cargo" >/dev/null 2>&1 \
+    && CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= GCM_INTERACTIVE=never \
+      GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15" \
+      cargo install --quiet --locked --git "https://github.com/$repo" "$name" --root "$work/cargo" </dev/null >/dev/null 2>&1 \
     && cp "$work/cargo/bin/$name" "$work/$name"; then
     ROOK_BINARY_FROM="cargo install --git https://github.com/$repo"
   fi
