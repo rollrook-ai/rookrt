@@ -392,6 +392,15 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertEqual(self.typer.list_pressed, ["y", "Escape"])
         self.assertEqual(self.outcome("d-1")["status"], "delivered")
 
+    def test_an_agy_approval_is_answered_with_antigravitys_own_keys(self) -> None:
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "agy")
+        rook_client.AgentStateMemo.is_new(SESSION, "needs_approval")
+        self.desk.accept(self.delivery("d-1", "", kind="approve", options={"choice": "once"}))
+        self.desk.accept(self.delivery("d-2", "", kind="approve", options={"choice": "deny"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["y", "n"])
+
     def test_an_approval_is_not_guessed_for_another_harness(self) -> None:
         with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
             rook_client.AgentPane.record(SESSION, "gemini")
@@ -399,7 +408,7 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-1", "", kind="approve", options={"choice": "once"}))
         self.desk.process(accepts_prompts=True)
         self.assertEqual(self.typer.list_pressed, [])
-        self.assertIn("Claude Code and codex only", self.outcome("d-1")["reason"])
+        self.assertIn("Claude Code, codex and Antigravity only", self.outcome("d-1")["reason"])
 
     def test_a_new_session_opens_a_window_running_its_harness_with_the_prompt(self) -> None:
         directory = tempfile.mkdtemp()
@@ -461,6 +470,23 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertEqual(config.count("trusted_hash"), sum(len(group["hooks"]) for groups in map_codex.values() for group in groups))
         self.assertFalse((self.home / ".claude-work" / "settings.json").exists())
         self.assertFalse((self.home / ".codex-team" / "hooks.json").exists())
+
+    def test_an_agy_session_starts_with_its_model_and_first_prompt_in_a_folder_it_trusts(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"colorScheme": "dark", "trustedWorkspaces": ["/other"]}))
+        self.desk.accept(self.delivery("d-1", "-v is broken", kind="spawn", options={"cwd": directory, "harness": "agy", "model": "gemini-4-hydrogen-high"}))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "agy"}))
+        self.desk.accept(self.delivery("d-333", "", kind="spawn", options={"cwd": directory, "harness": "agy", "account": "~/.gemini-work"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_opened, [
+            (directory, "agy --model gemini-4-hydrogen-high -i '-v is broken'"),
+            (directory, "agy"),
+        ])
+        self.assertEqual(self.outcome("d-333")["status"], "failed")
+        self.assertEqual(json.loads(settings.read_text()), {"colorScheme": "dark", "trustedWorkspaces": ["/other", directory]})
 
     def test_a_new_session_naming_no_account_starts_as_the_default(self) -> None:
         directory = tempfile.mkdtemp()
@@ -675,6 +701,13 @@ class SessionResumeTest(AgentInPaneTest):
         self.assertEqual(list_words[:3], [f"CODEX_HOME={self.home / '.codex-team'}", "codex", "-c"])
         self.assertEqual(list_words[-2:], ["resume", "codex-one"])
         self.assertIn("trusted_hash", (self.home / ".codex-team" / "config.toml").read_text())
+
+    def test_an_agy_conversation_starts_again_told_to_carry_on(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        rook_client.AgentPane(session_id="agy-one", harness="agy", tmux_socket=TMUX_SOCKET, pane="%3", cwd=directory).save()
+        command = rook_link.SessionResume.command(rook_client.AgentPane.of("agy-one"), "carry on")
+        self.assertEqual(shlex.split(command), ["agy", "--conversation", "agy-one", "-i", "carry on"])
 
 
 class ClaudePromptsTest(AgentInPaneTest):
@@ -1177,6 +1210,36 @@ class CodeAgentAccountsTest(RookHomeTest):
         with mock.patch.object(rook_link.shutil, "which", return_value=None):
             list_accounts = rook_link.CodeAgentAccounts.discover(self.home)
         self.assertEqual([(account["account"], account["default"]) for account in list_accounts], [("", True), ("~/.claude-work", False)])
+
+
+    def test_antigravitys_one_account_is_reported_where_agy_is_installed(self) -> None:
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "agy").write_text("")
+        rook_link.CodeAgentAccounts.make_default("agy", "")
+        with mock.patch.object(rook_link.shutil, "which", return_value=None), \
+                mock.patch.object(rook_link.CodeAgentAccounts, "_is_agy_signed_in", return_value=False):
+            list_accounts = rook_link.CodeAgentAccounts.discover(home)
+        self.assertEqual(list_accounts[-1], {
+            "harness": "agy", "account": "", "email": "", "installed": True, "logged_in": False, "default": True, "primary": True,
+        })
+        with self.assertRaises(rook_link.RookLinkError):
+            rook_link.CodeAgentAccounts.make_default("agy", "~/.gemini-work")
+        with self.assertRaisesRegex(rook_link.RookLinkError, "/logout"):
+            rook_link.CodeAgentAccounts.sign_out("agy", "")
+        with self.assertRaisesRegex(rook_link.RookLinkError, "running agy in a terminal"):
+            rook_link.RookSignIn("agy", "")
+
+    def test_antigravitys_sign_in_is_looked_up_in_the_keychain_without_reading_it(self) -> None:
+        with mock.patch.object(rook_link.platform, "system", return_value="Darwin"), \
+                mock.patch.object(rook_link.shutil, "which", return_value="/usr/bin/security"), \
+                mock.patch.object(rook_link.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess(args=[], returncode=44)
+            self.assertFalse(rook_link.CodeAgentAccounts._is_agy_signed_in())
+            run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
+            self.assertTrue(rook_link.CodeAgentAccounts._is_agy_signed_in())
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity"])
 
 
 FAKE_SIGNIN_CLAUDE = """#!/bin/sh
