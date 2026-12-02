@@ -52,6 +52,21 @@ class PaneTyper:
     TYPER_PRESENCE_EXITED = "exited"
     TYPER_PRESENCE_DEAD = "dead"
     TYPER_PRESENCE_GONE = "gone"
+    """What opens a harness's input line: Claude Code's and Antigravity's `>` or `❯`, Codex's `›`; the frame
+    some draw around it is left out."""
+    TYPER_PROMPT_MARKS = frozenset({">", "›", "❯"})
+    TYPER_FRAME_CHARS = " │┃|"
+    TYPER_SGR_PATTERN = re.compile(r"\x1b\[([0-9;:]*)m")
+    TYPER_ESCAPE_PATTERN = re.compile(r"\x1b(?:\[[0-9;:?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+    """The foregrounds harnesses draw a placeholder or a hint in: bright black, and the greys of the 256
+    colours and of truecolor, a colour whose channels lie close together between dark and light."""
+    TYPER_GREY_CODE = 90
+    SET_TYPER_GREY_COLORS = frozenset({7, 8, 59, 102, 145, 188, *range(232, 256)})
+    TYPER_GREY_SPREAD = 16
+    TYPER_GREY_DARKEST = 60
+    TYPER_GREY_LIGHTEST = 200
+    """How many values an extended colour takes after its kind: `5;n`, `2;r;g;b`."""
+    MAP_TYPER_COLOR_WIDTHS = {5: 2, 2: 4}
 
     def press(self, agent_pane: "rook_client.AgentPane", key: str) -> None:
         """Press one key in a pane, as tmux names it (`Escape`, `1`).
@@ -254,6 +269,85 @@ class PaneTyper:
         if not list_arguments:
             return None
         return rook_client.RookHooks.is_hooked(agent_pane.harness, list_arguments)
+
+    def input_text(self, agent_pane: "rook_client.AgentPane") -> str | None:
+        """What someone has typed into a harness's input line and not yet sent: the text after its prompt mark
+        on the lowest line of the screen that opens with one. A placeholder or hint, which harnesses draw dim
+        or grey, and the cursor drawn inverted are not typed text; anything else is, coloured text included,
+        so a doubt reads as typed.
+
+        Args:
+            agent_pane: where the agent runs
+
+        Returns:
+            the typed text, empty when there is none; None when the screen shows no input line
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        screen = self._tmux(agent_pane, ["capture-pane", "-p", "-e", "-t", agent_pane.pane])
+        for line in reversed(screen.splitlines()):
+            plain = self.TYPER_ESCAPE_PATTERN.sub("", line).lstrip(self.TYPER_FRAME_CHARS)
+            if not plain or plain[0] not in self.TYPER_PROMPT_MARKS or plain[1:2].strip():
+                continue
+            return self._typed_after_mark(line).strip(self.TYPER_FRAME_CHARS)
+        return None
+
+    @classmethod
+    def _typed_after_mark(cls, line: str) -> str:
+        """The characters of an input line after its prompt mark drawn as typed text: neither dim, inverted
+        nor grey."""
+        list_typed: list[str] = []
+        is_dim = False
+        is_inverse = False
+        is_grey = False
+        is_past_mark = False
+        position = 0
+        for match in cls.TYPER_SGR_PATTERN.finditer(line + "\x1b[m"):
+            for character in cls.TYPER_ESCAPE_PATTERN.sub("", line[position:match.start()]):
+                if is_past_mark and not is_dim and not is_inverse and not is_grey:
+                    list_typed.append(character)
+                elif not is_past_mark and character in cls.TYPER_PROMPT_MARKS:
+                    is_past_mark = True
+            position = match.end()
+            list_codes = re.split(r"[;:]", match.group(1))
+            index = 0
+            while index < len(list_codes):
+                code = int(list_codes[index]) if list_codes[index].isdigit() else 0
+                if code == 0:
+                    is_dim, is_inverse, is_grey = False, False, False
+                elif code == 2:
+                    is_dim = True
+                elif code == 22:
+                    is_dim = False
+                elif code == 7:
+                    is_inverse = True
+                elif code == 27:
+                    is_inverse = False
+                elif 30 <= code <= 37 or 90 <= code <= 97 or code == 39:
+                    is_grey = code == cls.TYPER_GREY_CODE
+                elif code in (38, 48, 58):
+                    list_args = [int(arg) if arg.isdigit() else 0 for arg in list_codes[index + 1:]]
+                    width = cls.MAP_TYPER_COLOR_WIDTHS.get(list_args[0] if list_args else -1, 0)
+                    if code == 38:
+                        is_grey = cls._is_grey(list_args[:width])
+                    index += width
+                index += 1
+        return "".join(list_typed)
+
+    @classmethod
+    def _is_grey(cls, list_args: list[int]) -> bool:
+        """Whether an extended foreground colour (`5;n` or `2;r;g;b`) is a grey."""
+        if list_args[:1] == [5] and len(list_args) == 2:
+            return list_args[1] in cls.SET_TYPER_GREY_COLORS
+        if list_args[:1] != [2] or len(list_args) != 4:
+            return False
+        list_rgb = list_args[1:]
+        return (
+            max(list_rgb) - min(list_rgb) <= cls.TYPER_GREY_SPREAD
+            and cls.TYPER_GREY_DARKEST <= min(list_rgb)
+            and max(list_rgb) <= cls.TYPER_GREY_LIGHTEST
+        )
 
     def type(self, agent_pane: "rook_client.AgentPane", buffer_name: str, text: str) -> None:
         """Paste text into a pane and submit it.
@@ -1428,7 +1522,7 @@ class DeliveryDesk:
         if is_unhooked:
             if typed_at is not None and time.time() - typed_at < self.DESK_UNHOOKED_GAP_SECONDS:
                 return
-        elif typed_at is not None and typed_at >= rook_client.AgentStateMemo.changed_at(session_id):
+        elif self.is_awaiting_turn(session_id):
             return
         if map_record["is_mailboxed"] and not rook_client.Mailbox.withdraw(session_id, delivery_id):
             self._finish(map_record, "delivered", "handed over when the agent stopped")
@@ -1443,8 +1537,18 @@ class DeliveryDesk:
         except RookLinkError as err:
             self._finish(map_record, "failed", err.message)
             return
-        self._map_typed_at[session_id] = time.time()
+        self.note_typed(session_id)
         self._finish(map_record, "delivered", self.DESK_UNHOOKED_REASON if is_unhooked else "typed into the pane")
+
+    def is_awaiting_turn(self, session_id: str) -> bool:
+        """Whether text typed into a session has yet to start a turn: its state has not changed since, so
+        anything more typed would land in the same prompt."""
+        typed_at = self._map_typed_at.get(session_id)
+        return typed_at is not None and typed_at >= rook_client.AgentStateMemo.changed_at(session_id)
+
+    def note_typed(self, session_id: str) -> None:
+        """Note that text was just typed into a session, so nothing more is typed before it starts a turn."""
+        self._map_typed_at[session_id] = time.time()
 
     def is_hooked(self, session_id: str, agent_pane: "rook_client.AgentPane") -> bool | None:
         """Whether a session's harness runs with rook's hooks, as its pane last showed, looked at again once
@@ -2126,6 +2230,142 @@ class RunLogForwarder:
         return json.dumps(value, ensure_ascii=False)
 
 
+class TimerWake:
+    """Wakes a session's own agent idle at its prompt when the cookbook run its session drives comes due on
+    the clock, a timer's task or the end of a sleep, which otherwise waits for the agent's next turn to end.
+    It types a fixed prompt into the agent's pane, which the agent's prompt hook takes as rook's and not the
+    user's: the hook moves the run on by the clock and hands the agent what comes of it.
+
+    Each run's next due time comes from `runa-rt due`, asked again whenever a run's log grows. An agent is
+    woken only while its pane still runs its session, it is idle at its prompt with rook's hooks, nothing
+    typed into it waits to start a turn, and its input line holds nothing typed; else it is tried again later,
+    each wait longer than the last, and given up after `WAKE_TRIES_MAX` tries with a warning in the run's log.
+    A due time is woken for once at most, and given up the same way if it still stands once the agent had
+    time to take it."""
+
+    WAKE_PROMPT = "[rook] a cookbook timer is due"
+    WAKE_READY_STATES = frozenset({"idle", "done"})
+    WAKE_LOG_NAME = "events.jsonl"
+    """How long to wait before each try after the first; past the last, the due time is given up."""
+    LIST_WAKE_RETRY_SECONDS = (15.0, 30.0, 60.0, 120.0)
+    WAKE_TRIES_MAX = 5
+    """How long a woken agent has to move its run past the due time before it is given up."""
+    WAKE_TAKEN_SECONDS = 120.0
+    WAKE_BUFFER = "rook-wake"
+    WAKE_MS_PER_SECOND = 1000
+
+    def __init__(self, desk: DeliveryDesk) -> None:
+        self._desk = desk
+        self._map_log_sizes: dict[str, int] = {}
+        self._map_due: dict[str, dict[str, object]] = {}
+
+    def wake_due(self, now: float | None = None) -> list[str]:
+        """Wake every idle agent whose run has come due, as far as it may be woken now.
+
+        Args:
+            now: the time, as a Unix time; the clock's by default
+
+        Returns:
+            a line for each agent woken, put off for a reason worth noting, or given up on
+        """
+        self._refresh()
+        now = time.time() if now is None else now
+        list_lines: list[str] = []
+        for run_id, map_due in self._map_due.items():
+            if map_due["is_done"] or now < float(map_due["next_at"]):
+                continue
+            line = self._try(run_id, map_due, now)
+            if line:
+                list_lines.append(line)
+        return list_lines
+
+    def _refresh(self) -> None:
+        """Ask runa-rt when each run is next due, once any run's log has grown since last asked; a run no longer
+        waiting on the clock, stopped, failed or done, is dropped, and one due at another time starts over."""
+        runs_dir = rook_client.RookRuntime.state_dir() / "runs"
+        map_sizes: dict[str, int] = {}
+        for log_path in runs_dir.glob(f"*/{self.WAKE_LOG_NAME}") if runs_dir.is_dir() else []:
+            try:
+                map_sizes[log_path.parent.name] = log_path.stat().st_size
+            except OSError:
+                continue
+        if map_sizes == self._map_log_sizes:
+            return
+        self._map_log_sizes = map_sizes
+        try:
+            list_due = rook_client.RookRuntime.due_runs()
+        except (rook_client.RookClientError, ValueError) as err:
+            rook_client.EventQueue.log(f"could not read when the cookbook runs are due: {getattr(err, 'message', err)}")
+            return
+        map_due_now: dict[str, dict[str, object]] = {}
+        for map_run in list_due:
+            run_id = str(map_run["run"])
+            due_ms = int(map_run["due_ms"])
+            map_known = self._map_due.get(run_id)
+            if map_known is not None and map_known["due_ms"] == due_ms and map_known["session"] == map_run["session"]:
+                map_due_now[run_id] = map_known
+                continue
+            map_due_now[run_id] = {
+                "session": str(map_run["session"]),
+                "due_ms": due_ms,
+                "next_at": due_ms / self.WAKE_MS_PER_SECOND,
+                "tries": 0,
+                "is_woken": False,
+                "is_done": False,
+            }
+        self._map_due = map_due_now
+
+    def _try(self, run_id: str, map_due: dict[str, object], now: float) -> str:
+        """Wake one run's agent if it may be woken now, else put the next try off or give up.
+
+        Returns:
+            a line saying what was done; empty when there is nothing worth noting
+        """
+        session_id = str(map_due["session"])
+        tries = int(map_due["tries"]) + 1
+        map_due["tries"] = tries
+        if not map_due["is_woken"]:
+            agent_pane = rook_client.AgentPane.of(session_id)
+            if agent_pane is not None and agent_pane.is_current() and self._is_free(session_id, agent_pane):
+                try:
+                    self._desk.typer.type(agent_pane, self.WAKE_BUFFER, self.WAKE_PROMPT)
+                except RookLinkError as err:
+                    return self._put_off(map_due, now, tries, run_id, f"could not type into {session_id}: {err.message}")
+                self._desk.note_typed(session_id)
+                map_due["is_woken"] = True
+                map_due["next_at"] = now + self.WAKE_TAKEN_SECONDS
+                return f"woke {session_id} for run {run_id}, due at {map_due['due_ms']}"
+            if agent_pane is None or not agent_pane.is_current():
+                map_due["is_done"] = True
+                return ""
+        return self._put_off(map_due, now, tries, run_id, "")
+
+    def _put_off(self, map_due: dict[str, object], now: float, tries: int, run_id: str, reason: str) -> str:
+        """Put the next try off, each wait longer than the last; past the last try, or once a woken agent left
+        the due time standing, give up and warn in the run's log."""
+        if tries < self.WAKE_TRIES_MAX and not map_due["is_woken"]:
+            map_due["next_at"] = now + self.LIST_WAKE_RETRY_SECONDS[min(tries, len(self.LIST_WAKE_RETRY_SECONDS)) - 1]
+            return reason
+        map_due["is_done"] = True
+        try:
+            rook_client.RookRuntime.note_wake_missed(run_id, int(map_due["due_ms"]), tries)
+        except rook_client.RookClientError as err:
+            return f"gave up waking {map_due['session']} for run {run_id}, and could not note it: {err.message}"
+        return f"gave up waking {map_due['session']} for run {run_id} after {tries} tries"
+
+    def _is_free(self, session_id: str, agent_pane: "rook_client.AgentPane") -> bool:
+        """Whether an agent may be woken now: idle at its prompt with rook's hooks, nothing typed into it waiting
+        to start a turn, and its input line empty."""
+        if rook_client.AgentStateMemo.current(session_id) not in self.WAKE_READY_STATES:
+            return False
+        if self._desk.is_awaiting_turn(session_id) or self._desk.is_hooked(session_id, agent_pane) is not True:
+            return False
+        try:
+            return self._desk.typer.input_text(agent_pane) == ""
+        except RookLinkError:
+            return False
+
+
 class AutoUpdate:
     """rook-link's automatic updates: beside the link's loop, checks for a newer rook as rook-link starts
     and then about every hour, and installs it (`RookUpdater`). Once a newer rook is installed here, by
@@ -2205,6 +2445,7 @@ class RookLink:
 
     def __init__(self, desk: DeliveryDesk) -> None:
         self._desk = desk
+        self._wake = TimerWake(desk)
         self._is_stopping = False
         self._ref_count = 0
         self._connect_stamp = 0.0
@@ -2233,6 +2474,7 @@ class RookLink:
             connection = rook_client.Connection.load()
             if connection is None:
                 self._write_status(False, "not connected; run rook login")
+                self._wake_due()
                 time.sleep(self.LINK_IDLE_SECONDS)
                 continue
             try:
@@ -2306,6 +2548,7 @@ class RookLink:
             rook_client.EventQueue.log(f"could not read the cookbook runs' logs: {err}")
         rook_client.EventQueue.flush(lambda batch: self._send_events(websocket, batch))
         self._desk.process(rook_client.RookConfig.accepts_prompts())
+        self._wake_due()
         for map_report in self._desk.unreported():
             websocket.send(json.dumps(map_report))
             self._desk.mark_reported(str(map_report["id"]))
@@ -2326,6 +2569,13 @@ class RookLink:
             self._desk.is_accounts_stale = False
             ClaudePrompts.decline_for_all(Path.home())
             self.report_accounts_if_changed()
+
+    def _wake_due(self) -> None:
+        """Wake the idle agents whose cookbook runs have come due, while this rook takes prompts."""
+        if not rook_client.RookConfig.accepts_prompts():
+            return
+        for line in self._wake.wake_due():
+            rook_client.EventQueue.log(line)
 
     def report_accounts_if_changed(self) -> None:
         """Tell roost the code agent accounts on this machine, with the toolset's version and whether it

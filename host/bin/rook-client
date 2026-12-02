@@ -1459,6 +1459,45 @@ class RookRuntime:
         return map_output if isinstance(map_output, dict) else {}
 
     @classmethod
+    def due_runs(cls) -> list[dict[str, object]]:
+        """The runs whose session's own agent waits on the clock, as runa-rt reads them from their snapshots
+        without changing them.
+
+        Returns:
+            each run as `run`, `session` and `due_ms`, the time it is next due in milliseconds since the Unix
+            epoch, the soonest first
+
+        Raises:
+            RookClientError: if runa-rt is not installed or fails
+            ValueError: if what it printed is not JSON
+        """
+        list_due = json.loads(cls.call(["due"]))
+        if not isinstance(list_due, list):
+            return []
+        return [
+            map_due
+            for map_due in list_due
+            if isinstance(map_due, dict)
+            and isinstance(map_due.get("run"), str)
+            and isinstance(map_due.get("session"), str)
+            and isinstance(map_due.get("due_ms"), int)
+        ]
+
+    @classmethod
+    def note_wake_missed(cls, run_id: str, due_ms: int, tries: int) -> None:
+        """Note in a run's log, as a warning, that rook gave up waking its idle agent for a time come due.
+
+        Args:
+            run_id: the run
+            due_ms: the time it tried to wake the agent for, in milliseconds since the Unix epoch
+            tries: how many times it tried
+
+        Raises:
+            RookClientError: if runa-rt is not installed or refuses
+        """
+        cls.call(["wake-missed", "--run", run_id, "--due-ms", str(due_ms), "--tries", str(tries)])
+
+    @classmethod
     def debug(cls, session_id: str, command: str, list_args: list[str]) -> dict[str, object]:
         """Carry out one runa-gdb command on the run a session drives.
 

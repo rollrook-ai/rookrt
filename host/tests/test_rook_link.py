@@ -41,6 +41,7 @@ class RecordingTyper:
         self.presence_when_stopped = "exited"
         self.screen_text = ""
         self.hooked: bool | None = True
+        self.input: str | None = ""
 
     def press(self, agent_pane: object, key: str) -> None:
         self.list_pressed.append(key)
@@ -71,6 +72,9 @@ class RecordingTyper:
 
     def screen(self, agent_pane: object) -> str:
         return self.screen_text
+
+    def input_text(self, agent_pane: object) -> str | None:
+        return self.input
 
     def agent_presence(self, agent_pane: object) -> str:
         return rook_link.PaneTyper.TYPER_PRESENCE_RUNNING if self.is_pane_running else self.presence_when_stopped
@@ -887,6 +891,241 @@ class PaneTyperTest(unittest.TestCase):
         agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane="%99")
         with self.assertRaises(rook_link.RookLinkError):
             rook_link.PaneTyper().type(agent_pane, "rook-d-1", "hello")
+
+
+class StubPaneTest(unittest.TestCase):
+    """Stub agents in panes of a tmux server of the test's own, never the user's."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.mkdtemp(prefix="rk", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.socket = os.path.join(self._tmp, "t.sock")
+        self.environment = {key: value for key, value in os.environ.items() if not key.startswith("TMUX")}
+        self.environment["SHELL"] = "/bin/sh"
+        self.tmux = ["tmux", "-S", self.socket, "-f", "/dev/null"]
+        subprocess.run([*self.tmux, "new-session", "-d", "-x", "100", "-y", "12", "cat"], check=True, env=self.environment)
+        self.addCleanup(subprocess.run, [*self.tmux, "kill-server"], capture_output=True)
+
+    def stub(self, script: str) -> rook_client.AgentPane:
+        """A pane running a stub agent that draws its screen and then reads what is typed."""
+        path = os.path.join(self._tmp, f"stub{len(os.listdir(self._tmp))}.sh")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"#!/bin/sh\n{script}\nexec cat\n")
+        os.chmod(path, 0o755)
+        pane = subprocess.run(
+            [*self.tmux, "new-window", "-d", "-P", "-F", "#{pane_id}", path],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=self.environment,
+        ).stdout.strip()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not self.screen(pane).strip():
+            time.sleep(0.05)
+        return rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane=pane)
+
+    def screen(self, pane: str) -> str:
+        return subprocess.run(
+            [*self.tmux, "capture-pane", "-p", "-t", pane],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+
+
+class PaneInputTest(StubPaneTest):
+    """Reading a harness's input line from a stub agent's pane."""
+
+    def test_a_dim_placeholder_is_no_typed_text(self) -> None:
+        agent_pane = self.stub(r"printf '> earlier prompt\n\033[0m\342\224\200\342\224\200\n> \033[7m \033[0m\033[2mTry \"fix lint\"\033[0m\n\342\224\200\342\224\200\n  \033[2m? for shortcuts\033[0m\n'")
+        self.assertEqual(rook_link.PaneTyper().input_text(agent_pane), "")
+
+    def test_a_grey_placeholder_in_a_frame_is_no_typed_text(self) -> None:
+        agent_pane = self.stub(r"printf '\342\224\202 \033[1m\342\200\272\033[0m \033[38;5;245mAsk Codex to do anything\033[0m \342\224\202\n'")
+        self.assertEqual(rook_link.PaneTyper().input_text(agent_pane), "")
+
+    def test_text_typed_into_the_input_line_is_read(self) -> None:
+        agent_pane = self.stub("printf '> '")
+        subprocess.run([*self.tmux, "send-keys", "-t", agent_pane.pane, "-l", "half a thought"], check=True)
+        time.sleep(0.3)
+        self.assertEqual(rook_link.PaneTyper().input_text(agent_pane), "half a thought")
+
+    def test_coloured_text_counts_as_typed(self) -> None:
+        agent_pane = self.stub(r"printf '> \033[38;5;111m/compact\033[0m\n'")
+        self.assertEqual(rook_link.PaneTyper().input_text(agent_pane), "/compact")
+
+    def test_a_screen_with_no_input_line_says_none(self) -> None:
+        agent_pane = self.stub("printf 'Do you trust this folder?\\n'")
+        self.assertIsNone(rook_link.PaneTyper().input_text(agent_pane))
+
+
+class TimerWakeTest(FakeRunaRtTest):
+    """Waking an idle agent at its run's due time, with a stand-in runa-rt and a recording typer."""
+
+    PROMPT = "[rook] a cookbook timer is due"
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ.pop("RUNA_RT_STATE_DIR", None)
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1"}):
+            rook_client.AgentPane.record(SESSION, "claude", str(self.home))
+        rook_client.AgentStateMemo.is_new(SESSION, "done")
+        self.due_file = self.home / "due.json"
+        patcher = mock.patch.dict(os.environ, {"FAKE_RUNA_RT_DUE": str(self.due_file)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.log = rook_client.RookRuntime.state_dir() / "runs" / "r1" / "events.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.typer = RecordingTyper()
+        self.desk = rook_link.DeliveryDesk(self.typer)
+        self.wake = rook_link.TimerWake(self.desk)
+        self.now = time.time()
+        self.due(self.now - 1)
+
+    def due(self, at: float, session: str = SESSION) -> None:
+        """Make run r1 due at a time, and grow its log as a new event would."""
+        self.due_file.write_text(json.dumps([{"run": "r1", "session": session, "due_ms": int(at * 1000)}]))
+        with self.log.open("a") as handle:
+            handle.write("{}\n")
+
+    def missed(self) -> list[list[str]]:
+        return [call["argv"] for call in self.list_calls() if call["argv"][0] == "wake-missed"]
+
+    def test_an_idle_agent_is_woken_once_for_a_due_time(self) -> None:
+        self.wake.wake_due(self.now)
+        self.assertEqual(self.typer.list_typed, [self.PROMPT])
+        with self.log.open("a") as handle:
+            handle.write("{}\n")
+        for seconds in (1, 20, 60):
+            self.wake.wake_due(self.now + seconds)
+        self.assertEqual(self.typer.list_typed, [self.PROMPT])
+        self.assertEqual(self.missed(), [])
+
+    def test_a_due_time_left_standing_after_the_wake_is_given_up_with_a_warning(self) -> None:
+        self.wake.wake_due(self.now)
+        self.wake.wake_due(self.now + rook_link.TimerWake.WAKE_TAKEN_SECONDS + 1)
+        self.assertEqual(self.typer.list_typed, [self.PROMPT])
+        self.assertEqual(self.missed(), [["wake-missed", "--run", "r1", "--due-ms", str(int((self.now - 1) * 1000)), "--tries", "2"]])
+
+    def test_a_new_due_time_wakes_the_agent_again(self) -> None:
+        self.wake.wake_due(self.now)
+        rook_client.AgentStateMemo.is_new(SESSION, "thinking")
+        rook_client.AgentStateMemo.is_new(SESSION, "done")
+        self.due(self.now + 30)
+        self.wake.wake_due(self.now + 10)
+        self.assertEqual(len(self.typer.list_typed), 1)
+        self.wake.wake_due(self.now + 31)
+        self.assertEqual(self.typer.list_typed, [self.PROMPT, self.PROMPT])
+
+    def test_a_busy_agent_is_not_woken_and_is_tried_again_later(self) -> None:
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        self.wake.wake_due(self.now)
+        self.wake.wake_due(self.now + 5)
+        self.assertEqual(self.typer.list_typed, [])
+        rook_client.AgentStateMemo.is_new(SESSION, "done")
+        self.wake.wake_due(self.now + 10)
+        self.assertEqual(self.typer.list_typed, [])
+        self.wake.wake_due(self.now + 16)
+        self.assertEqual(self.typer.list_typed, [self.PROMPT])
+
+    def test_text_in_the_input_line_holds_the_wake_until_it_is_given_up(self) -> None:
+        self.typer.input = "half a thought"
+        at = self.now
+        for wait in (0, *rook_link.TimerWake.LIST_WAKE_RETRY_SECONDS):
+            at += wait
+            self.wake.wake_due(at)
+        self.assertEqual(self.typer.list_typed, [])
+        self.assertEqual(len(self.missed()), 1)
+        self.assertEqual(self.missed()[0][-2:], ["--tries", str(rook_link.TimerWake.WAKE_TRIES_MAX)])
+        self.wake.wake_due(at + 3600)
+        self.assertEqual(len(self.missed()), 1)
+
+    def test_no_input_line_on_screen_holds_the_wake(self) -> None:
+        self.typer.input = None
+        self.wake.wake_due(self.now)
+        self.assertEqual(self.typer.list_typed, [])
+
+    def test_a_session_without_rooks_hooks_is_not_woken(self) -> None:
+        self.typer.hooked = False
+        self.wake.wake_due(self.now)
+        self.assertEqual(self.typer.list_typed, [])
+
+    def test_a_prompt_just_typed_in_holds_the_wake_until_the_agent_takes_it(self) -> None:
+        self.desk.note_typed(SESSION)
+        self.wake.wake_due(self.now)
+        self.assertEqual(self.typer.list_typed, [])
+
+    def test_nothing_is_typed_before_the_due_time(self) -> None:
+        self.due(self.now + 60)
+        self.wake.wake_due(self.now)
+        self.assertEqual(self.typer.list_typed, [])
+
+    def test_a_run_no_longer_due_is_dropped(self) -> None:
+        rook_client.AgentStateMemo.is_new(SESSION, "working")
+        self.wake.wake_due(self.now)
+        self.due_file.write_text("[]")
+        with self.log.open("a") as handle:
+            handle.write("{}\n")
+        rook_client.AgentStateMemo.is_new(SESSION, "done")
+        self.wake.wake_due(self.now + 600)
+        self.assertEqual(self.typer.list_typed, [])
+        self.assertEqual(self.missed(), [])
+
+    def test_runa_rt_is_asked_again_only_once_a_log_grows(self) -> None:
+        self.wake.wake_due(self.now)
+        self.wake.wake_due(self.now + 1)
+        self.assertEqual([call["argv"] for call in self.list_calls()], [["due"]])
+
+
+class TimerWakePaneTest(StubPaneTest, FakeRunaRtTest):
+    """The wake typed into a stub agent's pane, which records each line it is given."""
+
+    def setUp(self) -> None:
+        FakeRunaRtTest.setUp(self)
+        StubPaneTest.setUp(self)
+        os.environ.pop("RUNA_RT_STATE_DIR", None)
+        self.received = os.path.join(self._tmp, "received")
+        self.agent_pane = self.stub(f"printf '> '; while read line; do echo \"$line\" >> {self.received}; printf '> '; done")
+        rook_client.AgentPane(
+            session_id=SESSION,
+            harness="claude",
+            tmux_socket=self.socket,
+            pane=self.agent_pane.pane,
+        ).save()
+        rook_client.AgentStateMemo.is_new(SESSION, "done")
+        due_file = Path(self._tmp) / "due.json"
+        due_file.write_text(json.dumps([{"run": "r1", "session": SESSION, "due_ms": int((time.time() - 1) * 1000)}]))
+        log = rook_client.RookRuntime.state_dir() / "runs" / "r1" / "events.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text("{}\n")
+        patcher = mock.patch.dict(os.environ, {"FAKE_RUNA_RT_DUE": str(due_file)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.desk = rook_link.DeliveryDesk(rook_link.PaneTyper())
+        patcher = mock.patch.object(self.desk, "is_hooked", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def lines_received(self) -> list[str]:
+        time.sleep(0.5)
+        if not os.path.exists(self.received):
+            return []
+        with open(self.received, encoding="utf-8") as handle:
+            return handle.read().splitlines()
+
+    def test_the_wake_reaches_an_idle_agent_once(self) -> None:
+        wake = rook_link.TimerWake(self.desk)
+        wake.wake_due()
+        wake.wake_due()
+        self.assertEqual(self.lines_received(), [rook_link.TimerWake.WAKE_PROMPT])
+
+    def test_nothing_is_typed_over_what_the_user_is_typing(self) -> None:
+        subprocess.run([*self.tmux, "send-keys", "-t", self.agent_pane.pane, "-l", "half a thought"], check=True)
+        time.sleep(0.3)
+        rook_link.TimerWake(self.desk).wake_due()
+        self.assertEqual(self.lines_received(), [])
+        self.assertEqual(rook_link.PaneTyper().input_text(self.agent_pane), "half a thought")
 
 
 class RookLinkTest(QueueAndSendTest):

@@ -835,6 +835,11 @@ elif sys.argv[1] == "debug-request":
         "events": [{"type": "event", "event": "continued", "body": {"threadId": thread}}]}))
 elif sys.argv[1] == "debug":
     print(json.dumps({"state": {"cookbook": "pb", "threads": []}, "instruction": "Go on."}))
+elif sys.argv[1] == "due":
+    due_file = os.environ.get("FAKE_RUNA_RT_DUE", "")
+    print(open(due_file).read() if due_file and os.path.exists(due_file) else "[]")
+elif sys.argv[1] == "wake-missed":
+    print(json.dumps({"run": sys.argv[sys.argv.index("--run") + 1]}))
 """
 
 
