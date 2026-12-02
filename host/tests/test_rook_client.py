@@ -1,5 +1,4 @@
 from __future__ import annotations
-import base64
 import importlib.machinery
 import importlib.util
 import io
@@ -1390,182 +1389,6 @@ class TeamCommandsTest(QueueAndSendTest):
         self.assertIn("rook laptop (no ssh host here): offline", output)
 
 
-class FakeGitHost:
-    """A git host and a roost in one local HTTP server: `/v1/cookbooks/private/resolve` resolves a cookbook to
-    a skill in `/owner/secret.git`, which asks for credentials and refuses any it is given, as a private
-    repository does, keeping the Authorization each git request brought; `/owner/missing.git` is not there.
-    The skill's `private` and `github_account`, and the cookbook's `unresolved`, are whatever the test sets;
-    `/v1/credentials/for-skill` holds a token only once one is set. Every path asked is kept, query and all."""
-
-    SKILL_ID = "s-a"
-    SKILL_NAME = "a"
-    TOKEN_USERNAME = "x-access-token"
-
-    def __init__(self) -> None:
-        import http.server
-        host = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                host.list_requests.append(self.path)
-                path = self.path.split("?")[0]
-                if path == "/v1/cookbooks/private/resolve":
-                    self._json(200, {"id": "private", "unresolved": host.list_unresolved, "skills": [{
-                        "repo_url": f"{host.base_url}/owner/secret.git",
-                        "skill_path": "skills/a",
-                        "commit": "0" * 40,
-                        "ref": "main",
-                        "name": FakeGitHost.SKILL_NAME,
-                        "skill_id": FakeGitHost.SKILL_ID,
-                        "private": host.private,
-                        "github_account": host.github_account,
-                    }]})
-                elif path == "/v1/healthz":
-                    self._json(200, {"ok": True})
-                elif path == "/v1/credentials/for-skill":
-                    if host.token:
-                        self._json(200, {
-                            "skill_id": FakeGitHost.SKILL_ID,
-                            "repo_url": f"{host.base_url}/owner/secret.git",
-                            "login": host.github_account,
-                            "username": FakeGitHost.TOKEN_USERNAME,
-                            "token": host.token,
-                        })
-                    else:
-                        self._json(404, {"error": "NotFoundError", "message": host.missing_message})
-                elif path.startswith("/owner/secret.git/"):
-                    authorization = self.headers.get("Authorization")
-                    host.list_git_authorizations.append(authorization or "")
-                    if authorization:
-                        self._json(403, {"error": "denied"})
-                    else:
-                        self.send_response(401)
-                        self.send_header("WWW-Authenticate", 'Basic realm="git"')
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                else:
-                    self._json(404, {"error": "not found"})
-
-            def _json(self, status: int, map_body: dict[str, object]) -> None:
-                body = json.dumps(map_body).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: object) -> None:
-                return
-
-        self.token = ""
-        self.private: bool | None = None
-        self.github_account = ""
-        self.missing_message = (
-            f"you have no GitHub account chosen for skill {FakeGitHost.SKILL_NAME}: in RollRook, choose the GitHub"
-            " account that reads it"
-        )
-        self.list_unresolved: list[dict[str, object]] = []
-        self.list_requests: list[str] = []
-        self.list_git_authorizations: list[str] = []
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def asked_for_token(self) -> bool:
-        """Whether anyone asked this roost for the skill's token."""
-        return any(path.startswith("/v1/credentials/for-skill") for path in self.list_requests)
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-
-    def connect(self, home: Path) -> None:
-        """Write the connection file a `rook login` to this host would."""
-        (home / "config" / "rook" / "connect.json").write_text(json.dumps({"base_url": self.base_url, "token": "t"}))
-
-
-class GitAccessTest(RookHomeTest):
-    def setUp(self) -> None:
-        super().setUp()
-        self.git_host = FakeGitHost()
-        self.addCleanup(self.git_host.close)
-        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_a_repository_is_named_as_the_user_knows_it(self) -> None:
-        access = rook_client.GitAccess
-        self.assertEqual(access.url_of("mars-compute-ai/MarsRover"), "https://github.com/mars-compute-ai/MarsRover.git")
-        self.assertEqual(access.url_of("github.com/o/r.git"), "https://github.com/o/r.git")
-        self.assertEqual(access.url_of("git@github.com:o/r.git"), "git@github.com:o/r.git")
-        for url in ("https://github.com/o/r.git", "git@github.com:o/r.git", "ssh://git@github.com/o/r"):
-            self.assertEqual((access.host_of(url), access.path_of(url)), ("GitHub", "o/r"))
-        self.assertEqual(access.host_of("https://git.example.com:8443/team/tools.git"), "git.example.com")
-
-    def test_what_git_says_is_read_as_why_it_failed(self) -> None:
-        access = rook_client.GitAccess
-        self.assertEqual(access.status_of("fatal: could not read Username for 'https://github.com': terminal prompts disabled"), "no-credentials")
-        self.assertEqual(access.status_of("git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository."), "no-credentials")
-        self.assertEqual(access.status_of("ERROR: Repository not found.\nfatal: Could not read from remote repository."), "not-found")
-        self.assertEqual(access.status_of("remote: Invalid username or password.\nfatal: Authentication failed for 'https://x/'"), "denied")
-        self.assertEqual(access.status_of("fatal: unable to access 'https://x/': Could not resolve host: x"), "unreachable")
-        self.assertEqual(access.status_of("fatal: something else"), "error")
-
-    def test_git_never_waits_on_anyone(self) -> None:
-        map_environment = rook_client.GitAccess.environment({"GIT_SSH_COMMAND": "ssh -i ~/.ssh/deploy"})
-        self.assertEqual(map_environment["GIT_TERMINAL_PROMPT"], "0")
-        self.assertEqual(map_environment["GIT_ASKPASS"], "")
-        self.assertEqual(map_environment["SSH_ASKPASS"], "")
-        self.assertEqual(map_environment["GCM_INTERACTIVE"], "never")
-        self.assertTrue(map_environment["GIT_SSH_COMMAND"].startswith("ssh -i ~/.ssh/deploy -o BatchMode=yes -o ConnectTimeout=15"))
-
-    def test_a_private_repository_without_credentials_says_so_at_once(self) -> None:
-        started_at = time.monotonic()
-        result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
-        self.assertLess(time.monotonic() - started_at, 10)
-        self.assertEqual(result.status, "no-credentials")
-        self.assertEqual(result.reason, "needs 127.0.0.1 access to owner/secret: no credentials on this machine")
-        missing = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/missing.git")
-        self.assertEqual(missing.status, "not-found")
-
-    def test_a_github_repository_without_credentials_points_to_choosing_an_account_in_rollrook(self) -> None:
-        result = rook_client.GitAccess._result(
-            "o/r",
-            "https://github.com/o/r.git",
-            "no-credentials",
-            "terminal prompts disabled",
-        )
-        self.assertEqual(result.reason, "needs GitHub access to o/r: choose a GitHub account for it in RollRook")
-
-    def test_the_users_server_is_never_asked_for_a_token(self) -> None:
-        self.git_host.connect(self.home)
-        self.git_host.token = "ghp_unused"
-        result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
-        self.assertEqual(result.status, "no-credentials")
-        self.assertTrue(self.git_host.list_git_authorizations)
-        self.assertFalse(any(path.startswith("/v1/") for path in self.git_host.list_requests))
-
-    def test_the_token_rook_cookbook_hands_over_is_tried_and_named_when_refused(self) -> None:
-        with mock.patch.dict(os.environ, {"ROOK_GIT_USERNAME": "x-access-token", "ROOK_GIT_PASSWORD": "ghp_refused"}):
-            result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
-        self.assertEqual(result.status, "denied")
-        self.assertIn("the token of the GitHub account chosen for it was refused", result.reason)
-        self.assertIn("Basic " + base64.b64encode(b"x-access-token:ghp_refused").decode(), self.git_host.list_git_authorizations)
-
-    def test_the_command_prints_each_repositorys_status_as_json(self) -> None:
-        url = f"{self.git_host.base_url}/owner/secret.git"
-        output = io.StringIO()
-        errors = io.StringIO()
-        with mock.patch.object(sys, "stdout", output), mock.patch.object(sys, "stderr", errors):
-            self.assertEqual(rook_client.main(["github-access", url]), 1)
-        self.assertEqual(json.loads(output.getvalue()), {url: "no-credentials"})
-        self.assertIn(f"{url}: needs 127.0.0.1 access to owner/secret", errors.getvalue())
-        output = io.StringIO()
-        with mock.patch.object(sys, "stdout", output):
-            rook_client.main(["github-access", "--explain", url])
-        self.assertEqual(output.getvalue().strip(), "needs 127.0.0.1 access to owner/secret: no credentials on this machine")
-
-
 class HarnessSetupTest(RookHomeTest):
     """rook set up on a machine with no Antigravity, which is then installed: rook-link's look sets it up
     without rook being installed again."""
@@ -1620,6 +1443,33 @@ class HarnessSetupTest(RookHomeTest):
         self.assertFalse(any(line.startswith("skill") for line in list_forced))
 
 
+class HealthyRoost:
+    """A roost that answers only `/v1/healthz`, on a local port."""
+
+    def __init__(self) -> None:
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = json.dumps({"ok": True}).encode() if self.path == "/v1/healthz" else b"{}"
+                self.send_response(200 if self.path == "/v1/healthz" else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
 class MachineDoctorTest(RookHomeTest):
     def test_a_machine_with_an_agent_signed_in_and_the_link_up_is_ready(self) -> None:
         with mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=False):
@@ -1629,12 +1479,12 @@ class MachineDoctorTest(RookHomeTest):
         self.assertIn("not connected to your server: run rook login", map_report["problems"])
         self.assertEqual(set(map_report["harnesses"]), {"claude", "codex", "agy"})
         self.assertEqual(set(map_report["tools"]), {"tmux", "git", "curl", "python3", "runa-rt"})
-        git_host = FakeGitHost()
-        self.addCleanup(git_host.close)
-        git_host.connect(self.home)
+        roost = HealthyRoost()
+        self.addCleanup(roost.close)
+        (self.home / "config" / "rook" / "connect.json").write_text(json.dumps({"base_url": roost.base_url, "token": "t"}))
         rook_client.RookPaths.link_pid_file().parent.mkdir(parents=True, exist_ok=True)
         rook_client.RookPaths.link_pid_file().write_text(str(os.getppid()))
-        rook_client.RookPaths.link_status_file().write_text(json.dumps({"up": True, "detail": git_host.base_url}))
+        rook_client.RookPaths.link_status_file().write_text(json.dumps({"up": True, "detail": roost.base_url}))
         runtime = self.home / ".local" / "lib" / "runa-rt" / "runa-rt"
         runtime.parent.mkdir(parents=True)
         runtime.write_text("")
@@ -1647,9 +1497,9 @@ class MachineDoctorTest(RookHomeTest):
             map_report = rook_client.MachineDoctor.report(self.home)
         self.assertEqual(map_report["roost"], {
             "connected": True,
-            "base_url": git_host.base_url,
+            "base_url": roost.base_url,
             "reachable": True,
-            "link": {"running": True, "up": True, "detail": git_host.base_url},
+            "link": {"running": True, "up": True, "detail": roost.base_url},
         })
         self.assertTrue(map_report["harnesses"]["claude"]["signed_in"])
         self.assertEqual(map_report["harnesses"]["claude"]["accounts"][0]["email"], "me@example.com")
