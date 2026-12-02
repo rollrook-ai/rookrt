@@ -359,6 +359,8 @@ pub enum Harness {
     Claude,
     /// Codex.
     Codex,
+    /// Antigravity CLI, `agy`.
+    Agy,
 }
 
 /// A run's mode.
@@ -385,6 +387,7 @@ impl Harness {
         match self {
             Harness::Claude => "claude",
             Harness::Codex => "codex",
+            Harness::Agy => "agy",
         }
     }
 }

@@ -16,17 +16,17 @@ pub(crate) struct RunHost<'a> {
 }
 
 impl RunHost<'_> {
-    /// Where Codex agents find the skills a cookbook installs, from the project.
-    pub(crate) const HOST_CODEX_SKILLS: &'static str = ".agents/skills";
+    /// Where Codex and Antigravity agents find the skills a cookbook installs, from the project.
+    pub(crate) const HOST_SHARED_SKILLS: &'static str = ".agents/skills";
     /// Where Claude Code agents, and agents of a harness not yet named, find them.
     pub(crate) const HOST_CLAUDE_SKILLS: &'static str = ".claude/skills";
-    /// The harness whose skills live in [`RunHost::HOST_CODEX_SKILLS`].
-    const HOST_CODEX_HARNESS: &'static str = "codex";
+    /// The harnesses whose skills live in [`RunHost::HOST_SHARED_SKILLS`].
+    const HOST_SHARED_SKILLS_HARNESSES: [&'static str; 2] = ["codex", "agy"];
 
     /// The folder, from the project, an agent of a harness finds installed skills in.
     pub(crate) fn skills_folder(harness: Option<&str>) -> &'static str {
-        if harness == Some(RunHost::HOST_CODEX_HARNESS) {
-            RunHost::HOST_CODEX_SKILLS
+        if harness.is_some_and(|harness| RunHost::HOST_SHARED_SKILLS_HARNESSES.contains(&harness)) {
+            RunHost::HOST_SHARED_SKILLS
         } else {
             RunHost::HOST_CLAUDE_SKILLS
         }

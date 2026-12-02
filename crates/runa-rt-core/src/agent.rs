@@ -15,13 +15,15 @@ pub enum AgentHarness {
     Claude,
     /// Codex.
     Codex,
+    /// Antigravity CLI, `agy`.
+    Agy,
 }
 
 /// Where a run's agent keeps its conversation and memory, as its hooks said: `agent.json` in the
 /// run's directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
-    /// The harness: `claude` or `codex`.
+    /// The harness: `claude`, `codex` or `agy`.
     #[serde(default)]
     pub harness: Option<String>,
     /// The session's transcript.
@@ -55,7 +57,7 @@ pub struct AgentQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentContext {
-    /// The harness: `claude` or `codex`.
+    /// The harness: `claude`, `codex` or `agy`.
     pub harness: Option<String>,
     /// The model of the agent's last model call before the point, else the one its hooks named.
     pub model: Option<String>,
@@ -83,23 +85,32 @@ pub struct AgentContext {
 }
 
 impl AgentHarness {
-    /// The harness a name names: `claude` or `codex`.
+    /// Where Antigravity CLI keeps its settings and conversations, from the home folder; no
+    /// variable moves it.
+    pub const AGENT_AGY_DATA_DIR: &'static str = ".gemini/antigravity-cli";
+    /// Where Antigravity keeps the rules, skills and plugins of every project, from the home folder.
+    pub const AGENT_AGY_CUSTOMIZATIONS_DIR: &'static str = ".gemini/config";
+
+    /// The harness a name names: `claude`, `codex` or `agy`.
     pub fn named(name: &str) -> Option<AgentHarness> {
         match name {
             "claude" => Some(AgentHarness::Claude),
             "codex" => Some(AgentHarness::Codex),
+            "agy" => Some(AgentHarness::Agy),
             _ => None,
         }
     }
 
     /// The harness's config folder from the environment: `CLAUDE_CONFIG_DIR` or `~/.claude`;
-    /// `CODEX_HOME` or `~/.codex`.
+    /// `CODEX_HOME` or `~/.codex`; `~/.gemini/antigravity-cli` for Antigravity.
     pub fn config_dir(self) -> Option<PathBuf> {
         let (variable, folder) = match self {
-            AgentHarness::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            AgentHarness::Codex => ("CODEX_HOME", ".codex"),
+            AgentHarness::Claude => (Some("CLAUDE_CONFIG_DIR"), ".claude"),
+            AgentHarness::Codex => (Some("CODEX_HOME"), ".codex"),
+            AgentHarness::Agy => (None, AgentHarness::AGENT_AGY_DATA_DIR),
         };
-        std::env::var_os(variable)
+        variable
+            .and_then(std::env::var_os)
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(folder)))

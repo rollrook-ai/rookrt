@@ -663,3 +663,164 @@ fn a_choice_answered_off_its_options_is_asked_again_and_one_of_them_moves_on() {
     assert_has(&rt.stop("claude", "s21"), "Cut a minor release.");
     assert_eq!(rt.stop("claude", "s21"), None);
 }
+
+/// Fire one of Antigravity's hooks with its own payload, naming the session as Antigravity does; what
+/// it printed, as JSON, or `None` for nothing.
+#[track_caller]
+fn agy_hook(
+    rt: &Rt,
+    session: &str,
+    event: &str,
+    payload: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut payload = payload;
+    payload["conversationId"] = json!(session);
+    payload["hookEventName"] = json!(event);
+    payload["cwd"] = json!(rt.path("").to_string_lossy());
+    let ran = rt.run(&["hook", "agy", event], &payload.to_string());
+    assert!(ran.is_ok, "the hook failed: {}", ran.stderr);
+    if ran.stdout.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_str(&ran.stdout).unwrap())
+    }
+}
+
+/// The step an Antigravity session is handed as its turn ends, as the reason to go on, or `None`.
+#[track_caller]
+fn agy_stop(rt: &Rt, session: &str) -> Option<String> {
+    let output = agy_hook(
+        rt,
+        session,
+        "Stop",
+        json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+    )?;
+    assert_eq!(output["decision"], "continue");
+    Some(output["reason"].as_str().unwrap().to_string())
+}
+
+#[test]
+fn agy_is_told_the_rules_as_a_turn_starts_and_each_step_as_a_reason_to_go_on() {
+    let rt = Rt::new("agy");
+    rt.start(SHIP, "s20", &[]);
+    let output = agy_hook(
+        &rt,
+        "s20",
+        "SessionStart",
+        json!({"modelName": "gemini-4-hydrogen-high"}),
+    )
+    .unwrap();
+    let context = output["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("- be brief"), "{context}");
+    let prompt = agy_hook(
+        &rt,
+        "s20",
+        "PreInvocation",
+        json!({"invocationNum": 0, "lastUserInput": "ship it"}),
+    )
+    .unwrap();
+    assert!(
+        prompt["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("takes this prompt as the words its run starts from")
+    );
+    assert_eq!(
+        agy_hook(&rt, "s20", "PreInvocation", json!({"invocationNum": 1})),
+        None
+    );
+    assert_has(&agy_stop(&rt, "s20"), "Is the build clean?");
+    rt.ok(&["answer", "--session", "s20", "no", "--why", "warnings"]);
+    assert_has(&agy_stop(&rt, "s20"), "Write the changelog.");
+    assert_has(&agy_stop(&rt, "s20"), "Check said: all pass []");
+    assert_eq!(agy_stop(&rt, "s20"), None);
+    let printed = rt.json(&["debug", "--session", "s20", "print", "agent.harness"]);
+    assert_eq!(printed["value"]["value"], "agy");
+    let printed = rt.json(&["debug", "--session", "s20", "print", "agent.model"]);
+    assert_eq!(printed["value"]["value"], "gemini-4-hydrogen-high");
+}
+
+#[test]
+fn agys_tool_calls_set_off_edit_and_command_handlers() {
+    let rt = Rt::new("agy-tools");
+    rt.start(
+        r#"from runa import OnCommand, OnEdit, Warn
+
+@OnEdit("src/**")
+def on_src():
+    Warn("edited")
+
+@OnCommand("cargo *")
+def on_cargo():
+    Warn("cargo ran")
+"#,
+        "s21",
+        &[],
+    );
+    let tool = |name: &str, args: serde_json::Value| {
+        agy_hook(
+            &rt,
+            "s21",
+            "PostToolUse",
+            json!({"toolCall": {"id": "call_1", "name": name, "args": args}, "error": ""}),
+        )
+    };
+    let file = rt.path("src/a.rs").to_string_lossy().into_owned();
+    assert_eq!(
+        tool(
+            "write_to_file",
+            json!({"TargetFile": file, "CodeContent": "x"})
+        ),
+        None
+    );
+    assert_eq!(
+        tool("run_command", json!({"CommandLine": "cargo test"})),
+        None
+    );
+    assert_eq!(tool("view_file", json!({"AbsolutePath": file})), None);
+    let list_subjects: Vec<serde_json::Value> = rt
+        .ok(&["events", "--session", "s21"])
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["kind"] == "handler_queued")
+        .map(|event| event["subject"].clone())
+        .collect();
+    assert_eq!(list_subjects, vec![json!("src/a.rs"), json!("cargo test")]);
+}
+
+#[test]
+fn an_agy_turn_counts_the_tokens_of_its_model_calls() {
+    let rt = Rt::new("agy-tokens");
+    let run = rt.start(SHIP, "s22", &[]);
+    let transcript = rt.path("transcript_full.jsonl");
+    let step = |input: u64, cached: u64, output: u64| {
+        json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "input_tokens": input, "cache_read_tokens": cached, "output_tokens": output})
+        .to_string()
+            + "\n"
+    };
+    write(&transcript, &step(1000, 0, 1000));
+    let path = json!({"transcriptPath": transcript.to_string_lossy()});
+    agy_hook(&rt, "s22", "SessionStart", path.clone());
+    let mut text = std::fs::read_to_string(&transcript).unwrap();
+    text += &step(20, 100, 5);
+    text += &format!(
+        "{}\n",
+        json!({"type": "USER_INPUT", "content": "<USER_REQUEST>x</USER_REQUEST>"})
+    );
+    text += &step(1, 0, 2);
+    write(&transcript, &text);
+    agy_hook(&rt, "s22", "Stop", path);
+    let list_tokens: Vec<serde_json::Value> = rt
+        .ok(&["events", "--run", &run])
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["input"]["type"] == "turn_ended")
+        .map(|event| event["input"]["tokens"].clone())
+        .collect();
+    assert_eq!(list_tokens, vec![json!(128)]);
+}

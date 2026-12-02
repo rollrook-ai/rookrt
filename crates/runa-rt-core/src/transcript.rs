@@ -84,12 +84,16 @@ impl Transcript {
         "# AGENTS.md instructions",
         "<INSTRUCTIONS>",
     ];
+    /// The tags Antigravity wraps the user's words in, within a prompt that carries its own metadata.
+    pub const TRANSCRIPT_AGY_REQUEST_TAGS: [&'static str; 2] =
+        ["<USER_REQUEST>", "</USER_REQUEST>"];
 
     /// Read a transcript up to a point.
     ///
     /// # Arguments
     ///
-    /// * `harness` - the harness that wrote it: Claude Code's jsonl or Codex's rollout
+    /// * `harness` - the harness that wrote it: Claude Code's jsonl, Codex's rollout or
+    ///   Antigravity's steps
     /// * `path` - the transcript
     /// * `cut_ms` - lines with a timestamp after this are left out; `None` reads it all
     /// * `list_program_texts` - what runa-rt told the agent, each prompt and the program's text, to
@@ -122,13 +126,17 @@ impl Transcript {
             let Ok(line) = serde_json::from_slice::<Json>(&bytes) else {
                 continue;
             };
-            let at_ms = line["timestamp"].as_str().and_then(Transcript::time_ms);
+            let at_ms = line["timestamp"]
+                .as_str()
+                .or_else(|| line["created_at"].as_str())
+                .and_then(Transcript::time_ms);
             if cut_ms.is_some_and(|cut| at_ms.is_some_and(|at| at > cut)) {
                 break;
             }
             match harness {
                 AgentHarness::Claude => scan.claude_line(&line, at_ms),
                 AgentHarness::Codex => scan.codex_line(&line, at_ms),
+                AgentHarness::Agy => scan.agy_line(&line, at_ms),
             }
         }
         scan.finish();
@@ -217,7 +225,7 @@ impl Transcript {
     /// A tool call's input in short: its command for a shell, its file for an edit or a read,
     /// else its JSON.
     pub fn call_text(input: &Json) -> String {
-        for key in ["command", "cmd"] {
+        for key in ["command", "cmd", "CommandLine"] {
             match &input[key] {
                 Json::String(command) => return command.clone(),
                 Json::Array(list_words) => {
@@ -234,7 +242,14 @@ impl Transcript {
                 _ => {}
             }
         }
-        for key in ["file_path", "notebook_path", "path"] {
+        for key in [
+            "file_path",
+            "notebook_path",
+            "path",
+            "TargetFile",
+            "Path",
+            "AbsolutePath",
+        ] {
             if let Some(path) = input[key].as_str() {
                 return path.to_string();
             }
@@ -473,6 +488,74 @@ impl Transcript {
                 }
             }
         }
+    }
+
+    /// One of Antigravity's steps: the user's prompt, the model's answer with its thinking and its
+    /// tool calls, a message the harness or a hook handed the agent, a compaction's checkpoint, or
+    /// what a tool step gave back.
+    fn agy_line(&mut self, line: &Json, at_ms: Option<u64>) {
+        let content = line["content"].as_str().unwrap_or_default();
+        match line["type"].as_str() {
+            Some("USER_INPUT") => {
+                let text = Transcript::agy_request(content);
+                if !text.is_empty() {
+                    self.push(EntryRole::User, at_ms, &text, None);
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                if let Some(model) = line["model"].as_str() {
+                    self.model = Some(model.to_string());
+                }
+                let tokens: u64 = ["input_tokens", "cache_read_tokens", "output_tokens"]
+                    .iter()
+                    .filter_map(|field| line[*field].as_u64())
+                    .sum();
+                if tokens > 0 {
+                    self.context_tokens = Some(tokens);
+                }
+                if let Some(thinking) = line["thinking"].as_str().filter(|text| !text.is_empty()) {
+                    self.push(EntryRole::Thinking, at_ms, thinking, None);
+                }
+                if !content.is_empty() {
+                    self.push(EntryRole::Assistant, at_ms, content, None);
+                }
+                for call in line["tool_calls"].as_array().into_iter().flatten() {
+                    let name = call["name"].as_str().unwrap_or_default().to_string();
+                    let text = Transcript::call_text(&call["args"]);
+                    self.push(EntryRole::ToolCall, at_ms, &text, Some(name));
+                }
+            }
+            Some("SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE") => {
+                if !content.is_empty() {
+                    self.push(EntryRole::System, at_ms, content, None);
+                }
+            }
+            Some("CHECKPOINT") => {
+                self.push(EntryRole::Summary, at_ms, content, None);
+                self.mark_compaction(false);
+            }
+            Some(_) if line["source"].as_str() == Some("MODEL") => {
+                let text = Some(content)
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| line["error"].as_str())
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    self.push(EntryRole::ToolResult, at_ms, text, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The user's words in an Antigravity prompt: what its request tags hold, else all of it.
+    fn agy_request(content: &str) -> String {
+        let [open, close] = Transcript::TRANSCRIPT_AGY_REQUEST_TAGS;
+        content
+            .split_once(open)
+            .and_then(|(_, rest)| rest.split_once(close))
+            .map_or(content, |(request, _)| request)
+            .trim()
+            .to_string()
     }
 
     fn codex_line(&mut self, line: &Json, at_ms: Option<u64>) {
