@@ -1409,6 +1409,8 @@ class FakeGitHost:
                         "name": "a",
                         "skill_id": "s-a",
                     }]})
+                elif path == "/v1/healthz":
+                    self._json(200, {"ok": True})
                 elif path == "/v1/credentials/match":
                     if host.token:
                         self._json(200, {"host": "127.0.0.1", "username": "x-access-token", "token": host.token})
@@ -1569,3 +1571,46 @@ class HarnessSetupTest(RookHomeTest):
         )
         list_forced = rook_client.HarnessSetup.ensure(self.home, is_forced=True)
         self.assertFalse(any(line.startswith("skill") for line in list_forced))
+
+
+class MachineDoctorTest(RookHomeTest):
+    def test_a_machine_with_an_agent_signed_in_and_the_link_up_is_ready(self) -> None:
+        with mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=False):
+            map_report = rook_client.MachineDoctor.report(self.home)
+        self.assertFalse(map_report["ready"])
+        self.assertIn("agy is installed but not signed in", map_report["problems"])
+        self.assertIn("not connected to your server: run rook login", map_report["problems"])
+        self.assertEqual(set(map_report["harnesses"]), {"claude", "codex", "agy"})
+        self.assertEqual(set(map_report["tools"]), {"tmux", "git", "curl", "python3", "runa-rt"})
+        git_host = FakeGitHost()
+        self.addCleanup(git_host.close)
+        git_host.connect(self.home)
+        rook_client.RookPaths.link_pid_file().parent.mkdir(parents=True, exist_ok=True)
+        rook_client.RookPaths.link_pid_file().write_text(str(os.getppid()))
+        rook_client.RookPaths.link_status_file().write_text(json.dumps({"up": True, "detail": git_host.base_url}))
+        runtime = self.home / ".local" / "lib" / "runa-rt" / "runa-rt"
+        runtime.parent.mkdir(parents=True)
+        runtime.write_text("")
+        (self.home / ".local" / "bin").mkdir(parents=True)
+        (self.home / ".local" / "bin" / "claude").write_text("")
+        (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "me@example.com"}}))
+        rook_client.RookHooks.claude_file().write_text("{}")
+        with mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=True), \
+                mock.patch.object(rook_client.MachineDoctor, "_tool", return_value={"present": True, "version": "1"}):
+            map_report = rook_client.MachineDoctor.report(self.home)
+        self.assertEqual(map_report["roost"], {
+            "connected": True,
+            "base_url": git_host.base_url,
+            "reachable": True,
+            "link": {"running": True, "up": True, "detail": git_host.base_url},
+        })
+        self.assertTrue(map_report["harnesses"]["claude"]["signed_in"])
+        self.assertEqual(map_report["harnesses"]["claude"]["accounts"][0]["email"], "me@example.com")
+        self.assertTrue(map_report["ready"], map_report["problems"])
+
+    def test_the_command_prints_the_report_as_json(self) -> None:
+        output = io.StringIO()
+        with mock.patch.object(sys, "stdout", output), \
+                mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=True):
+            self.assertEqual(rook_client.main(["doctor", "--json"]), 1)
+        self.assertEqual(set(json.loads(output.getvalue())), {"ready", "problems", "rook", "tools", "harnesses", "roost"})

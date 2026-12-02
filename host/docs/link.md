@@ -30,6 +30,36 @@ Every request rook makes to roost, the uploads and the live link's handshake amo
 
 Some of what setup does depends on which code agents are on the machine: rook's Antigravity plugin is installed only where `agy` is, the rook-team skill goes into Antigravity's skills only there, and into Claude Code's for each account folder that exists. An agent installed, signed in or given a new account after rook needs none of rook installed again: about once a minute, whether or not it is connected, and before each spawn, rook-link looks at the code agent accounts here (`HarnessSetup`, from the same discovery as the accounts above), and when any harness was installed or removed, or any account appeared or signed in or out since it last set them up, it runs `rook-hooks install` again (which installs the plugin where `agy` now is) and copies the rook-team skill, which setup keeps in `~/.local/share/rook/skills/rook-team`, into every place a harness reads skills from that lacks it: Claude Code's own (`$CLAUDE_CONFIG_DIR` or `~/.claude`) and each `~/.claude-<name>`, the shared `~/.agents/skills` Codex reads, and `~/.gemini/config/skills` where `agy` is installed. It then tells roost the accounts again at once, and logs what it did in `events.log`. What it last set up for is kept in `~/.local/state/rook/harnesses.json`, one line per account (`agy - installed signed-in`), so a look that finds nothing changed writes nothing. Everything it runs is idempotent: Codex's hooks are trusted in each account's `config.toml` as each Codex starts, and a directory is trusted for a harness as each spawn starts it, so neither waits on a look. `rook-client setup-agents` does the same by hand, printing a line per thing done; setup runs it with `--force`.
 
+## Readiness
+
+`rook-client doctor --json` tells RollRook's setup, run over ssh once rook is installed, how ready the machine is to run agents. It only reads: nothing is installed or changed, nothing asks anything, and it returns within seconds (each tool's version is read with a 5-second bound, roost's `/v1/healthz` with another). It needs `python3` alone, not rook-link nor its virtual environment, and exits 0 when the machine is `ready`, 1 otherwise; without `--json` it prints the same as lines.
+
+```json
+{
+  "ready": false,
+  "problems": ["agy is installed but not signed in", "not connected to your server: run rook login"],
+  "rook": {"version": "0.7.0", "name": "studio"},
+  "tools": {
+    "tmux": {"present": true, "version": "tmux 3.4"},
+    "git": {"present": true, "version": "git version 2.43.0"},
+    "curl": {"present": true, "version": "curl 8.5.0 ..."},
+    "python3": {"present": true, "version": "Python 3.12.3"},
+    "runa-rt": {"present": true, "version": ""}
+  },
+  "harnesses": {
+    "claude": {"installed": true, "signed_in": true, "hooks": true,
+               "accounts": [{"account": "", "email": "me@example.com", "logged_in": true, "default": true}]},
+    "codex": {"installed": false, "signed_in": false, "hooks": true, "accounts": []},
+    "agy": {"installed": true, "signed_in": false, "hooks": true,
+            "accounts": [{"account": "", "email": "", "logged_in": false, "default": true}]}
+  },
+  "roost": {"connected": true, "base_url": "https://roost.rollrook.com", "reachable": true,
+            "link": {"running": true, "up": false, "detail": "cannot reach roost at ..."}}
+}
+```
+
+`ready` holds when every tool is present (`runa-rt` is the Runa runtime, which runs cookbooks' programs), at least one harness is installed, signed in on any of its accounts and has rook's hooks, and rook-link runs with its link up. Each harness's `accounts` come from the same discovery as the accounts roost is told (above), `account` empty for the harness's own; `hooks` is whether rook's hook file is written (Claude Code, Codex) or rook's plugin is installed and on (Antigravity). Under `roost`, `connected` is whether `rook login` recorded one, `reachable` whether it answered just now, and `link` how rook-link last found its link (`detail` its URL when up, else why not). `problems` says what is missing in words, including what keeps the machine from ready and harnesses installed but not signed in or without hooks; RollRook builds its own wording from the facts. Repositories a cookbook needs are checked apart, with `rook-client github-access` ([cookbooks.md](cookbooks.md#checking-access-to-repositories)).
+
 ## How text reaches an agent
 
 An agent is a session, and rook notes the tmux pane each session starts in. A delivery for an agent:

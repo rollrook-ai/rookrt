@@ -618,20 +618,20 @@ class CodeAgentAccounts:
             it is the account its harness starts as (`default`), and whether that harness is the one a
             spawn naming none starts (`primary`)
         """
-        is_claude_installed = cls._is_installed(cls.ACCOUNTS_CLAUDE, home)
+        is_claude_installed = cls.is_installed(cls.ACCOUNTS_CLAUDE, home)
         list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed)]
         for folder in sorted(home.glob(cls.ACCOUNTS_CLAUDE_FOLDERS)):
             state = folder / cls.ACCOUNTS_CLAUDE_STATE
             if folder.is_dir() and state.exists():
                 list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed))
-        is_codex_installed = cls._is_installed(cls.ACCOUNTS_CODEX, home)
+        is_codex_installed = cls.is_installed(cls.ACCOUNTS_CODEX, home)
         codex_own = cls._codex_account(home / cls.ACCOUNTS_CODEX_HOME, "", is_codex_installed)
         if is_codex_installed or codex_own["logged_in"]:
             list_accounts.append(codex_own)
         for folder in sorted(home.glob(cls.ACCOUNTS_CODEX_FOLDERS)):
             if folder.is_dir() and ((folder / cls.ACCOUNTS_CODEX_AUTH).exists() or (folder / cls.ACCOUNTS_CODEX_CONFIG).exists()):
                 list_accounts.append(cls._codex_account(folder, f"~/{folder.name}", is_codex_installed))
-        if cls._is_installed(cls.ACCOUNTS_AGY, home):
+        if cls.is_installed(cls.ACCOUNTS_AGY, home):
             list_accounts.append({
                 "harness": cls.ACCOUNTS_AGY,
                 "account": "",
@@ -774,7 +774,8 @@ class CodeAgentAccounts:
         }
 
     @staticmethod
-    def _is_installed(harness: str, home: Path) -> bool:
+    def is_installed(harness: str, home: Path) -> bool:
+        """Whether a harness's command is on PATH or in `~/.local/bin`, where its installers put it."""
         return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
 
     @classmethod
@@ -1325,6 +1326,162 @@ class HarnessSetup:
         for line in cls.ensure(Path.home(), is_forced=args.force):
             print(line)
         return 0
+
+
+class MachineDoctor:
+    """`rook-client doctor`: how ready this machine is to run rook's agents, for RollRook's setup to show
+    after it installs rook over ssh. Reads only, asks nothing, and returns within seconds: the tools rook
+    needs, each code agent installed and signed in, with rook's hooks for it, and the link to roost."""
+
+    DOCTOR_TOOLS = ("tmux", "git", "curl", "python3")
+    DOCTOR_VERSION_FLAGS = {"tmux": "-V", "git": "--version", "curl": "--version", "python3": "--version"}
+    DOCTOR_TOOL_TIMEOUT_SECONDS = 5
+    DOCTOR_HEALTH_TIMEOUT_SECONDS = 5
+    DOCTOR_RUNTIME = ".local/lib/runa-rt/runa-rt"
+
+    @classmethod
+    def report(cls, home: Path) -> dict[str, object]:
+        """The machine's readiness.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            `ready` (every tool here, a code agent signed in with rook's hooks, and the link to roost up), the
+            `problems` found in words to show the user, among them those that keep it from ready, and the
+            facts: `rook` (version, name), `tools`, `harnesses` and `roost`, as docs/link.md lists them
+        """
+        map_tools = {tool: cls._tool(tool) for tool in cls.DOCTOR_TOOLS}
+        map_tools["runa-rt"] = {"present": (home / cls.DOCTOR_RUNTIME).is_file(), "version": ""}
+        list_accounts = CodeAgentAccounts.discover(home)
+        map_harnesses = {harness: cls._harness(harness, home, list_accounts) for harness in RookHooks.HOOKS_HARNESSES}
+        map_roost = cls._roost()
+        list_problems = [f"{tool} is not installed" for tool in cls.DOCTOR_TOOLS if not map_tools[tool]["present"]]
+        if not map_tools["runa-rt"]["present"]:
+            list_problems.append("the Runa runtime is not installed: cookbook programs will not run")
+        list_ready = [
+            harness
+            for harness, map_harness in map_harnesses.items()
+            if map_harness["installed"] and map_harness["signed_in"] and map_harness["hooks"]
+        ]
+        for harness, map_harness in map_harnesses.items():
+            if map_harness["installed"] and not map_harness["signed_in"]:
+                list_problems.append(f"{harness} is installed but not signed in")
+            elif map_harness["installed"] and not map_harness["hooks"]:
+                list_problems.append(f"{harness} has no rook hooks; run rook-client setup-agents")
+        if not any(map_harness["installed"] for map_harness in map_harnesses.values()):
+            list_problems.append("no code agent is installed: install Claude Code, Codex or Antigravity")
+        if not map_roost["connected"]:
+            list_problems.append("not connected to your server: run rook login")
+        elif not map_roost["link"]["up"]:
+            list_problems.append(f"the link to your server is down: {map_roost['link']['detail'] or 'rook-link is not running'}")
+        is_ready = (
+            all(map_tool["present"] for map_tool in map_tools.values())
+            and bool(list_ready)
+            and map_roost["link"]["up"]
+        )
+        return {
+            "ready": is_ready,
+            "problems": list_problems,
+            "rook": {"version": RookUpdater.installed_version(), "name": RookConfig.name()},
+            "tools": map_tools,
+            "harnesses": map_harnesses,
+            "roost": map_roost,
+        }
+
+    @classmethod
+    def _tool(cls, tool: str) -> dict[str, object]:
+        """Whether a tool is on PATH, and the first line it prints of its version."""
+        path = shutil.which(tool)
+        if path is None:
+            return {"present": False, "version": ""}
+        try:
+            completed = subprocess.run(
+                [path, cls.DOCTOR_VERSION_FLAGS[tool]],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.DOCTOR_TOOL_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"present": True, "version": ""}
+        list_lines = (completed.stdout or completed.stderr).strip().splitlines()
+        return {"present": True, "version": list_lines[0] if list_lines else ""}
+
+    @staticmethod
+    def _harness(harness: str, home: Path, list_accounts: list[dict[str, object]]) -> dict[str, object]:
+        """One code agent: installed, signed in on any of its accounts, with rook's hooks, and its accounts."""
+        list_own = [map_account for map_account in list_accounts if map_account["harness"] == harness]
+        if harness == AgyHook.AGY_HARNESS:
+            has_hooks = RookHooks.is_agy_plugin_on()
+        elif harness == "claude":
+            has_hooks = RookHooks.claude_file().is_file()
+        else:
+            has_hooks = RookHooks.codex_file().is_file()
+        return {
+            "installed": CodeAgentAccounts.is_installed(harness, home),
+            "signed_in": any(map_account["logged_in"] for map_account in list_own),
+            "hooks": has_hooks,
+            "accounts": [
+                {key: map_account[key] for key in ("account", "email", "logged_in", "default")}
+                for map_account in list_own
+            ],
+        }
+
+    @classmethod
+    def _roost(cls) -> dict[str, object]:
+        """The roost this machine reports to, whether it answers, and how rook-link's link to it stands."""
+        try:
+            map_status = json.loads(RookPaths.link_status_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_status = {}
+        is_running = RookLinkProcess.is_running()
+        map_link = {
+            "running": is_running,
+            "up": is_running and map_status.get("up") is True,
+            "detail": str(map_status.get("detail") or "") if is_running else "",
+        }
+        connection = Connection.load()
+        if connection is None:
+            return {"connected": False, "base_url": "", "reachable": False, "link": map_link}
+        try:
+            connection.request("GET", "/v1/healthz", timeout_seconds=cls.DOCTOR_HEALTH_TIMEOUT_SECONDS)
+            is_reachable = True
+        except (RookClientError, ValueError, OSError):
+            is_reachable = False
+        return {"connected": True, "base_url": connection.base_url, "reachable": is_reachable, "link": map_link}
+
+    @classmethod
+    def run(cls, args: argparse.Namespace) -> int:
+        """Print the report, as JSON with `--json`, else one line per fact and problem.
+
+        Returns:
+            0 when the machine is ready, 1 otherwise
+        """
+        map_report = cls.report(Path.home())
+        if args.json:
+            print(json.dumps(map_report, indent=2))
+            return 0 if map_report["ready"] else 1
+        print(f"rook {map_report['rook']['version'] or '(no version)'} as {map_report['rook']['name']}")
+        for tool, map_tool in map_report["tools"].items():
+            print(f"{tool}: {map_tool['version'] or 'present' if map_tool['present'] else 'missing'}")
+        for harness, map_harness in map_report["harnesses"].items():
+            if not map_harness["installed"]:
+                print(f"{harness}: not installed")
+                continue
+            state = "signed in" if map_harness["signed_in"] else "not signed in"
+            print(f"{harness}: {state}, {'with' if map_harness['hooks'] else 'without'} rook's hooks")
+        map_roost = map_report["roost"]
+        if map_roost["connected"]:
+            link = "up" if map_roost["link"]["up"] else "down"
+            print(f"server: {map_roost['base_url']}, {'answering' if map_roost['reachable'] else 'not answering'}, link {link}")
+        else:
+            print("server: not connected")
+        for problem in map_report["problems"]:
+            print(f"problem: {problem}")
+        print("ready" if map_report["ready"] else "not ready")
+        return 0 if map_report["ready"] else 1
 
 
 class AgyHook:
@@ -5458,6 +5615,8 @@ def main(list_argv: list[str] | None = None) -> int:
     )
     access_parser.add_argument("repos", nargs="+", metavar="repo", help="owner/repo on GitHub, or a git URL")
     access_parser.add_argument("--explain", action="store_true", help="print the first repository's reason alone, or ok")
+    doctor_parser = commands.add_parser("doctor", help="how ready this machine is to run rook's agents")
+    doctor_parser.add_argument("--json", action="store_true")
     setup_parser = commands.add_parser(
         "setup-agents",
         help="set rook up for the code agents installed or signed in here since it last did",
@@ -5492,6 +5651,8 @@ def main(list_argv: list[str] | None = None) -> int:
         return GitAccess.run(args)
     if args.command == "setup-agents":
         return HarnessSetup.run(args)
+    if args.command == "doctor":
+        return MachineDoctor.run(args)
     if args.command == "host":
         try:
             return HostCommands.run(args)
