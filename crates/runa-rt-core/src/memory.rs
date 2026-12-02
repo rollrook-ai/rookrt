@@ -88,13 +88,21 @@ impl AgentMemory {
     pub fn skills(&self) -> Vec<SkillInfo> {
         let mut list_dirs = match self.harness {
             AgentHarness::Claude => vec![self.cwd.join(".claude").join("skills")],
-            AgentHarness::Codex => AgentMemory::dirs_down_to(&self.cwd, Some(&self.git_root_or_cwd()))
-                .into_iter()
-                .map(|dir| dir.join(AgentMemory::MEMORY_SHARED_SKILLS_DIR).join("skills"))
-                .collect(),
+            AgentHarness::Codex => {
+                AgentMemory::dirs_down_to(&self.cwd, Some(&self.git_root_or_cwd()))
+                    .into_iter()
+                    .map(|dir| {
+                        dir.join(AgentMemory::MEMORY_SHARED_SKILLS_DIR)
+                            .join("skills")
+                    })
+                    .collect()
+            }
         };
         list_dirs.push(self.config_dir.join("skills"));
-        list_dirs.iter().flat_map(|dir| AgentMemory::skills_in(dir)).collect()
+        list_dirs
+            .iter()
+            .flat_map(|dir| AgentMemory::skills_in(dir))
+            .collect()
     }
 
     /// The git root above the working directory, or the working directory outside a repository.
