@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import argparse
+import base64
 import fcntl
 import hashlib
 import importlib.machinery
@@ -567,6 +568,234 @@ class RookHooks:
         except OSError as err:
             sys.stderr.write(f"rook: could not start {harness}: {err}\n")
         return 1
+
+
+class CodeAgentAccounts:
+    """The code agent accounts on this machine, as roost shows them: Claude Code's own and each folder
+    `~/.claude-<name>` that holds a sign-in of its own, and Codex's own and each `~/.codex-<name>` likewise;
+    each with who it is signed in as, as the account's own files say, and whether its harness is installed.
+    An account's folder is the harness's configuration folder, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names
+    it. Antigravity has one account a machine, as nothing moves its configuration: signed in when the
+    system keyring holds its sign-in, which says nothing of whom; it signs in and out only inside `agy`."""
+
+    ACCOUNTS_CLAUDE = "claude"
+    ACCOUNTS_CODEX = "codex"
+    ACCOUNTS_AGY = "agy"
+    """Where macOS keeps Antigravity's sign-in: the keychain item's service and account."""
+    ACCOUNTS_AGY_KEYCHAIN = ("gemini", "antigravity")
+    ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS = 5
+    ACCOUNTS_AGY_SIGNIN = "sign in to Antigravity by running agy in a terminal on this machine"
+    ACCOUNTS_AGY_SIGNOUT = "Antigravity signs out only from inside agy, with /logout"
+    ACCOUNTS_CLAUDE_STATE = ".claude.json"
+    ACCOUNTS_CLAUDE_FOLDERS = ".claude-*"
+    ACCOUNTS_CODEX_HOME = ".codex"
+    ACCOUNTS_CODEX_FOLDERS = ".codex-*"
+    ACCOUNTS_CODEX_AUTH = "auth.json"
+    ACCOUNTS_CODEX_CONFIG = "config.toml"
+    """The variable naming an account's folder to its harness."""
+    ACCOUNTS_FOLDER_ENV = {ACCOUNTS_CLAUDE: "CLAUDE_CONFIG_DIR", ACCOUNTS_CODEX: "CODEX_HOME"}
+    """An account's folder as a delivery names it, for each harness."""
+    ACCOUNTS_FOLDER_PATTERN = {
+        ACCOUNTS_CLAUDE: re.compile(r"~/\.claude-[A-Za-z0-9._-]+"),
+        ACCOUNTS_CODEX: re.compile(r"~/\.codex-[A-Za-z0-9._-]+"),
+    }
+    """The harness's own account as a delivery names it explicitly, which is no folder of its own."""
+    ACCOUNTS_OWN = {ACCOUNTS_CLAUDE: "~/.claude", ACCOUNTS_CODEX: "~/.codex", ACCOUNTS_AGY: "~/.gemini"}
+    """What signs an account out, for each harness."""
+    ACCOUNTS_SIGNOUT_COMMANDS = {ACCOUNTS_CLAUDE: ["auth", "logout"], ACCOUNTS_CODEX: ["logout"]}
+    ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS = 60
+
+    @classmethod
+    def discover(cls, home: Path) -> list[dict[str, object]]:
+        """Every code agent account under a home folder.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            each account's `harness`, its `account` folder (`~/...`, empty for the harness's own), the
+            `email` it is signed in as, whether its harness is `installed` and it is `logged_in`, whether
+            it is the account its harness starts as (`default`), and whether that harness is the one a
+            spawn naming none starts (`primary`)
+        """
+        is_claude_installed = cls._is_installed(cls.ACCOUNTS_CLAUDE, home)
+        list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed)]
+        for folder in sorted(home.glob(cls.ACCOUNTS_CLAUDE_FOLDERS)):
+            state = folder / cls.ACCOUNTS_CLAUDE_STATE
+            if folder.is_dir() and state.exists():
+                list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed))
+        is_codex_installed = cls._is_installed(cls.ACCOUNTS_CODEX, home)
+        codex_own = cls._codex_account(home / cls.ACCOUNTS_CODEX_HOME, "", is_codex_installed)
+        if is_codex_installed or codex_own["logged_in"]:
+            list_accounts.append(codex_own)
+        for folder in sorted(home.glob(cls.ACCOUNTS_CODEX_FOLDERS)):
+            if folder.is_dir() and ((folder / cls.ACCOUNTS_CODEX_AUTH).exists() or (folder / cls.ACCOUNTS_CODEX_CONFIG).exists()):
+                list_accounts.append(cls._codex_account(folder, f"~/{folder.name}", is_codex_installed))
+        if cls._is_installed(cls.ACCOUNTS_AGY, home):
+            list_accounts.append({
+                "harness": cls.ACCOUNTS_AGY,
+                "account": "",
+                "email": "",
+                "installed": True,
+                "logged_in": cls._is_agy_signed_in(),
+            })
+        primary = RookConfig.default_harness()
+        for harness in (cls.ACCOUNTS_CLAUDE, cls.ACCOUNTS_CODEX, cls.ACCOUNTS_AGY):
+            list_own = [map_account for map_account in list_accounts if map_account["harness"] == harness]
+            default = cls.own_or_folder(harness, RookConfig.default_account(harness))
+            if not any(map_account["account"] == default for map_account in list_own):
+                default = ""
+            for map_account in list_own:
+                map_account["default"] = map_account["account"] == default
+                map_account["primary"] = map_account["default"] and harness == primary
+        return list_accounts
+
+    @classmethod
+    def own_or_folder(cls, harness: str, account: str) -> str:
+        """An account as discovery names it: empty for the harness's own, however a delivery named it."""
+        return "" if account == cls.ACCOUNTS_OWN.get(harness) else account
+
+    @classmethod
+    def make_default(cls, harness: str, account: str) -> None:
+        """Make an account the one its harness starts as, and that harness the one a spawn naming none
+        starts.
+
+        Args:
+            harness: `claude`, `codex` or `agy`
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
+
+        Raises:
+            RookClientError: if the folder is not one of the harness's accounts
+        """
+        cls.folder_env(harness, account)
+        map_defaults = RookConfig._read().get("default_accounts")
+        map_defaults = dict(map_defaults) if isinstance(map_defaults, dict) else {}
+        map_defaults[harness] = cls.own_or_folder(harness, account)
+        RookConfig.update({"default_harness": harness, "default_accounts": map_defaults})
+
+    @classmethod
+    def sign_out(cls, harness: str, account: str) -> None:
+        """Sign an account out with its harness's own command.
+
+        Args:
+            harness: `claude`, `codex` or `agy`
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
+
+        Raises:
+            RookClientError: if the folder is not one of the harness's accounts, or signing out failed
+        """
+        if harness == cls.ACCOUNTS_AGY:
+            raise RookClientError(cls.ACCOUNTS_AGY_SIGNOUT)
+        map_folder = cls.folder_env(harness, account)
+        binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
+        if not Path(binary).exists():
+            raise RookClientError(f"{harness} is not installed on this machine")
+        try:
+            completed = subprocess.run(
+                [binary, *cls.ACCOUNTS_SIGNOUT_COMMANDS[harness]],
+                env=dict(os.environ, **map_folder),
+                cwd=str(Path.home()),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RookClientError(f"cannot sign {harness} out: {err}") from err
+        if completed.returncode != 0:
+            list_lines = (completed.stderr or completed.stdout).strip().splitlines()
+            raise RookClientError(list_lines[-1] if list_lines else f"{harness} could not sign out")
+
+    @classmethod
+    def folder_env(cls, harness: str, account: str) -> dict[str, str]:
+        """The variable that starts a harness as an account, by its folder.
+
+        Args:
+            harness: `claude`, `codex` or `agy`
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
+
+        Returns:
+            the variable and the folder it names, or nothing for the harness's own
+
+        Raises:
+            RookClientError: if the folder is not one of the harness's accounts
+        """
+        if not account or account == cls.ACCOUNTS_OWN.get(harness):
+            return {}
+        pattern = cls.ACCOUNTS_FOLDER_PATTERN.get(harness)
+        if pattern is None or not pattern.fullmatch(account):
+            raise RookClientError(f"not an account of {harness}: {account!r}")
+        return {cls.ACCOUNTS_FOLDER_ENV[harness]: os.path.expanduser(account)}
+
+    @classmethod
+    def _codex_account(cls, folder: Path, account: str, is_installed: bool) -> dict[str, object]:
+        """A Codex account from its folder: signed in when it holds its sign-in, as the email its id token
+        names."""
+        auth = folder / cls.ACCOUNTS_CODEX_AUTH
+        email = ""
+        try:
+            map_auth = json.loads(auth.read_text(encoding="utf-8")) if auth.exists() else {}
+        except (OSError, ValueError):
+            map_auth = {}
+        map_tokens = map_auth.get("tokens") if isinstance(map_auth, dict) else None
+        id_token = map_tokens.get("id_token") if isinstance(map_tokens, dict) else None
+        if isinstance(id_token, str) and id_token.count(".") == 2:
+            payload = id_token.split(".")[1]
+            try:
+                map_claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            except (ValueError, UnicodeDecodeError):
+                map_claims = {}
+            if isinstance(map_claims, dict) and isinstance(map_claims.get("email"), str):
+                email = map_claims["email"]
+        return {
+            "harness": cls.ACCOUNTS_CODEX,
+            "account": account,
+            "email": email,
+            "installed": is_installed,
+            "logged_in": auth.exists(),
+        }
+
+    @classmethod
+    def _claude_account(cls, state: Path, account: str, is_installed: bool) -> dict[str, object]:
+        email = ""
+        try:
+            map_state = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_state = {}
+        map_account = map_state.get("oauthAccount") if isinstance(map_state, dict) else None
+        if isinstance(map_account, dict) and isinstance(map_account.get("emailAddress"), str):
+            email = map_account["emailAddress"]
+        return {
+            "harness": cls.ACCOUNTS_CLAUDE,
+            "account": account,
+            "email": email,
+            "installed": is_installed,
+            "logged_in": bool(email),
+        }
+
+    @staticmethod
+    def _is_installed(harness: str, home: Path) -> bool:
+        return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
+
+    @classmethod
+    def _is_agy_signed_in(cls) -> bool:
+        """Whether Antigravity is signed in: on macOS, whether the keychain holds its sign-in, looked up
+        without reading it; elsewhere, where it may keep it in a keyring or a file of its own, taken as so."""
+        security = shutil.which("security")
+        if platform.system() != "Darwin" or security is None:
+            return True
+        service, account = cls.ACCOUNTS_AGY_KEYCHAIN
+        try:
+            completed = subprocess.run(
+                [security, "find-generic-password", "-s", service, "-a", account],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=cls.ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return completed.returncode == 0
 
 
 class Connection:

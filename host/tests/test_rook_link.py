@@ -1407,7 +1407,7 @@ class CodeAgentAccountsTest(RookHomeTest):
         (home / ".codex-fresh" / "config.toml").write_text("")
         (home / ".codex-junk").mkdir()
         with mock.patch.object(rook_link.shutil, "which", return_value=None):
-            list_accounts = rook_link.CodeAgentAccounts.discover(home)
+            list_accounts = rook_link.rook_client.CodeAgentAccounts.discover(home)
         self.assertEqual(
             [(account["harness"], account["account"], account["email"], account["installed"], account["logged_in"]) for account in list_accounts],
             [
@@ -1423,7 +1423,7 @@ class CodeAgentAccountsTest(RookHomeTest):
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home, True)
         with mock.patch.object(rook_link.shutil, "which", return_value=None):
-            self.assertEqual(rook_link.CodeAgentAccounts.discover(home), [
+            self.assertEqual(rook_link.rook_client.CodeAgentAccounts.discover(home), [
                 {"harness": "claude", "account": "", "email": "", "installed": False, "logged_in": False, "default": True, "primary": True},
             ])
 
@@ -1432,22 +1432,22 @@ class CodeAgentAccountsTest(RookHomeTest):
         (self.home / ".claude-work" / ".claude.json").write_text("{}")
         (self.home / ".codex-team").mkdir()
         (self.home / ".codex-team" / "auth.json").write_text("{}")
-        rook_link.CodeAgentAccounts.make_default("claude", "~/.claude-work")
-        rook_link.CodeAgentAccounts.make_default("codex", "~/.codex-team")
+        rook_link.rook_client.CodeAgentAccounts.make_default("claude", "~/.claude-work")
+        rook_link.rook_client.CodeAgentAccounts.make_default("codex", "~/.codex-team")
         with mock.patch.object(rook_link.shutil, "which", return_value=None):
-            list_accounts = rook_link.CodeAgentAccounts.discover(self.home)
+            list_accounts = rook_link.rook_client.CodeAgentAccounts.discover(self.home)
         self.assertEqual(
             [(account["account"], account["default"], account["primary"]) for account in list_accounts],
             [("", False, False), ("~/.claude-work", True, False), ("~/.codex-team", True, True)],
         )
-        rook_link.CodeAgentAccounts.make_default("claude", "~/.claude")
+        rook_link.rook_client.CodeAgentAccounts.make_default("claude", "~/.claude")
         self.assertEqual(rook_link.rook_client.RookConfig.default_account("claude"), "")
         self.assertEqual(rook_link.rook_client.RookConfig.default_harness(), "claude")
-        with self.assertRaises(rook_link.RookLinkError):
-            rook_link.CodeAgentAccounts.make_default("codex", "~/.claude-work")
+        with self.assertRaises(rook_link.rook_client.RookClientError):
+            rook_link.rook_client.CodeAgentAccounts.make_default("codex", "~/.claude-work")
         shutil.rmtree(self.home / ".codex-team")
         with mock.patch.object(rook_link.shutil, "which", return_value=None):
-            list_accounts = rook_link.CodeAgentAccounts.discover(self.home)
+            list_accounts = rook_link.rook_client.CodeAgentAccounts.discover(self.home)
         self.assertEqual([(account["account"], account["default"]) for account in list_accounts], [("", True), ("~/.claude-work", False)])
 
 
@@ -1456,28 +1456,28 @@ class CodeAgentAccountsTest(RookHomeTest):
         self.addCleanup(shutil.rmtree, home, True)
         (home / ".local" / "bin").mkdir(parents=True)
         (home / ".local" / "bin" / "agy").write_text("")
-        rook_link.CodeAgentAccounts.make_default("agy", "")
+        rook_link.rook_client.CodeAgentAccounts.make_default("agy", "")
         with mock.patch.object(rook_link.shutil, "which", return_value=None), \
-                mock.patch.object(rook_link.CodeAgentAccounts, "_is_agy_signed_in", return_value=False):
-            list_accounts = rook_link.CodeAgentAccounts.discover(home)
+                mock.patch.object(rook_link.rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=False):
+            list_accounts = rook_link.rook_client.CodeAgentAccounts.discover(home)
         self.assertEqual(list_accounts[-1], {
             "harness": "agy", "account": "", "email": "", "installed": True, "logged_in": False, "default": True, "primary": True,
         })
-        with self.assertRaises(rook_link.RookLinkError):
-            rook_link.CodeAgentAccounts.make_default("agy", "~/.gemini-work")
-        with self.assertRaisesRegex(rook_link.RookLinkError, "/logout"):
-            rook_link.CodeAgentAccounts.sign_out("agy", "")
+        with self.assertRaises(rook_link.rook_client.RookClientError):
+            rook_link.rook_client.CodeAgentAccounts.make_default("agy", "~/.gemini-work")
+        with self.assertRaisesRegex(rook_link.rook_client.RookClientError, "/logout"):
+            rook_link.rook_client.CodeAgentAccounts.sign_out("agy", "")
         with self.assertRaisesRegex(rook_link.RookLinkError, "running agy in a terminal"):
             rook_link.RookSignIn("agy", "")
 
     def test_antigravitys_sign_in_is_looked_up_in_the_keychain_without_reading_it(self) -> None:
-        with mock.patch.object(rook_link.platform, "system", return_value="Darwin"), \
+        with mock.patch.object(rook_link.rook_client.platform, "system", return_value="Darwin"), \
                 mock.patch.object(rook_link.shutil, "which", return_value="/usr/bin/security"), \
                 mock.patch.object(rook_link.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess(args=[], returncode=44)
-            self.assertFalse(rook_link.CodeAgentAccounts._is_agy_signed_in())
+            self.assertFalse(rook_link.rook_client.CodeAgentAccounts._is_agy_signed_in())
             run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
-            self.assertTrue(rook_link.CodeAgentAccounts._is_agy_signed_in())
+            self.assertTrue(rook_link.rook_client.CodeAgentAccounts._is_agy_signed_in())
         self.assertEqual(run.call_args.args[0], ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity"])
 
 
