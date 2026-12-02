@@ -745,6 +745,10 @@ class AgyHook:
     AGY_FAILED_REASONS = frozenset({"ERROR"})
     """The keys Antigravity's tools name the file they read or write under."""
     AGY_PATH_KEYS = ("TargetFile", "Path", "AbsolutePath", "FilePath")
+    """What a conversation another agent started begins with: the message it was started with, and its sender."""
+    AGY_SENDER_PATTERN = re.compile(r"\[Message\] [^\n]*? sender=(?P<sender>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
+    """How much of a transcript's head is read for the step it begins with."""
+    AGY_HEAD_BYTES = 64 * 1024
 
     @classmethod
     def claude_shaped(cls, map_payload: dict[str, object]) -> dict[str, object]:
@@ -800,6 +804,30 @@ class AgyHook:
             map_output["decision"] = "continue"
             map_output["reason"] = RookClient.CLIENT_MESSAGE_SEPARATOR.join(list_reasons)
         return map_output
+
+    @classmethod
+    def subagent_parent(cls, map_payload: dict[str, object]) -> str:
+        """The agent that started an Antigravity subagent, whose conversation fires hooks of its own that name
+        no parent: the sender of the message its transcript's first step holds.
+
+        Args:
+            map_payload: the hook's payload, as Claude Code's
+
+        Returns:
+            the parent's conversation; empty for a conversation no agent started, or one not yet written
+        """
+        path = str(map_payload.get("transcript_path") or "")
+        if not path:
+            return ""
+        try:
+            with open(path, "rb") as handle:
+                first = handle.read(cls.AGY_HEAD_BYTES).decode("utf-8", errors="replace").split("\n", 1)[0]
+            map_step = json.loads(first)
+        except (OSError, ValueError):
+            return ""
+        content = map_step.get("content") if isinstance(map_step, dict) else None
+        match = cls.AGY_SENDER_PATTERN.search(content) if isinstance(content, str) else None
+        return match.group("sender") if match else ""
 
     @staticmethod
     def contexts_of(map_output: dict[str, object]) -> list[str]:
@@ -4559,9 +4587,15 @@ class RookClient:
             the step to hand the agent, as a reason to keep going; empty for none
         """
         session_id = mapper.session_id
+        hook = str(map_payload.get("hook_event_name") or "")
+        if mapper.harness == AgyHook.AGY_HARNESS:
+            parent = AgyHook.subagent_parent(map_payload)
+            if parent:
+                return cls._run_agy_subagent(parent, hook, map_payload, list_warnings)
+            if not map_payload.get("prompt") and CookbookRun.noted(session_id) is None:
+                return []
         if not session_id or "~" in session_id or AgentPane.of(session_id) is None:
             return []
-        hook = str(map_payload.get("hook_event_name") or "")
         project = str(map_payload.get("cwd") or "")
         try:
             if LegacyCawRun.is_active(session_id):
@@ -4582,6 +4616,45 @@ class RookClient:
         except (OSError, ValueError) as err:
             EventQueue.log(f"cookbook program of {session_id} stopped on {type(err).__name__}: {getattr(err, 'message', err)}")
             return []
+        return cls._taken(map_output, list_contexts, list_warnings)
+
+    @classmethod
+    def _run_agy_subagent(
+        cls,
+        parent: str,
+        hook: str,
+        map_payload: dict[str, object],
+        list_warnings: list[str],
+    ) -> list[str]:
+        """Pass an Antigravity subagent's turn end or tool call to the run its parent's session drives, which
+        takes it as a subagent's (runa-rt finds the parent itself); a subagent never starts a run of its own.
+
+        Args:
+            parent: the conversation that started the subagent
+            hook: the hook's event, as Claude Code names it
+            map_payload: the hook's payload
+            list_warnings: what to show the user, added to
+
+        Returns:
+            the job's next step, as a reason to keep the subagent going; empty for none
+        """
+        if hook not in (cls.CLIENT_STOP_HOOK, cls.CLIENT_TOOL_DONE_HOOK) or CookbookRun.noted(parent) is None:
+            return []
+        try:
+            map_output = RookRuntime.hook(AgyHook.AGY_HARNESS, hook, map_payload)
+        except (RookClientError, OSError, ValueError) as err:
+            EventQueue.log(f"cookbook program of {parent} stopped on its subagent's {hook}: {err}")
+            return []
+        return cls._taken(map_output, [], list_warnings)
+
+    @staticmethod
+    def _taken(
+        map_output: dict[str, object],
+        list_contexts: list[str],
+        list_warnings: list[str],
+    ) -> list[str]:
+        """Take what runa-rt printed for a hook: its context and warnings into the lists, and the text that
+        keeps the agent going as the result."""
         map_specific = map_output.get("hookSpecificOutput")
         if isinstance(map_specific, dict) and map_specific.get("additionalContext"):
             list_contexts.append(str(map_specific["additionalContext"]))

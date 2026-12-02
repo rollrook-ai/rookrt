@@ -934,6 +934,8 @@ elif sys.argv[1:4] == ["hook", "agy", "UserPromptSubmit"]:
     print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "Standing rules of cookbook pb:\n- be brief"}}]}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "Stop":
     print(json.dumps({"decision": "block", "reason": "[cookbook pb, line 2] Step one.", "systemMessage": "cookbook warning: w"}))
+elif sys.argv[1] == "hook" and sys.argv[3] == "SubagentStop":
+    print(json.dumps({"decision": "block", "reason": "[cookbook pb, line 5] Job step."}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "Standing rules of cookbook pb:\n- be brief"}}))
 elif sys.argv[1] == "debug-request":
@@ -1064,6 +1066,51 @@ class CookbookRunTest(FakeRunaRtTest):
         start = list_calls[0]["argv"]
         self.assertEqual(start[start.index("--harness") + 1], "agy")
         self.assertEqual(json.loads(list_calls[1]["stdin"])["prompt"], "go")
+
+    def test_an_agy_subagent_goes_to_its_parents_run_and_starts_none_of_its_own(self) -> None:
+        subagent = "67537f5e-2e4e-4468-b150-f1035a115d36"
+        transcript = self.home / "sub" / "transcript_full.jsonl"
+
+        def sub_hook(map_payload: dict[str, object]) -> str:
+            stdout = io.StringIO()
+            payload = {"conversationId": subagent, "cwd": str(self.home), "lastUserInput": "",
+                       "transcriptPath": str(transcript), **map_payload}
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                    mock.patch.object(sys, "stdout", stdout), \
+                    mock.patch.object(rook_client.RookClient, "start_sender"):
+                self.assertEqual(rook_client.RookClient.hook("agy"), 0)
+            return stdout.getvalue()
+        self.assertEqual(sub_hook({"hookEventName": "SessionStart"}), "")
+        self.assertEqual(sub_hook({"hookEventName": "PreInvocation", "invocationNum": 0}), "")
+        self.assertEqual(self.list_calls(), [])
+        transcript.parent.mkdir(parents=True)
+        message = (
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T05:48:56Z sender=" + SESSION
+            + " priority=MESSAGE_PRIORITY_HIGH content=[rook job j1 of cookbook pb] You carry out task ship.check\n"
+        )
+        transcript.write_text(json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": message}) + "\n")
+        self.assertEqual(rook_client.AgyHook.subagent_parent(rook_client.AgyHook.claude_shaped(
+            {"transcriptPath": str(transcript)})), SESSION)
+        self.assertEqual(sub_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}), "")
+        self.hook({"hook_event_name": "Stop"})
+        output = json.loads(sub_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}))
+        self.assertEqual(output["decision"], "continue")
+        self.assertIn("Step one.", output["reason"])
+        list_calls = self.list_calls()
+        self.assertEqual([call["argv"][:3] for call in list_calls], [["run", "start", "--program"], ["hook", "claude", "Stop"], ["hook", "agy", "Stop"]])
+        self.assertEqual(json.loads(list_calls[2]["stdin"])["session_id"], subagent)
+
+    def test_a_codex_subagent_turn_end_goes_to_the_run_and_its_step_keeps_it_going(self) -> None:
+        stdout = io.StringIO()
+        payload = {"session_id": SESSION, "cwd": str(self.home), "hook_event_name": "SubagentStop",
+                   "agent_id": "01a2354a", "agent_type": "default", "last_assistant_message": "ready"}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(rook_client.RookClient, "start_sender"):
+            self.assertEqual(rook_client.RookClient.hook("codex"), 0)
+        output = json.loads(stdout.getvalue())
+        self.assertEqual(output, {"decision": "block", "reason": "[cookbook pb, line 5] Job step."})
+        self.assertEqual([call["argv"][:3] for call in self.list_calls()][-1], ["hook", "codex", "SubagentStop"])
 
     def test_the_held_messages_and_the_step_go_in_one_reason(self) -> None:
         rook_client.Mailbox.put(SESSION, "d-1", "the api is up")

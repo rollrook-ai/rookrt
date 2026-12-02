@@ -236,6 +236,8 @@ rook_codex_event_hooks() {
   "PreToolUse":        [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook codex" } ] } ],
   "PostToolUse":       [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook codex" } ] } ],
   "PermissionRequest": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook codex" } ] } ],
+  "SubagentStart":     [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook codex" } ] } ],
+  "SubagentStop":      [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook codex" } ] } ],
   "Stop":              [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook codex" } ] } ],
   "SessionEnd":        [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook codex" } ] } ]
 }

@@ -144,6 +144,8 @@ class RookHooksToolTest(RookHomeTest):
         self.assertEqual(self.commands(map_codex), {"rook-agent", "rook-session", "rook-cookbook", "rook-client"})
         self.assertIn('$HOME/.local/bin/rook-agent set "$TMUX_PANE" wait', self.event_commands(map_codex, "PermissionRequest"))
         self.assertNotIn("StopFailure", map_codex["hooks"])
+        for event in ("SubagentStart", "SubagentStop"):
+            self.assertIn("$HOME/.local/bin/rook-client event hook codex", self.event_commands(map_codex, event))
 
     def test_agy_gets_rooks_hooks_as_a_plugin_installed_once_until_they_change(self) -> None:
         plugin = self.home / "config" / "rook" / "agy-plugin"
