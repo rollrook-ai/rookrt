@@ -263,8 +263,8 @@ checkout_skill() {
       fi
     fi
   done
-  unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
   if [ "$_co_got" -ne 1 ]; then
+    unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
     [ -n "$ROOK_FETCH_REASON" ] || ROOK_FETCH_REASON="could not fetch commit $_co_commit from $_co_repo"
     rm -rf "$_co_work"
     log "could not fetch $_co_repo: $ROOK_FETCH_REASON"
@@ -275,22 +275,29 @@ checkout_skill() {
   # taking it anyway would install something nobody asked for.
   _co_head="$(git -C "$_co_work" rev-parse FETCH_HEAD 2>/dev/null)" || _co_head=""
   if [ "$_co_attempt" = ref ] && [ "$_co_head" != "$_co_commit" ]; then
+    unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
     rm -rf "$_co_work"
     ROOK_FETCH_REASON="$_co_repo has no commit $_co_commit, and $_co_ref is at $_co_head"
     log "$ROOK_FETCH_REASON"
     return 1
   fi
 
+  # A blobless fetch leaves the files' contents on the remote, so checking
+  # them out fetches again: through the same bounded, prompt-free git and
+  # with the same token as the fetch, or it would stop at a password prompt.
   if [ -n "$_co_path" ]; then
-    git -C "$_co_work" checkout -q FETCH_HEAD -- "$_co_path" 2>>"$ROOK_LOG" || {
-      rm -rf "$_co_work"; ROOK_FETCH_REASON="$_co_repo has no $_co_path at $_co_commit"; log "$ROOK_FETCH_REASON"; return 1; }
+    timeout_git "$_co_work" checkout -q FETCH_HEAD -- "$_co_path" || {
+      unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
+      rm -rf "$_co_work"; ROOK_FETCH_REASON="could not check out $_co_path of $_co_repo at $_co_commit"; log "$ROOK_FETCH_REASON"; return 1; }
     _co_src="$_co_work/$_co_path"
   else
-    git -C "$_co_work" checkout -q FETCH_HEAD 2>>"$ROOK_LOG" || {
-      rm -rf "$_co_work"; return 1; }
+    timeout_git "$_co_work" checkout -q FETCH_HEAD || {
+      unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
+      rm -rf "$_co_work"; ROOK_FETCH_REASON="could not check out $_co_repo at $_co_commit"; log "$ROOK_FETCH_REASON"; return 1; }
     rm -rf "$_co_work/.git"
     _co_src="$_co_work"
   fi
+  unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
 
   mkdir -p "$(dirname "$_co_dest")" || { rm -rf "$_co_work"; return 1; }
   rm -rf "$_co_dest.partial"
