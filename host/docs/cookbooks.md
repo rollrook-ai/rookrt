@@ -53,7 +53,7 @@ there is no one directory all of them scan.
 |---|---|---|
 | Claude Code | `<project>/.claude/skills/` | |
 | codex | `<project>/.agents/skills/` | scanned from the working directory up to the repository root; `.codex/skills` is its old path and is no longer read |
-| gemini-cli | `<project>/.agents/skills/` | its documented alias for the same standard, so it shares codex's copy |
+| Antigravity (`agy`) | `<project>/.agents/skills/` | the workspace's skills, so it shares codex's copy |
 
 `<project>` is the git repository root when there is one, so a skill installed
 from a subdirectory is visible from anywhere in the project. Switching cookbooks
@@ -71,9 +71,10 @@ the cookbook fails rather than reporting it loaded.
 
 Claude Code and codex both inject a hook's `additionalContext` into the model at
 `SessionStart` and `UserPromptSubmit`, and that is what carries the cookbook's
-prompt and the roster of what was loaded. **gemini-cli has no hook system**, so it
-gets the skill files and nothing else — it will discover them, but it is not told
-the cookbook's instructions.
+prompt and the roster of what was loaded. Antigravity takes the same text as a
+system message its `SessionStart` and `PreInvocation` hooks add to the
+conversation (`injectSteps`); it has no event for a prompt, so its context hook
+runs before each model call and says the cookbook once, as the others do.
 
 The roster names each skill's on-disk directory rather than relying on the agent
 noticing a directory that changed after it started.

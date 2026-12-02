@@ -1,6 +1,6 @@
 # Session history
 
-Connecting a machine to roost, with `rook login` or `rook connect`, makes every Claude Code and codex session in your panes upload its
+Connecting a machine to roost, with `rook login` or `rook connect`, makes every Claude Code, codex and Antigravity session in your panes upload its
 own JSON transcript to a [roost](https://github.com/rollrook-ai/rollrook/blob/main/server/) server as you work.
 
 Only agents rook started count, and only they run rook's hooks ([hooks](hooks.md)): those started with `rook claude` or `rook codex`, which sets `ROOK_SESSION=1` in the agent's environment, and those roost starts in a window rook opens to launch an agent, which rook marks with the `@rook-session` option, as it marks the tmux sessions `rook new` opens (a launch sets `ROOK_SESSION=1` too, which counts anywhere). A plain `claude` or `codex`, even in a rook tab, runs no hook of rook's. Claude Code or codex run anywhere else, in another tmux session, a plain terminal or VS Code, is neither uploaded nor reported, and its pane's status is left alone. Upgrading marks the sessions and windows an older rook opened, by their names (`<user>-<name>` and `rook`), so agents running in them keep reporting; catching up on sessions under way (`rook-session adopt`) takes only those rook noted the pane of when they started. Of rook's agents, only the sessions you run count: Claude Code started in a terminal (`cli`) or in VS Code (`claude-vscode`), and codex. A session another program starts for itself, as an agent framework such as Raft (`raft`) or a script's `claude -p` (`sdk-cli`), is neither uploaded nor reported, and no cookbook is put into it; Claude Code names how a session was started in `CLAUDE_CODE_ENTRYPOINT` and in its transcript. To count others too, list every start to count in `~/.config/rook/config.json`, as `"entrypoints": ["cli", "claude-vscode", "sdk-cli"]`.
@@ -63,9 +63,12 @@ no requests.
 |---|---|---|
 | Claude Code | `~/.claude/projects/<project>/<session-id>.jsonl` | `oauthAccount.accountUuid` from `~/.claude.json` — the transcript carries none |
 | codex | `~/.codex/sessions/<y>/<m>/<d>/rollout-*-<session-id>.jsonl` | `creator_account_id` from the transcript's `session_meta` line |
+| Antigravity (`agy`) | `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl`, one step a line | none: its one account is in the system keyring, and its files say nothing of it |
 
 Uploads happen at turn boundaries — `SessionStart`, `Stop`, `StopFailure`,
-`PreCompact`, `SessionEnd` — never on tool calls. Alongside the transcript the
+`PreCompact`, `SessionEnd` — never on tool calls. Antigravity has only the first
+two, and no event for a session's end, so its sessions are never marked finished.
+Its sessions go up as the agent `agy`, the conversation's id as the session's. Alongside the transcript the
 client sends the working directory, the git branch, the account, and the machine
 the session ran on: short hostname, FQDN, OS, OS release, architecture and unix
 user. The same agent account is usually logged in on several boxes, so that is

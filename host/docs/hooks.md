@@ -1,6 +1,6 @@
 # Code-agent hooks
 
-rook learns what its agents do through their hooks: each turn's state for the status bar (`rook-agent`), the transcript upload (`rook-session upload`), the cookbook offered and carried over (`rook-cookbook`), and the events and cookbook runs sent to roost (`rook-client event hook`, which hands a cookbook's program on to `runa-rt hook`). Only the agents rook starts have them. A Claude Code or Codex you start by hand, in a terminal, VS Code or a tmux session of your own, runs none of rook's hooks.
+rook learns what its agents do through their hooks: each turn's state for the status bar (`rook-agent`), the transcript upload (`rook-session upload`), the cookbook offered and carried over (`rook-cookbook`), and the events and cookbook runs sent to roost (`rook-client event hook`, which hands a cookbook's program on to `runa-rt hook`). Only the agents rook starts have them. A Claude Code or Codex you start by hand, in a terminal, VS Code or a tmux session of your own, runs none of rook's hooks. Antigravity (`agy`) takes hooks from no command line, so rook's are a plugin every `agy` runs, and they do nothing in an `agy` rook did not start ([below](#antigravity)).
 
 ## Where they live
 
@@ -11,7 +11,7 @@ rook learns what its agents do through their hooks: each turn's state for the st
 | `~/.config/rook/claude-settings.json` | Claude Code, as `claude --settings <file>` | a settings file holding only `hooks`, keyed by event as in `settings.json` |
 | `~/.config/rook/codex-hooks.json` | rook, which hands each event's hooks to Codex as `codex -c hooks.<Event>=[...]` | Codex's `hooks.json`: `{"hooks": {"<Event>": [{"hooks": [{"type": "command", "command": "..."}]}]}}` |
 
-Both hold the status bar's hooks always, and the upload, cookbook and event hooks once the machine is connected to roost. The commands name rook's tools as `$HOME/.local/bin/rook-<tool>`, expanded by the hook's own shell as it fires. `rook-hooks remove` deletes both files.
+Both hold the status bar's hooks always, and the upload, cookbook and event hooks once the machine is connected to roost. The commands name rook's tools as `$HOME/.local/bin/rook-<tool>`, expanded by the hook's own shell as it fires. `rook-hooks remove` deletes both files, and rook's Antigravity plugin.
 
 ## How an agent gets them
 
@@ -22,6 +22,19 @@ Every place rook starts an agent passes them on the command line, before the har
 - `rook claude [args]` and `rook codex [args]`, which start the harness in the current pane as one of rook's agents (`ROOK_SESSION=1`), for an agent you start yourself in a rook tab. A plain `claude` or `codex` there has no hooks, and its tab shows no state.
 
 Codex runs a hook only once it is trusted. A hook given with `-c` is trusted the way Codex's `/hooks` trusts one: its hash, under `hooks.state."/<session-flags>/config.toml:<event>:<group>:<index>"` in the account's `config.toml` (`~/.codex/config.toml`, or the `CODEX_HOME` the agent starts with). rook writes those entries as it starts Codex, so nobody has to run `/hooks`; the hash is Codex's own, sha256 of the hook as Codex reads it (its event, matcher and handler with the timeout filled in) as sorted, compact JSON. The entries trust nothing but the exact commands rook passes on the command line, so an agent you start by hand still runs no hook of rook's.
+
+## Antigravity
+
+Antigravity CLI reads hooks only from a project's `.agents/hooks.json`, `~/.gemini/config/hooks.json` and the plugins installed in it; a `--settings` of its own does not take them. So `rook-hooks install` writes a plugin named `rook` to `~/.config/rook/agy-plugin/` (`plugin.json` and `hooks.json`, the same hooks as Claude Code's, as Antigravity names its events) and, where `agy` is installed, installs it with `agy plugin install`, which copies it to `~/.gemini/config/plugins/rook`. It installs it again only when what it wrote differs from the copy there; a plugin you turned off with `agy plugin disable rook` stays off. `rook-hooks remove` runs `agy plugin uninstall rook`.
+
+| Event | Hooks |
+|---|---|
+| `SessionStart` | `rook-agent set idle`, `rook-session upload agy`, `rook-cookbook session-start agy`, `rook-client event hook agy` |
+| `PreInvocation`, before each model call; the first of a turn (`invocationNum` 0) stands for the prompt | `rook-agent set busy`, `rook-cookbook context agy`, `rook-client event hook agy` |
+| `PostToolUse` (`matcher` `*`) | `rook-client event hook agy` |
+| `Stop` | `rook-agent set idle`, `rook-session upload agy`, `rook-client event hook agy` |
+
+Every `agy` runs the plugin, wherever it was started, so each command first ends at once, printing nothing, unless the agent was started by rook (`ROOK_SESSION=1`) or runs in a tmux pane, and the tools then do nothing in a pane rook did not open, as for the other harnesses: a plain `agy` in a terminal of your own reports nothing, and one in a rook tab reports like one `runa-rt agy` starts. There is no `PreToolUse` hook, as Antigravity takes an answer with no `decision` as a denial of the tool call, and nothing for an approval or a question the agent waits on, nor for a session's end, which Antigravity has no event for. Whether a session has rook's hooks is whether the plugin is installed and on (`RookHooks.is_agy_plugin_on`: its `hooks.json` under `~/.gemini/config/plugins/rook`, and no `"enabled": false` for it in `~/.gemini/config/config.json`).
 
 Raven needs neither file: RollRook starts it with `--setting-sources project` and the runa-rt hooks in its own workspace's `.claude/settings.json`, and Codex with `--ignore-user-config`. The agents Raven asks roost to start come through `spawn` like the others.
 

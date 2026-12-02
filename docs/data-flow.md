@@ -71,7 +71,7 @@ Because the fork's events carry the same numbers as the parent's up to the point
 | `harness`, `model` | the harness; the model of the agent's last model call before the point, else the one the hooks named |
 | `seq`, `atMs` | the event the point is just after and its time; transcript lines with a later timestamp are left out, so a past point shows the conversation as it was then. At the end nothing is left out |
 | `transcript` | the transcript read |
-| `contextTokens` | what the window held at the last model call before the point: for Claude Code the last assistant message's `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens`; for Codex the last `token_count` event's `last_token_usage` `input_tokens` (which counts the cached ones) and `output_tokens`; `null` when neither says |
+| `contextTokens` | what the window held at the last model call before the point: for Claude Code the last assistant message's `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens`; for Codex the last `token_count` event's `last_token_usage` `input_tokens` (which counts the cached ones) and `output_tokens`; for Antigravity the last model call's `input_tokens`, `cache_read_tokens` and `output_tokens`; `null` when none says |
 | `entries` | the latest entries, oldest first: `index` in the whole conversation, `atMs`, `role`, `text`, `tool`, `isTruncated`, `fromProgram`, `isCompactedAway` |
 | `omitted` | how many entries before them are left out |
 | `memory` | each memory file the harness loads for the working directory, as it reads now: `scope`, `path`, `text`, `bytes`, `isTruncated`, and `changedAfter` when it was changed after the point (never at the end) |
@@ -80,15 +80,15 @@ Because the fork's events carry the same numbers as the parent's up to the point
 
 An entry's `role` is one of these:
 
-| Role | Claude Code | Codex |
-|---|---|---|
-| `user` | a user message's text, a queued prompt | a user message, but Codex's own context (`<environment_context>`, AGENTS.md instructions) |
-| `assistant` | a text block | an assistant message |
-| `thinking` | a thinking block (`[redacted]` when redacted) | a reasoning item's summary |
-| `toolCall` | a `tool_use` block | a `function_call`, `custom_tool_call`, `local_shell_call` or `web_search_call` |
-| `toolResult` | a `tool_result` block | a call's output |
-| `system` | a meta user message (a Stop hook's feedback among them), a hook's added context, a system line with content, the mark of a compaction (`compact_boundary`) | a developer message, Codex's own context |
-| `summary` | a compaction's summary (`isCompactSummary`), a `summary` line | a `compacted` line |
+| Role | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| `user` | a user message's text, a queued prompt | a user message, but Codex's own context (`<environment_context>`, AGENTS.md instructions) | a `USER_INPUT` step's words, inside its `<USER_REQUEST>` |
+| `assistant` | a text block | an assistant message | a `PLANNER_RESPONSE` step's `content` |
+| `thinking` | a thinking block (`[redacted]` when redacted) | a reasoning item's summary | a `PLANNER_RESPONSE` step's `thinking` |
+| `toolCall` | a `tool_use` block | a `function_call`, `custom_tool_call`, `local_shell_call` or `web_search_call` | each of a `PLANNER_RESPONSE` step's `tool_calls` |
+| `toolResult` | a `tool_result` block | a call's output | any other step of the model's (`RUN_COMMAND`, `GENERIC`, …): its `content`, else its `error` |
+| `system` | a meta user message (a Stop hook's feedback among them), a hook's added context, a system line with content, the mark of a compaction (`compact_boundary`) | a developer message, Codex's own context | a `SYSTEM_MESSAGE` step: a hook's added context or a Stop hook's reason |
+| `summary` | a compaction's summary (`isCompactSummary`), a `summary` line | a `compacted` line | a `CHECKPOINT` step |
 
 `tool` names the tool of a call and of its result. A call's `text` is its input in short: its `command` (or `cmd`, a `bash -lc` wrapper taken off) for a shell, its `file_path` (or `notebook_path`, `path`) for an edit or a read, else its input as compact JSON. `fromProgram` marks a `user` or `system` entry that holds a prompt runa-rt handed the agent, or the program's text of one: a `told` event's `prompt` or `text`. `isCompactedAway` marks the entries before the last compaction before the point, no longer in the window as themselves.
 
@@ -105,8 +105,10 @@ The memory files, in the order the harness loads them:
 | | `auto` | `<config>/projects/<the working directory, each character but a letter or digit made ->/memory/*.md`, `MEMORY.md` first |
 | Codex | `user` | `<config>/AGENTS.override.md`, else `<config>/AGENTS.md` |
 | | `project` | `AGENTS.override.md`, else `AGENTS.md`, in each directory from the git root (else the working directory) down to the working directory |
+| Antigravity | `user` | `GEMINI.md`, then `AGENTS.md`, in `~/.gemini/config` |
+| | `project` | `GEMINI.md`, then `AGENTS.md`, in each directory from the git root (else the working directory) down to the working directory |
 
-Skills are `.claude/skills/*/SKILL.md` in the working directory and `<config>/skills/*/SKILL.md` for Claude Code, `.codex/skills/*/SKILL.md` and `<config>/skills/*/SKILL.md` for Codex.
+Skills are `.claude/skills/*/SKILL.md` in the working directory and `<config>/skills/*/SKILL.md` for Claude Code; `.agents/skills/*/SKILL.md` in each directory from the git root down to the working directory, and `<config>/skills/*/SKILL.md` for Codex or `~/.gemini/config/skills/*/SKILL.md` for Antigravity.
 
 In the debug protocol each frame's scopes also hold `Agent`, after `Run`: `model`; `context` (`N entries · T tokens`), whose parts are its entries, `[index] role` with its text, newest last; and `memory` (`N files`), whose parts are the files by path with their text. It is read at the end, for the agent of the frame's thread, and marked `expensive`, since it reads the transcript.
 
