@@ -7,7 +7,7 @@ use runa_rt_core::{
     EventBody, FlowError, Point, Transcript,
 };
 use serde_json::{Value as Json, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const STEPS: &str = r#"from runa import Do, Start
 
@@ -465,6 +465,33 @@ fn codexs_agents_files_are_found_from_the_git_root_an_override_standing_in() {
             ("project".to_string(), "sub override".to_string()),
         ]
     );
+}
+
+#[test]
+fn codexs_skills_are_found_in_agents_skills_from_the_git_root_down() {
+    let dir = TempDir::new("codex-skills");
+    let config = dir.path.join("codex");
+    let root = dir.path.join("repo");
+    let cwd = root.join("sub");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let skill = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    skill(
+        root.join(".agents/skills/cookbook/SKILL.md"),
+        "---\nname: cookbook\ndescription: Follow the cookbook\n---\n",
+    );
+    skill(cwd.join(".agents/skills/local/SKILL.md"), "no front matter");
+    skill(cwd.join(".codex/skills/stale/SKILL.md"), "not read");
+    skill(config.join("skills/mine/SKILL.md"), "no front matter");
+    let memory = AgentMemory {
+        harness: AgentHarness::Codex,
+        cwd,
+        config_dir: config,
+    };
+    let list_names: Vec<String> = memory.skills().into_iter().map(|skill| skill.name).collect();
+    assert_eq!(list_names, ["cookbook", "local", "mine"]);
 }
 
 #[test]

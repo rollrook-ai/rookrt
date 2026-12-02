@@ -61,6 +61,8 @@ impl AgentMemory {
     pub const MEMORY_AGENTS_FILE: &'static str = "AGENTS.md";
     /// Codex's instruction file that stands in for `AGENTS.md` in its directory.
     pub const MEMORY_AGENTS_OVERRIDE_FILE: &'static str = "AGENTS.override.md";
+    /// The folder of the agent skills standard, which Codex reads skills from.
+    pub const MEMORY_SHARED_SKILLS_DIR: &'static str = ".agents";
     /// A skill's file, in its directory.
     pub const MEMORY_SKILL_FILE: &'static str = "SKILL.md";
 
@@ -80,16 +82,27 @@ impl AgentMemory {
             .collect()
     }
 
-    /// The skills installed for the project and for the user, by name within each.
+    /// The skills installed for the project and for the user, by name within each: Claude Code's in
+    /// the working directory's `.claude/skills`, Codex's in the `.agents/skills` of each directory from
+    /// the git root down to the working directory, where rook installs a cookbook's skills for it.
     pub fn skills(&self) -> Vec<SkillInfo> {
-        let project_dir = match self.harness {
-            AgentHarness::Claude => self.cwd.join(".claude").join("skills"),
-            AgentHarness::Codex => self.cwd.join(".codex").join("skills"),
+        let mut list_dirs = match self.harness {
+            AgentHarness::Claude => vec![self.cwd.join(".claude").join("skills")],
+            AgentHarness::Codex => AgentMemory::dirs_down_to(&self.cwd, Some(&self.git_root_or_cwd()))
+                .into_iter()
+                .map(|dir| dir.join(AgentMemory::MEMORY_SHARED_SKILLS_DIR).join("skills"))
+                .collect(),
         };
-        [project_dir, self.config_dir.join("skills")]
-            .iter()
-            .flat_map(|dir| AgentMemory::skills_in(dir))
-            .collect()
+        list_dirs.push(self.config_dir.join("skills"));
+        list_dirs.iter().flat_map(|dir| AgentMemory::skills_in(dir)).collect()
+    }
+
+    /// The git root above the working directory, or the working directory outside a repository.
+    fn git_root_or_cwd(&self) -> PathBuf {
+        self.cwd
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .map_or_else(|| self.cwd.clone(), Path::to_path_buf)
     }
 
     /// The name Claude Code keeps a project's files under in its config folder: the directory's
@@ -150,12 +163,7 @@ impl AgentMemory {
             }
         };
         let mut list_paths = vec![("user", pick(&self.config_dir))];
-        let git_root = self
-            .cwd
-            .ancestors()
-            .find(|dir| dir.join(".git").exists())
-            .map(Path::to_path_buf);
-        let top = git_root.unwrap_or_else(|| self.cwd.clone());
+        let top = self.git_root_or_cwd();
         for dir in AgentMemory::dirs_down_to(&self.cwd, Some(&top)) {
             list_paths.push(("project", pick(&dir)));
         }
