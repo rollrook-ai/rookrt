@@ -33,3 +33,8 @@ panic = "deny"
 
 [profile.release]
 lto = true
+
+[patch."https://github.com/rollrook-ai/runa-cc.git"]
+runa-bin = { path = "../runa-cc-sdk/crates/runa-bin" }
+runa-eval = { path = "../runa-cc-sdk/crates/runa-eval" }
+runa-cc = { path = "../runa-cc-sdk/crates/runa-cc" }
