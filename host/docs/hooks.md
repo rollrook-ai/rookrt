@@ -36,7 +36,7 @@ Antigravity CLI reads hooks only from a project's `.agents/hooks.json`, `~/.gemi
 
 Every `agy` runs the plugin, wherever it was started, so each command first ends at once, printing nothing, unless the agent was started by rook (`ROOK_SESSION=1`) or runs in a tmux pane, and the tools then do nothing in a pane rook did not open, as for the other harnesses: a plain `agy` in a terminal of your own reports nothing, and one in a rook tab reports like one `runa-rt agy` starts. There is no `PreToolUse` hook, as Antigravity takes an answer with no `decision` as a denial of the tool call, and nothing for an approval or a question the agent waits on, nor for a session's end, which Antigravity has no event for. Whether a session has rook's hooks is whether the plugin is installed and on (`RookHooks.is_agy_plugin_on`: its `hooks.json` under `~/.gemini/config/plugins/rook`, and no `"enabled": false` for it in `~/.gemini/config/config.json`).
 
-Raven needs neither file: RollRook starts it with `--setting-sources project` and the runa-rt hooks in its own workspace's `.claude/settings.json`, and Codex with `--ignore-user-config`. The agents Raven asks roost to start come through `spawn` like the others.
+Raven needs none of rook's hooks: RollRook gives it the runa-rt hooks itself, in its own workspace — Claude Code with `--setting-sources project` and `.claude/settings.json`, Codex with `--ignore-user-config` and `-c hooks.<Event>=…` on each `codex exec`, Antigravity in the workspace's `.agents/hooks.json` — each going through `rollrook-mail runa-hook`, which names the run by Raven's conversation. The agents Raven asks roost to start come through `spawn` like the others.
 
 ## Skills and memory
 
