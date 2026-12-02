@@ -1,14 +1,17 @@
 use crate::event::ShResult;
-use crate::windows::{RecordedWindows, RollRookWindows, Window, WindowHost};
+use crate::rollrook::{RecordedRollRook, RollRookClient, RollRookHost};
+use crate::windows::{RecordedWindows, Window, WindowHost};
+use runa_bin::Constant;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// What a program reaches outside itself without the agent: where its `sh` commands run, and the
-/// window host its window queries ask. The runtime reaches both through this, so a test gives
-/// scripted results and a replay gives the results the log recorded, and neither spawns a process.
+/// What a program reaches outside itself without the agent: where its `sh` commands run, the
+/// window host its window queries ask, and RollRook, which its calls of `rollrook` ask. The
+/// runtime reaches them through this, so a test gives scripted results and a replay gives the
+/// results the log recorded, and neither spawns a process nor asks RollRook.
 pub trait Shell {
     /// Run a command in the project and say what it gave. A command that cannot start, or runs
     /// past its time, gives a result that is not `ok`, with code -1: failing is a result here.
@@ -19,6 +22,12 @@ pub trait Shell {
     fn window_host(&mut self) -> Option<&mut dyn WindowHost> {
         None
     }
+
+    /// RollRook on this machine, if it runs here. None by default, where a call of `rollrook`
+    /// raises `Failure("no RollRook here")`.
+    fn rollrook_host(&mut self) -> Option<&mut dyn RollRookHost> {
+        None
+    }
 }
 
 /// Runs commands with `/bin/sh -c` in the project, ten minutes at most, keeping the last
@@ -26,8 +35,8 @@ pub trait Shell {
 #[derive(Debug, Clone)]
 pub struct SystemShell {
     timeout: Duration,
-    /// RollRook's window host, where RollRook runs.
-    windows: Option<RollRookWindows>,
+    /// RollRook, its window host and its calls, where RollRook runs.
+    rollrook: Option<RollRookClient>,
 }
 
 /// Gives back, in order, the results a run's log recorded, for a replay.
@@ -35,6 +44,7 @@ pub struct SystemShell {
 pub struct RecordedShell {
     list_results: VecDeque<ShResult>,
     windows: RecordedWindows,
+    rollrook: RecordedRollRook,
     /// The commands asked for that the log held no result for.
     pub list_missing: Vec<String>,
 }
@@ -45,6 +55,8 @@ pub struct ScriptedShell {
     list_rules: Vec<(String, ShResult)>,
     /// The windows its window host finds, query by query; no host when none.
     windows: Option<RecordedWindows>,
+    /// The answers its RollRook gives, call by call; no RollRook when none.
+    rollrook: Option<RecordedRollRook>,
     /// The commands asked for, in order.
     pub list_commands: Vec<String>,
 }
@@ -62,7 +74,7 @@ impl SystemShell {
     pub fn new() -> SystemShell {
         SystemShell {
             timeout: SystemShell::SHELL_TIMEOUT,
-            windows: RollRookWindows::find(),
+            rollrook: RollRookClient::find(),
         }
     }
 
@@ -70,7 +82,7 @@ impl SystemShell {
     pub fn with_timeout(timeout: Duration) -> SystemShell {
         SystemShell {
             timeout,
-            windows: RollRookWindows::find(),
+            rollrook: RollRookClient::find(),
         }
     }
 
@@ -105,9 +117,15 @@ impl Default for SystemShell {
 
 impl Shell for SystemShell {
     fn window_host(&mut self) -> Option<&mut dyn WindowHost> {
-        self.windows
+        self.rollrook
             .as_mut()
-            .map(|windows| windows as &mut dyn WindowHost)
+            .map(|rollrook| rollrook as &mut dyn WindowHost)
+    }
+
+    fn rollrook_host(&mut self) -> Option<&mut dyn RollRookHost> {
+        self.rollrook
+            .as_mut()
+            .map(|rollrook| rollrook as &mut dyn RollRookHost)
     }
 
     fn run(&mut self, command: &str, project: &str) -> ShResult {
@@ -171,16 +189,26 @@ impl RecordedShell {
         RecordedShell {
             list_results: list_results.into(),
             windows: RecordedWindows::default(),
+            rollrook: RecordedRollRook::default(),
             list_missing: Vec::new(),
         }
     }
 
     /// A shell giving these results, and these windows to the window queries, each in order.
-    pub fn with_windows(list_results: Vec<ShResult>, list_found: Vec<Vec<Window>>) -> RecordedShell {
+    pub fn with_windows(
+        list_results: Vec<ShResult>,
+        list_found: Vec<Vec<Window>>,
+    ) -> RecordedShell {
         RecordedShell {
             windows: RecordedWindows::new(list_found),
             ..RecordedShell::new(list_results)
         }
+    }
+
+    /// The shell giving, besides, these answers to the calls of `rollrook`, in order.
+    pub fn with_answers(mut self, list_answers: Vec<Result<Constant, String>>) -> RecordedShell {
+        self.rollrook = RecordedRollRook::new(list_answers);
+        self
     }
 
     /// How many recorded results are left.
@@ -192,6 +220,10 @@ impl RecordedShell {
 impl Shell for RecordedShell {
     fn window_host(&mut self) -> Option<&mut dyn WindowHost> {
         Some(&mut self.windows)
+    }
+
+    fn rollrook_host(&mut self) -> Option<&mut dyn RollRookHost> {
+        Some(&mut self.rollrook)
     }
 
     fn run(&mut self, command: &str, _project: &str) -> ShResult {
@@ -222,6 +254,12 @@ impl ScriptedShell {
         self
     }
 
+    /// Give the shell a RollRook answering its calls with these, in order.
+    pub fn with_rollrook(mut self, list_answers: Vec<Result<Constant, String>>) -> ScriptedShell {
+        self.rollrook = Some(RecordedRollRook::new(list_answers));
+        self
+    }
+
     /// Give a result to every command containing a text; the rule given last wins.
     pub fn on(mut self, fragment: &str, ok: bool, out: &str) -> ScriptedShell {
         self.list_rules.push((
@@ -244,6 +282,12 @@ impl Shell for ScriptedShell {
             .map(|windows| windows as &mut dyn WindowHost)
     }
 
+    fn rollrook_host(&mut self) -> Option<&mut dyn RollRookHost> {
+        self.rollrook
+            .as_mut()
+            .map(|rollrook| rollrook as &mut dyn RollRookHost)
+    }
+
     fn run(&mut self, command: &str, _project: &str) -> ShResult {
         self.list_commands.push(command.to_string());
         self.list_rules
@@ -263,51 +307,6 @@ impl Shell for ScriptedShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn rollrooks_host_asks_over_its_socket_and_reads_the_windows_found() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-        let dir = std::env::temp_dir().join(format!("runa-rt-windows-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("c.sock");
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            let mut stream = stream;
-            writeln!(
-                stream,
-                r#"{{"windows":{{"listWindows":[{{"id":"7","app":"Safari","title":"Docs"}}]}}}}"#
-            )
-            .unwrap();
-            line
-        });
-        let mut host = RollRookWindows::at(socket.clone());
-        let found = host.app_windows("Safari").unwrap();
-        assert_eq!(
-            found,
-            vec![Window {
-                id: "7".to_string(),
-                app: "Safari".to_string(),
-                title: "Docs".to_string(),
-            }]
-        );
-        let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
-        assert_eq!(request, serde_json::json!({"windows": {"query": {"app": {"name": "Safari"}}}}));
-        std::fs::remove_file(&socket).unwrap();
-        assert_eq!(
-            host.stage_windows(),
-            Err(Window::WINDOW_NO_HOST.to_string())
-        );
-        assert_eq!(
-            RollRookWindows::read_answer(r#"{"failure":{"message":"no stage"}}"#),
-            Err("no stage".to_string())
-        );
-    }
 
     #[test]
     fn a_command_runs_in_the_project_and_keeps_its_output_and_status() {

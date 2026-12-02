@@ -2,9 +2,9 @@ use crate::error::RunError;
 use crate::event::{Event, EventBody, Input, ShResult};
 use crate::machine::{Env, Machine};
 use crate::shell::RecordedShell;
-use crate::windows::Window;
 use crate::state::RunState;
-use runa_bin::RunaBin;
+use crate::windows::Window;
+use runa_bin::{Constant, RunaBin};
 
 /// Rebuilds a run from its event log: the inputs are fed again, in order, to a run of the same
 /// program, with every `sh` given the result the log recorded, and every event the run writes again
@@ -118,7 +118,21 @@ impl<'a> Replay<'a> {
                 _ => None,
             })
             .collect();
-        let mut shell = RecordedShell::with_windows(list_results, list_found);
+        let list_answers: Vec<Result<Constant, String>> = list_events
+            .iter()
+            .filter(|event| event.seq > from && until.is_none_or(|until| event.seq <= until))
+            .filter_map(|event| match &event.body {
+                EventBody::RollRookCalled {
+                    answer, failure, ..
+                } => Some(match failure {
+                    Some(failure) => Err(failure.clone()),
+                    None => Ok(answer.clone().unwrap_or(Constant::None)),
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut shell =
+            RecordedShell::with_windows(list_results, list_found).with_answers(list_answers);
         if let Some(until) = until {
             machine.stop_at(until);
         }

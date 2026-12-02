@@ -22,6 +22,7 @@ mod machine;
 mod memory;
 mod prompt;
 mod replay;
+mod rollrook;
 mod run_prompt;
 mod shell;
 mod state;
@@ -52,6 +53,9 @@ pub use glob::Glob;
 pub use machine::{Env, Machine, Reply};
 pub use memory::{AgentMemory, MemoryFile, SkillInfo};
 pub use replay::{Replay, ReplayError};
+pub use rollrook::{
+    RecordedRollRook, RollRookClient, RollRookHost, RollRookRequest, RollRookSender,
+};
 pub use runa_bin::Constant;
 pub use runa_eval::Failure;
 pub use shell::{RecordedShell, ScriptedShell, Shell, SystemShell};
@@ -64,4 +68,4 @@ pub use store::{OpenRun, RunStore, StoreError};
 pub use transcript::{AgentEntry, EntryRole, Transcript};
 pub use typed::Typed;
 pub use view::{FrameView, Inspection, ThreadView};
-pub use windows::{RecordedWindows, RollRookWindows, Window, WindowHost, WindowPick};
+pub use windows::{RecordedWindows, Window, WindowHost, WindowPick};
