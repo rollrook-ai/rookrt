@@ -710,8 +710,13 @@ echo "── live link ───────────────────
 ROOK_VENV="$HOME/.local/share/rook/venv"
 ROOK_WEBSOCKETS_SPEC='websockets>=13,<17'
 ROOK_LINK_READY=1
+# a venv made where ensurepip was missing has python but no pip, and is made again
+if [ -x "$ROOK_VENV/bin/python" ] && ! "$ROOK_VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+  rm -rf "$ROOK_VENV"
+fi
 if [ ! -x "$ROOK_VENV/bin/python" ] && ! python3 -m venv "$ROOK_VENV"; then
-  warn "Could not create $ROOK_VENV (on Debian: apt install python3-venv); rook-link stays off"
+  rm -rf "$ROOK_VENV"
+  warn "Could not create $ROOK_VENV (on Debian and Ubuntu: apt install python3-venv); rook-link stays off"
   ROOK_LINK_READY=0
 fi
 if [ "$ROOK_LINK_READY" -eq 1 ] &&
