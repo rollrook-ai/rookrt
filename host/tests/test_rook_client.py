@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -164,6 +165,82 @@ class HookEventMapperTest(RookHomeTest):
         self.assertEqual(rook_client.HookEventMapper("claude", {"hook_event_name": "Stop"}).events(), [])
 
 
+class CodexResourceTest(RookHomeTest):
+    """What a Codex session does to skills and memory, from its hooks as Codex 0.163 sends them: shell commands
+    and patches as `Bash` and `apply_patch`, each with its `command`."""
+
+    def codex_events(self, hook: str, **map_fields: object) -> list[dict[str, object]]:
+        list_events = self.events(hook, harness="codex", cwd=str(self.home / "repo"), **map_fields)
+        return [event for event in list_events if event["verb"] != "state"]
+
+    def test_reading_a_skills_instructions_uses_it(self) -> None:
+        command = "sed -n '1,200p' .agents/skills/release/SKILL.md"
+        [event] = self.codex_events("PostToolUse", tool_name="Bash", tool_input={"command": command})
+        self.assertEqual(event["verb"], "uses")
+        self.assertEqual(event["object"], {"kind": "skill", "name": "release"})
+
+    def test_reading_an_accounts_and_a_system_skill_uses_them(self) -> None:
+        command = f"cat {self.home}/codex/skills/lint/SKILL.md ~/.codex/skills/.system/imagegen/SKILL.md"
+        list_events = self.codex_events("PostToolUse", tool_name="Bash", tool_input={"command": command})
+        self.assertEqual([event["object"]["name"] for event in list_events], ["lint", "imagegen"])
+
+    def test_a_command_given_as_words_is_read_too(self) -> None:
+        list_command = ["bash", "-lc", "head -50 ~/.agents/skills/deploy/SKILL.md"]
+        [event] = self.codex_events("PostToolUse", tool_name="exec_command", tool_input={"cmd": list_command})
+        self.assertEqual(event["object"], {"kind": "skill", "name": "deploy"})
+
+    def test_a_skill_called_for_in_the_prompt_is_used_when_it_exists(self) -> None:
+        skill = self.home / "repo" / ".agents" / "skills" / "release" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: release\n---\n")
+        list_events = self.codex_events("UserPromptSubmit", prompt="use $release, then echo $HOME")
+        self.assertEqual([event["object"]["name"] for event in list_events], ["release"])
+
+    def test_patching_a_skill_updates_it(self) -> None:
+        patch = "*** Begin Patch\n*** Update File: .agents/skills/release/SKILL.md\n@@\n-a\n+b\n*** End Patch\n"
+        [event] = self.codex_events("PostToolUse", tool_name="apply_patch", tool_input={"command": patch})
+        self.assertEqual(event["verb"], "updated")
+        self.assertEqual(event["object"], {"kind": "skill", "name": "release"})
+        self.assertEqual(event["detail"]["path"], f"{self.home}/repo/.agents/skills/release/SKILL.md")
+
+    def test_patching_agents_md_writes_the_projects_memory(self) -> None:
+        agents = self.home / "repo" / "AGENTS.md"
+        agents.parent.mkdir(parents=True)
+        agents.write_text("Run the tests with make test.\n")
+        patch = "*** Begin Patch\n*** Update File: AGENTS.md\n@@\n+Run the tests with make test.\n*** End Patch\n"
+        [event] = self.codex_events("PostToolUse", tool_name="apply_patch", tool_input={"command": patch})
+        self.assertEqual(event["verb"], "wrote")
+        self.assertEqual(event["object"]["kind"], "memory")
+        self.assertEqual(event["object"]["name"], "repo/AGENTS.md")
+        self.assertEqual(event["detail"]["text"], "Run the tests with make test.\n")
+        self.assertEqual(event["detail"]["path"], str(agents))
+        self.assertEqual(event["detail"]["project"], re.sub(r"[^A-Za-z0-9]", "-", str(agents.parent)))
+
+    def test_the_accounts_agents_md_is_memory_of_no_one_project(self) -> None:
+        (self.home / "codex").mkdir()
+        command = f"cat >> {self.home}/codex/AGENTS.md <<'EOF'\nPrefer rg.\nEOF"
+        [event] = self.codex_events("PostToolUse", tool_name="Bash", tool_input={"command": command})
+        self.assertEqual(event["verb"], "wrote")
+        self.assertEqual(event["detail"]["project"], "")
+
+    def test_a_patch_applied_through_the_shell_is_an_edit_not_a_read(self) -> None:
+        patch = "*** Begin Patch\n*** Add File: .agents/skills/new/SKILL.md\n+hi\n*** End Patch\n"
+        [event] = self.codex_events("PostToolUse", tool_name="Bash", tool_input={"command": f"apply_patch <<'EOF'\n{patch}EOF\n"})
+        self.assertEqual((event["verb"], event["object"]["name"]), ("updated", "new"))
+
+    def test_deleting_agents_md_writes_no_memory(self) -> None:
+        patch = "*** Begin Patch\n*** Delete File: AGENTS.md\n*** End Patch\n"
+        self.assertEqual(self.codex_events("PostToolUse", tool_name="apply_patch", tool_input={"command": patch}), [])
+
+    def test_other_commands_and_files_say_nothing(self) -> None:
+        self.assertEqual(self.codex_events("PostToolUse", tool_name="Bash", tool_input={"command": "ls > out.txt 2>&1"}), [])
+        self.assertEqual(self.codex_events("PostToolUse", tool_name="Bash", tool_input={"command": "cat README.md"}), [])
+
+    def test_claude_code_keeps_agents_md_out_of_memory(self) -> None:
+        list_events = self.events("PostToolUse", tool_name="Write", tool_input={"file_path": "/srv/api/AGENTS.md"})
+        self.assertEqual([event["verb"] for event in list_events], ["state"])
+
+
 class AgyHookTest(RookHomeTest):
     """Antigravity's hooks read as Claude Code's: its names, its prompt as the first model call of a turn, and
     a failed turn by how it stopped."""
@@ -202,6 +279,52 @@ class AgyHookTest(RookHomeTest):
         [event] = [item for item in list_events if item["verb"] == "updated"]
         self.assertEqual(event["object"], {"kind": "skill", "name": "release"})
         self.assertEqual(event["detail"]["path"], path)
+
+    def resource_events(self, event: str, **map_fields: object) -> list[dict[str, object]]:
+        return [item for item in self.agy_events(event, **map_fields) if item["verb"] != "state"]
+
+    def test_viewing_a_skills_instructions_uses_it(self) -> None:
+        cases = [
+            ("view_file", {"AbsolutePath": f"{self.home}/repo/.agents/skills/release/SKILL.md"}, "release"),
+            ("read_file", {"Path": f"{self.home}/.gemini/config/skills/lint/SKILL.md"}, "lint"),
+            ("run_command", {"CommandLine": f"cat {self.home}/repo/.agents/skills/deploy/SKILL.md"}, "deploy"),
+        ]
+        for tool, map_args, name in cases:
+            with self.subTest(tool=tool):
+                [event] = self.resource_events("PostToolUse", toolCall={"name": tool, "args": map_args})
+                self.assertEqual(event["verb"], "uses")
+                self.assertEqual(event["object"], {"kind": "skill", "name": name})
+
+    def test_viewing_a_skills_other_files_says_nothing(self) -> None:
+        path = f"{self.home}/repo/.agents/skills/release/notes.md"
+        self.assertEqual(self.resource_events("PostToolUse", toolCall={"name": "view_file", "args": {"AbsolutePath": path}}), [])
+
+    def test_a_skill_called_for_as_a_slash_command_is_used(self) -> None:
+        skill = self.home / ".gemini" / "config" / "skills" / "release" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: release\n---\n")
+        [event] = self.resource_events("PreInvocation", invocationNum=0, lastUserInput="/release now", cwd=str(self.home))
+        self.assertEqual(event["object"], {"kind": "skill", "name": "release"})
+        self.assertEqual(self.resource_events("PreInvocation", invocationNum=0, lastUserInput="/model", cwd=str(self.home)), [])
+
+    def test_writing_gemini_md_or_agents_md_writes_memory(self) -> None:
+        for file_name in ("GEMINI.md", "AGENTS.md"):
+            with self.subTest(file_name=file_name):
+                path = self.home / "repo" / file_name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("Use pnpm.\n")
+                [event] = self.resource_events(
+                    "PostToolUse",
+                    toolCall={"name": "edit_file", "args": {"Path": str(path), "Target": "a", "Replacement": "b"}},
+                )
+                self.assertEqual(event["verb"], "wrote")
+                self.assertEqual(event["object"]["name"], f"repo/{file_name}")
+                self.assertEqual(event["detail"]["text"], "Use pnpm.\n")
+
+    def test_the_global_gemini_md_is_memory_of_no_one_project(self) -> None:
+        path = f"{self.home}/.gemini/GEMINI.md"
+        [event] = self.resource_events("PostToolUse", toolCall={"name": "write_to_file", "args": {"TargetFile": path}})
+        self.assertEqual((event["verb"], event["detail"]["project"]), ("wrote", ""))
 
     def test_the_payload_keeps_antigravitys_fields_beside(self) -> None:
         map_shaped = rook_client.AgyHook.claude_shaped(

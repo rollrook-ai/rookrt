@@ -817,9 +817,25 @@ class AgyHook:
 class HookEventMapper:
     """Turns one hook payload of a code agent into the events roost takes, following docs/resources.md."""
 
+    """Claude Code's memory directory, `~/.claude/projects/<project>/memory/`."""
     MAPPER_MEMORY_PATTERN = re.compile(r"/projects/(?P<project>[^/]+)/memory/(?P<file>[^/]+\.md)$")
-    MAPPER_SKILL_PATTERN = re.compile(r"/\.(?:claude|agents)/skills/(?P<name>[^/]+)/")
-    """The tools that write a file: Claude Code's and Antigravity's."""
+    """A file in a skill's folder: a project's `.claude/skills` or `.agents/skills`, an account's (`~/.claude-<name>`,
+    `$CODEX_HOME`, Codex's own `.system` among them), Antigravity's `~/.gemini/config/skills`, or Codex's
+    `/etc/codex/skills`."""
+    MAPPER_SKILL_PATTERN = re.compile(
+        r"(?:/\.(?:claude[^/]*|agents|codex[^/]*)|/\.gemini/config|^/etc/codex)/skills/(?:\.system/)?(?P<name>[^/]+)/"
+    )
+    """The file a skill's instructions are in, which an agent reads to use the skill."""
+    MAPPER_SKILL_FILE = "SKILL.md"
+    """A skill's instructions named in a command, as `cat`, `sed -n` or `head` read them."""
+    MAPPER_SKILL_FILE_IN_COMMAND = re.compile(r"(?P<path>[^\s'\"`;|&<>()]*/SKILL\.md)(?![\w.])")
+    """The files each harness loads into every session as standing instructions, which an agent writes to keep
+    what it learned: Codex's and Antigravity's memory, by file name."""
+    MAPPER_MEMORY_FILES = {
+        "codex": frozenset({"AGENTS.md", "AGENTS.override.md"}),
+        "agy": frozenset({"GEMINI.md", "AGENTS.md"}),
+    }
+    """The tools that write a file named in their input: Claude Code's and Antigravity's."""
     MAPPER_WRITE_TOOLS = frozenset({
         "Write",
         "Edit",
@@ -831,6 +847,39 @@ class HookEventMapper:
         "write_file",
         "edit_file",
     })
+    """The tools that read a file named in their input: Antigravity's, by its current and its older names."""
+    MAPPER_READ_TOOLS = frozenset({"read_file", "view_file"})
+    """Codex's tool that edits files by a patch, given as its `command`."""
+    MAPPER_PATCH_TOOLS = frozenset({"apply_patch"})
+    """The tools that run a command: Claude Code's and Codex's `Bash` (Codex's name for `shell` and
+    `exec_command` in a hook), those two by their own names, and Antigravity's `run_command`."""
+    MAPPER_COMMAND_TOOLS = frozenset({"Bash", "shell", "exec_command", "run_command"})
+    """The keys a tool's input holds its command or patch under."""
+    MAPPER_COMMAND_KEYS = ("command", "cmd", "CommandLine", "input")
+    """The lines of a patch that name a file it adds, updates or deletes, and the one that deletes."""
+    MAPPER_PATCH_FILE_PATTERN = re.compile(r"^\s*\*\*\* (?P<op>Add|Update|Delete) File: (?P<path>.+?)\s*$", re.MULTILINE)
+    MAPPER_PATCH_DELETE = "Delete"
+    MAPPER_PATCH_BEGIN = "*** Begin Patch"
+    """A command that applies a patch through the shell, as Codex may run `apply_patch` with the patch."""
+    MAPPER_PATCH_COMMAND_PATTERN = re.compile(r"(?:^|[\s;&|('\"])(?:apply_patch|applypatch)(?=[\s'\"<]|$)")
+    """Where a command writes a file: a redirection's target, or `tee`'s."""
+    MAPPER_COMMAND_WRITE_PATTERN = re.compile(
+        r"(?:(?<![0-9&<>])>>?|\btee(?:\s+-a)?)\s*(?P<quote>['\"]?)(?P<path>[^\s'\";|&<>()]+)(?P=quote)"
+    )
+    """A skill the user calls for in the prompt: `$name` anywhere for Codex, `/name` at its start for Antigravity."""
+    MAPPER_PROMPT_SKILL_PATTERNS = {
+        "codex": re.compile(r"(?<![\w$])\$(?P<name>[A-Za-z0-9][\w.-]*)"),
+        "agy": re.compile(r"^\s*/(?P<name>[A-Za-z0-9][\w.-]*)"),
+    }
+    MAPPER_PROJECT_SKILLS = Path(".agents") / "skills"
+    MAPPER_CODEX_SYSTEM_SKILLS = ".system"
+    MAPPER_CODEX_HOME_ENV = "CODEX_HOME"
+    MAPPER_CODEX_HOME = ".codex"
+    MAPPER_CODEX_SHARED_SKILLS = Path("/etc/codex/skills")
+    MAPPER_AGY_HOME = Path(".gemini")
+    MAPPER_AGY_CONFIG = MAPPER_AGY_HOME / "config"
+    """What Claude Code puts in place of every other character of a project's path to name its folder."""
+    MAPPER_PROJECT_NAME_PATTERN = re.compile(r"[^A-Za-z0-9]")
     MAPPER_SKILL_TOOL = "Skill"
     MAPPER_MEMORY_TEXT_MAX_BYTES = 64 * 1024
     MAPPER_FRONTMATTER_NAME_PATTERN = re.compile(r"^name:\s*(?P<name>.+?)\s*$", re.MULTILINE)
@@ -959,38 +1008,181 @@ class HookEventMapper:
     def _resource_events(self, actor: dict[str, object]) -> list[dict[str, object]]:
         tool = str(self._map_payload.get("tool_name") or "")
         map_input = self._map_payload.get("tool_input")
+        if self._hook == "UserPromptSubmit":
+            return [self._uses_event(actor, name) for name in self._prompt_skills()]
         if not isinstance(map_input, dict):
             return []
         if self._hook == "PreToolUse" and tool == self.MAPPER_SKILL_TOOL:
             name = str(map_input.get("skill") or map_input.get("command") or map_input.get("name") or "").strip()
-            if name:
-                return [{"actor": actor, "verb": "uses", "at": self.now(), "object": {"kind": "skill", "name": name}}]
+            return [self._uses_event(actor, name)] if name else []
+        if self._hook != "PostToolUse":
             return []
-        if self._hook != "PostToolUse" or tool not in self.MAPPER_WRITE_TOOLS:
-            return []
-        path = str(map_input.get("file_path") or map_input.get("notebook_path") or "")
+        list_events: list[dict[str, object]] = []
+        set_written: set[str] = set()
+        for path, is_deleted in self._written_paths(tool, map_input):
+            event = self._written_event(actor, path, is_deleted)
+            if event is not None and path not in set_written:
+                list_events.append(event)
+            set_written.add(path)
+        set_used: set[str] = set()
+        for path in self._read_paths(tool, map_input):
+            skill = self._skill_of(path)
+            if (
+                skill
+                and Path(path).name == self.MAPPER_SKILL_FILE
+                and path not in set_written
+                and skill not in set_used
+            ):
+                set_used.add(skill)
+                list_events.append(self._uses_event(actor, skill))
+        return list_events
+
+    def _uses_event(self, actor: dict[str, object], name: str) -> dict[str, object]:
+        return {"actor": actor, "verb": "uses", "at": self.now(), "object": {"kind": "skill", "name": name}}
+
+    def _written_event(self, actor: dict[str, object], path: str, is_deleted: bool) -> dict[str, object] | None:
+        """The event for a file the agent wrote: a memory it wrote, or a skill it updated; None for any other."""
         memory = self.MAPPER_MEMORY_PATTERN.search(path)
         if memory:
-            return [self._memory_event(actor, path, memory.group("project"))]
-        skill = self.MAPPER_SKILL_PATTERN.search(path)
+            return self._memory_event(actor, path, memory.group("project"), "")
+        if Path(path).name in self.MAPPER_MEMORY_FILES.get(self._harness, frozenset()):
+            if is_deleted:
+                return None
+            folder = Path(path).parent
+            return self._memory_event(actor, path, self._instructions_project(folder), f"{folder.name}/{Path(path).name}")
+        skill = self._skill_of(path)
         if skill:
-            return [{
+            return {
                 "actor": actor,
                 "verb": "updated",
                 "at": self.now(),
-                "object": {"kind": "skill", "name": skill.group("name")},
+                "object": {"kind": "skill", "name": skill},
                 "detail": {"path": path},
-            }]
+            }
+        return None
+
+    def _skill_of(self, path: str) -> str:
+        """The skill a file is in, by the folder holding it; empty for a file in no skill's folder."""
+        match = self.MAPPER_SKILL_PATTERN.search(path)
+        if match:
+            return match.group("name")
+        codex_skills = Path(os.environ.get(self.MAPPER_CODEX_HOME_ENV) or Path.home() / self.MAPPER_CODEX_HOME) / "skills"
+        try:
+            list_parts = Path(path).relative_to(codex_skills).parts
+        except ValueError:
+            return ""
+        if list_parts and list_parts[0] == self.MAPPER_CODEX_SYSTEM_SKILLS:
+            list_parts = list_parts[1:]
+        return list_parts[0] if len(list_parts) > 1 else ""
+
+    def _instructions_project(self, folder: Path) -> str:
+        """The project an instructions file is about, named as Claude Code names a project's folder; empty for one
+        in a harness's own folder, which every project loads."""
+        codex_home = Path(os.environ.get(self.MAPPER_CODEX_HOME_ENV) or Path.home() / self.MAPPER_CODEX_HOME)
+        set_global = {codex_home, Path.home() / self.MAPPER_AGY_HOME, Path.home() / self.MAPPER_AGY_CONFIG}
+        if folder in set_global or folder.name.startswith(self.MAPPER_CODEX_HOME):
+            return ""
+        return self.MAPPER_PROJECT_NAME_PATTERN.sub("-", str(folder))
+
+    def _written_paths(self, tool: str, map_input: dict[str, object]) -> list[tuple[str, bool]]:
+        """The files a tool call wrote, each with whether it deleted it, in the order the call names them."""
+        if tool in self.MAPPER_WRITE_TOOLS:
+            path = str(map_input.get("file_path") or map_input.get("notebook_path") or "")
+            return [(path, False)] if path else []
+        command = self._command_text(map_input)
+        if tool in self.MAPPER_PATCH_TOOLS or (
+            tool in self.MAPPER_COMMAND_TOOLS
+            and self.MAPPER_PATCH_BEGIN in command
+            and self.MAPPER_PATCH_COMMAND_PATTERN.search(command)
+        ):
+            return [
+                (self._absolute(match.group("path"), map_input), match.group("op") == self.MAPPER_PATCH_DELETE)
+                for match in self.MAPPER_PATCH_FILE_PATTERN.finditer(command)
+            ]
+        if tool in self.MAPPER_COMMAND_TOOLS:
+            return [
+                (self._absolute(match.group("path"), map_input), False)
+                for match in self.MAPPER_COMMAND_WRITE_PATTERN.finditer(command)
+            ]
         return []
 
-    def _memory_event(self, actor: dict[str, object], path: str, project: str) -> dict[str, object]:
+    def _read_paths(self, tool: str, map_input: dict[str, object]) -> list[str]:
+        """The files a tool call read: the one a read tool names, or the skill instructions a command names."""
+        if tool in self.MAPPER_READ_TOOLS:
+            path = str(map_input.get("file_path") or "")
+            return [path] if path else []
+        if tool in self.MAPPER_COMMAND_TOOLS:
+            return [
+                self._absolute(match.group("path"), map_input)
+                for match in self.MAPPER_SKILL_FILE_IN_COMMAND.finditer(self._command_text(map_input))
+            ]
+        return []
+
+    def _command_text(self, map_input: dict[str, object]) -> str:
+        """A tool's command or patch as one text: Codex may give a command as a list of words."""
+        for key in self.MAPPER_COMMAND_KEYS:
+            value = map_input.get(key)
+            if isinstance(value, str):
+                return value
+            if isinstance(value, list):
+                return " ".join(str(part) for part in value)
+        return ""
+
+    def _absolute(self, path: str, map_input: dict[str, object]) -> str:
+        """A path as the tool call meant it: one given relative is in the command's folder, else the session's."""
+        expanded = os.path.expanduser(path)
+        if os.path.isabs(expanded):
+            return os.path.normpath(expanded)
+        folder = str(map_input.get("workdir") or map_input.get("Cwd") or self._map_payload.get("cwd") or "")
+        return os.path.normpath(os.path.join(folder, expanded)) if folder else expanded
+
+    def _prompt_skills(self) -> list[str]:
+        """The skills the user called for by name in the prompt, as the harness takes them; none for Claude Code,
+        whose skills a prompt calls for come through the `Skill` tool."""
+        pattern = self.MAPPER_PROMPT_SKILL_PATTERNS.get(self._harness)
+        prompt = str(self._map_payload.get("prompt") or "")
+        if pattern is None or not prompt:
+            return []
+        list_roots = self._skill_roots()
+        list_names: list[str] = []
+        for match in pattern.finditer(prompt):
+            name = match.group("name").rstrip(".")
+            if name not in list_names and any((root / name / self.MAPPER_SKILL_FILE).is_file() for root in list_roots):
+                list_names.append(name)
+        return list_names
+
+    def _skill_roots(self) -> list[Path]:
+        """The folders the harness finds skills in for the session: each `.agents/skills` from its folder up, then
+        the account's own."""
+        cwd = str(self._map_payload.get("cwd") or "")
+        list_roots = [folder / self.MAPPER_PROJECT_SKILLS for folder in ([Path(cwd), *Path(cwd).parents] if cwd else [])]
+        if self._harness == AgyHook.AGY_HARNESS:
+            return [*list_roots, Path.home() / self.MAPPER_AGY_CONFIG / "skills"]
+        codex_skills = Path(os.environ.get(self.MAPPER_CODEX_HOME_ENV) or Path.home() / self.MAPPER_CODEX_HOME) / "skills"
+        return [
+            *list_roots,
+            Path.home() / self.MAPPER_PROJECT_SKILLS,
+            codex_skills,
+            codex_skills / self.MAPPER_CODEX_SYSTEM_SKILLS,
+            self.MAPPER_CODEX_SHARED_SKILLS,
+        ]
+
+    def _memory_event(
+        self,
+        actor: dict[str, object],
+        path: str,
+        project: str,
+        name: str,
+    ) -> dict[str, object]:
+        """A `wrote` of a memory: the file's text, and its name as given, else its front matter's, else its stem."""
         try:
             raw = Path(path).read_bytes()[: self.MAPPER_MEMORY_TEXT_MAX_BYTES]
         except OSError:
             raw = b""
         text = raw.decode("utf-8", errors="replace")
-        heading = self.MAPPER_FRONTMATTER_NAME_PATTERN.search(text)
-        name = heading.group("name") if heading else Path(path).stem
+        if not name:
+            heading = self.MAPPER_FRONTMATTER_NAME_PATTERN.search(text)
+            name = heading.group("name") if heading else Path(path).stem
         return {
             "actor": actor,
             "verb": "wrote",
