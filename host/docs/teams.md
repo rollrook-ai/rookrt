@@ -16,9 +16,9 @@ rook inbox                          # what it received and sent lately
 
 ## What an agent is told
 
-Claude Code is told through its hooks. As a session starts, and again after a compaction, its `SessionStart` hook adds every team it is in to the conversation: the goal, each member's id, title, host, directory and state, its role, its duty in the team and its focus, and the commands above. Before each prompt, at most once a minute, its `UserPromptSubmit` hook adds what changed since: who joined or left, a new duty, a new goal. A session in no team is told nothing. Each read waits on roost for three seconds at most and never holds the agent up beyond that.
+Claude Code and codex are told through their hooks. As a session starts, and again after a compaction, its `SessionStart` hook adds every team it is in to the conversation: the goal, each member's id, title, host, directory and state, its role, its duty in the team and its focus, and the commands above. Before each prompt, at most once a minute, its `UserPromptSubmit` hook adds what changed since: who joined or left, a new duty, a new goal. A session in no team is told nothing. Each read waits on roost for three seconds at most and never holds the agent up beyond that.
 
-`setup.sh` installs the `rook-team` skill into Claude Code's skills, which says when to message a teammate and how: everything in one message, every question at once, `--no-reply` when no answer is needed, no answers that only acknowledge, and answers inside the thread they belong to. codex can message and be messaged, but is not told of its teams yet.
+`setup.sh` installs the `rook-team` skill into Claude Code's skills and into `~/.agents/skills`, where codex reads skills, which says when to message a teammate and how: everything in one message, every question at once, `--no-reply` when no answer is needed, no answers that only acknowledge, and answers inside the thread they belong to.
 
 ## Raven
 

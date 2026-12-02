@@ -3992,7 +3992,7 @@ class RookClient:
     so the copy neither moves the run nor shows up as an agent of its own."""
     CLIENT_AGENT_COPY_ENV = "ROOK_AGENT_COPY"
     """The harnesses whose hooks take context to add to the conversation, as rook tells an agent of its teams."""
-    CLIENT_CONTEXT_HARNESSES = frozenset({"claude"})
+    CLIENT_CONTEXT_HARNESSES = frozenset({"claude", "codex"})
     CLIENT_MESSAGE_SEPARATOR = "\n\n---\n\n"
     CLIENT_SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 

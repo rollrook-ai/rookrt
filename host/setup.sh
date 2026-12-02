@@ -468,12 +468,14 @@ if _rook_install_or_fail bin/rook-cookbook "$HOME/.local/bin/rook-cookbook" "roo
   info "Installed rook-cookbook"
 fi
 
-# The skill that tells Claude Code how to work with its teammates, which rook names to it as a session starts.
-ROOK_TEAM_SKILL_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/rook-team"
-if mkdir -p "$ROOK_TEAM_SKILL_DIR" \
-  && _rook_install_or_fail skills/rook-team/SKILL.md "$ROOK_TEAM_SKILL_DIR/SKILL.md" "the rook-team skill"; then
-  info "Installed the rook-team skill into $ROOK_TEAM_SKILL_DIR"
-fi
+# The skill that tells a code agent how to work with its teammates, which rook names to it as a session
+# starts: in Claude Code's skills, and in the shared ~/.agents/skills that Codex reads.
+for ROOK_TEAM_SKILL_DIR in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/rook-team" "$HOME/.agents/skills/rook-team"; do
+  if mkdir -p "$ROOK_TEAM_SKILL_DIR" \
+    && _rook_install_or_fail skills/rook-team/SKILL.md "$ROOK_TEAM_SKILL_DIR/SKILL.md" "the rook-team skill"; then
+    info "Installed the rook-team skill into $ROOK_TEAM_SKILL_DIR"
+  fi
+done
 
 # ─── 4. install the runa-rt command ─────────────────────────────────
 echo ""

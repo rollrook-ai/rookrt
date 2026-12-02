@@ -856,11 +856,17 @@ class TeamCommandsTest(QueueAndSendTest):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def hook_output(self, payload: dict[str, object]) -> dict[str, object] | None:
+    def hook_output(self, payload: dict[str, object], harness: str = "claude") -> dict[str, object] | None:
         stdout = io.StringIO()
-        with mock.patch.object(sys, "stdout", stdout):
-            self.hook(payload)
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(rook_client.RookClient, "start_sender"):
+            self.assertEqual(rook_client.RookClient.hook(harness), 0)
         return json.loads(stdout.getvalue()) if stdout.getvalue() else None
+
+    def test_a_starting_codex_session_is_told_its_teams_too(self) -> None:
+        output = self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"}, harness="codex")
+        self.assertIn("Team API (id api), goal: ship v2", output["hookSpecificOutput"]["additionalContext"])
 
     def test_a_starting_session_is_told_its_teams_and_teammates(self) -> None:
         output = self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"})
