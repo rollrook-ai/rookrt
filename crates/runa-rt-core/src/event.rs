@@ -341,6 +341,80 @@ pub enum EventBody {
         /// The failure.
         failure: Failure,
     },
+    /// `After` or `Every` set a timer.
+    TimerSet {
+        /// Its id.
+        timer: String,
+        /// The task it runs.
+        task: FunctionId,
+        /// The task's name.
+        name: String,
+        /// The arguments, copied as it was set.
+        #[serde(rename = "args")]
+        list_args: Vec<Constant>,
+        /// For `Every`, the interval in milliseconds; `None` for `After`.
+        every_ms: Option<u64>,
+        /// When it first comes due, in milliseconds since the Unix epoch.
+        due_ms: u64,
+    },
+    /// A timer came due, and its task was queued to run in the session's agent.
+    TimerFired {
+        /// The timer.
+        timer: String,
+        /// The task's name.
+        name: String,
+        /// When it was due.
+        due_ms: u64,
+        /// For `Every`, when it comes due next; `None` once it runs no more.
+        next_ms: Option<u64>,
+        /// The line of the `After` or `Every` that set it.
+        line: usize,
+        /// The file of that line, as the runa-bin's `sources` name it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
+    /// A timer came due while its last firing was still queued or running, and was skipped.
+    TimerSkipped {
+        /// The timer.
+        timer: String,
+        /// The task's name.
+        name: String,
+        /// When it was due.
+        due_ms: u64,
+        /// For `Every`, when it comes due next; `None` once it runs no more.
+        next_ms: Option<u64>,
+        /// The line of the `After` or `Every` that set it.
+        line: usize,
+        /// The file of that line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
+    /// `Cancel` stopped a timer that was still to come due.
+    TimerCancelled {
+        /// The timer.
+        timer: String,
+        /// The task's name.
+        name: String,
+        /// The line of the `After` or `Every` that set it.
+        line: usize,
+        /// The file of that line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
+    /// A frame began to sleep.
+    Sleeping {
+        /// The frame.
+        frame: u64,
+        /// When it wakes, in milliseconds since the Unix epoch.
+        until_ms: u64,
+    },
+    /// A sleeping frame woke.
+    Woke {
+        /// The frame.
+        frame: u64,
+    },
+    /// The run was stopped from outside; it runs nothing more.
+    RunStopped,
 }
 
 /// What was handed to the agent.
@@ -355,6 +429,8 @@ pub enum ToldKind {
     Reminder,
     /// To wait for subagents.
     Wait,
+    /// To hold the turn while the program waits on the clock.
+    Sleep,
     /// To start a subagent for a job.
     Spawn,
     /// The standing rules, or what changed in them, as a turn began.
@@ -442,6 +518,22 @@ pub enum Input {
     },
     /// Go on from where a fork stopped the run.
     Resume,
+    /// Time has passed: timers come due are queued, and a thread waiting on the clock between its
+    /// agent's turns goes on.
+    Tick {
+        /// The job whose thread goes on; `None` for the session's own agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<String>,
+    },
+    /// A thread waiting on the clock further off than a hook waits hands its agent the wait to
+    /// hold, its turn ending when the time comes.
+    Hold {
+        /// The job whose thread it is; `None` for the session's own agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<String>,
+    },
+    /// Stop the run: it runs nothing more, and its timers are dropped.
+    Stop,
 }
 
 /// A subagent's turn ending.

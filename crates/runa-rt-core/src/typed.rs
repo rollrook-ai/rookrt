@@ -53,6 +53,7 @@ impl Typed {
             Constant::Skill { .. } => "Skill",
             Constant::ShResult { .. } => "ShResult",
             Constant::Job { .. } => "Job",
+            Constant::Timer { .. } => "Timer",
             Constant::Window { .. } => "Window",
             Constant::Failure { failure, .. } => failure.as_str(),
         }
@@ -100,6 +101,7 @@ impl Typed {
             TypeSpec::Range => "range".to_string(),
             TypeSpec::ShResult => "ShResult".to_string(),
             TypeSpec::Job { result } => format!("Job[{}]", Typed::spec_text(result)),
+            TypeSpec::Timer => "Timer".to_string(),
             TypeSpec::Window => "Window".to_string(),
             TypeSpec::Skill => "Skill".to_string(),
             TypeSpec::Failure { failure } => failure.as_str().to_string(),

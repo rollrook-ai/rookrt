@@ -1415,6 +1415,35 @@ impl DebugSession {
                     field("error", &Constant::str(job.error.clone())),
                 ]
             }
+            Constant::Timer { id } => {
+                let Some(timer) = machine.state().map_timers.get(id) else {
+                    return Vec::new();
+                };
+                let status = serde_json::to_value(timer.status)
+                    .ok()
+                    .and_then(|status| status.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                let every = timer
+                    .every_ms
+                    .map_or(Constant::None, |every_ms| Constant::Float {
+                        value: Machine::seconds_of_ms(every_ms),
+                    });
+                vec![
+                    field("status", &Constant::str(status)),
+                    field("task", &Constant::str(timer.name.clone())),
+                    field("every", &every),
+                    field(
+                        "due",
+                        &Constant::str(format!("{} UTC", Machine::clock_text(timer.due_ms))),
+                    ),
+                    field(
+                        "firings",
+                        &Constant::Int {
+                            value: i64::try_from(timer.firings).unwrap_or(i64::MAX),
+                        },
+                    ),
+                ]
+            }
             Constant::None
             | Constant::Bool { .. }
             | Constant::Int { .. }

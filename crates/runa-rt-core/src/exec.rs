@@ -19,6 +19,8 @@ pub(crate) enum Flow {
     Next,
     /// Hand the agent this and wait for its turn to end.
     Yield(String),
+    /// Wait on the clock, with nothing for the agent: the thread goes on at a later input.
+    Park,
 }
 
 impl Machine {
@@ -29,12 +31,15 @@ impl Machine {
     ///
     /// What to hand the agent next, or `None` when the program has nothing for it.
     pub(crate) fn end_turn(&mut self, thread: usize, shell: &mut dyn Shell) -> Option<String> {
-        if matches!(self.state.status, RunStatus::Failed { .. }) {
+        if matches!(
+            self.state.status,
+            RunStatus::Failed { .. } | RunStatus::Stopped
+        ) {
             return None;
         }
         let pending = self.thread_mut(thread)?.pending.take();
         match pending {
-            None => {}
+            None | Some(Pending::Sleep { .. }) => {}
             Some(Pending::Step { text, .. }) => {
                 self.emit(thread, EventBody::StepDone { text });
                 self.step_past(thread);
@@ -198,7 +203,7 @@ impl Machine {
             }
             if matches!(
                 self.state.status,
-                RunStatus::Paused | RunStatus::Failed { .. }
+                RunStatus::Paused | RunStatus::Failed { .. } | RunStatus::Stopped
             ) {
                 return None;
             }
@@ -214,12 +219,22 @@ impl Machine {
                 self.start_handler(thread);
                 continue;
             }
+            if !self.thread(thread)?.list_timers_due.is_empty() && !self.is_in_handler(thread) {
+                self.start_firing();
+                continue;
+            }
             let Some(frame) = self.top(thread) else {
                 if thread == 0 && self.fire_idle() {
                     continue;
                 }
                 if thread == 0 {
-                    self.finish();
+                    self.tick_timers();
+                    if !self.thread(0)?.list_timers_due.is_empty() {
+                        continue;
+                    }
+                    if !self.has_pending_timers() {
+                        self.finish();
+                    }
                 }
                 return None;
             };
@@ -250,9 +265,22 @@ impl Machine {
                     }
                 }
             };
-            if let Flow::Yield(text) = flow {
-                self.budget.reset();
-                return Some(text);
+            match flow {
+                Flow::Yield(text) => {
+                    self.budget.reset();
+                    return Some(text);
+                }
+                Flow::Park => {
+                    if thread == 0 {
+                        self.tick_timers();
+                        if !self.thread(0)?.list_timers_due.is_empty() && !self.is_in_handler(0) {
+                            continue;
+                        }
+                    }
+                    self.budget.reset();
+                    return None;
+                }
+                Flow::Next => {}
             }
         }
         let error = format!(
@@ -738,6 +766,15 @@ impl Machine {
                 }
                 Ok(Flow::Next)
             }
+            Op::Sleep { seconds } => self.execute_sleep(thread, seconds),
+            Op::Timer {
+                function,
+                list_args,
+                seconds,
+                every,
+                dest,
+            } => self.execute_timer(thread, *function, list_args, seconds, *every, *dest),
+            Op::Cancel { timer } => self.execute_cancel(thread, timer),
             Op::Decline => {
                 let Some(frame) = self
                     .thread_mut(thread)
@@ -747,7 +784,10 @@ impl Machine {
                 };
                 let handler = match frame.caller {
                     Caller::Handler { handler } => handler,
-                    Caller::Start | Caller::Call { .. } | Caller::Job { .. } => 0,
+                    Caller::Start
+                    | Caller::Call { .. }
+                    | Caller::Job { .. }
+                    | Caller::Timer { .. } => 0,
                 };
                 let name = self
                     .program
@@ -887,7 +927,7 @@ impl Machine {
 
     /// The arguments of a call or a spawn, evaluated, checked against the task's annotated
     /// parameters and copied out of the frame.
-    fn arguments(
+    pub(crate) fn arguments(
         &mut self,
         thread: usize,
         function: FunctionId,
@@ -941,7 +981,12 @@ impl Machine {
     }
 
     /// Keep a value in a target of the thread's innermost frame, logging each slot it writes.
-    fn store(&mut self, thread: usize, target: &Target, value: Value) -> Result<(), Failure> {
+    pub(crate) fn store(
+        &mut self,
+        thread: usize,
+        target: &Target,
+        value: Value,
+    ) -> Result<(), Failure> {
         self.evaluate(thread, |evaluator| evaluator.assign(target, value))?;
         let mut list_slots = Vec::new();
         target.collect_own_slots(&mut list_slots);
@@ -959,7 +1004,9 @@ impl Machine {
     fn spawn(&mut self, thread: usize, entry: FrameEntry) -> Flow {
         let job_id = match &entry.caller {
             Caller::Job { job } => job.clone(),
-            Caller::Start | Caller::Handler { .. } | Caller::Call { .. } => String::new(),
+            Caller::Start | Caller::Handler { .. } | Caller::Call { .. } | Caller::Timer { .. } => {
+                String::new()
+            }
         };
         let name = self
             .program
@@ -1309,6 +1356,7 @@ impl Machine {
             list_defers: Vec::new(),
             list_jobs: Vec::new(),
             ending: None,
+            sleep_until_ms: None,
             subject: entry.subject.clone(),
             caller: entry.caller.clone(),
         };
@@ -1409,7 +1457,12 @@ impl Machine {
                     },
                 );
             }
-            Caller::Start | Caller::Handler { .. } => {
+            Caller::Start | Caller::Handler { .. } | Caller::Timer { .. } => {
+                if let Caller::Timer { timer } = &frame.caller
+                    && let Some(entry) = self.state.map_timers.get_mut(timer)
+                {
+                    entry.is_firing = false;
+                }
                 if let Some(failure) = frame.failure {
                     let error = failure.message;
                     self.state.status = RunStatus::Failed {
@@ -1421,13 +1474,14 @@ impl Machine {
         }
     }
 
-    /// Whether a handler is running in the thread: the next queued one starts only once it has ended.
+    /// Whether a handler, or a timer's task, is running in the thread: the next queued one starts
+    /// only once it has ended.
     fn is_in_handler(&self, thread: usize) -> bool {
         self.thread(thread).is_some_and(|entry| {
             entry
                 .list_stack
                 .iter()
-                .any(|frame| matches!(frame.caller, Caller::Handler { .. }))
+                .any(|frame| matches!(frame.caller, Caller::Handler { .. } | Caller::Timer { .. }))
         })
     }
 
@@ -1570,7 +1624,7 @@ impl Machine {
         })
     }
 
-    fn step_past(&mut self, thread: usize) {
+    pub(crate) fn step_past(&mut self, thread: usize) {
         if let Some(frame) = self.top_mut(thread) {
             frame.pc = InstructionId(frame.pc.0 + 1);
         }
@@ -1586,7 +1640,7 @@ impl Machine {
         "the frame running went missing".to_string()
     }
 
-    fn lost_failure() -> Failure {
+    pub(crate) fn lost_failure() -> Failure {
         Failure::base(Machine::lost())
     }
 }

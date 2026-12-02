@@ -243,6 +243,26 @@ impl Driver {
         reply
     }
 
+    /// Apply an input arriving at a time, in milliseconds since the Unix epoch.
+    pub fn apply_at(&mut self, now_ms: u64, input: Input) -> Result<Reply, RunError> {
+        self.now_ms = now_ms - 1000;
+        self.apply(input)
+    }
+
+    /// The agent ends its turn at a time; what it is handed next.
+    pub fn stop_at(&mut self, now_ms: u64) -> Option<String> {
+        self.apply_at(now_ms, Input::TurnEnded { tokens: None })
+            .unwrap()
+            .text
+    }
+
+    /// Time passes to a time; what the session's agent is handed, if anything.
+    pub fn tick_at(&mut self, now_ms: u64) -> Option<String> {
+        self.apply_at(now_ms, Input::Tick { job: None })
+            .unwrap()
+            .text
+    }
+
     /// The run rebuilt from its whole log, and from the snapshot before the last input with the log
     /// past it, is the run as it is.
     pub fn assert_replays(&self, before: RunState, seq: u64) {

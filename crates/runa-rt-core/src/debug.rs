@@ -414,6 +414,7 @@ impl Machine {
                     Pending::Step { text, .. } => (ToldKind::Spawn, text),
                     Pending::Ask { question, .. } => (ToldKind::Question, question),
                     Pending::Wait { .. } => (ToldKind::Wait, String::new()),
+                    Pending::Sleep { .. } => (ToldKind::Sleep, String::new()),
                 };
                 self.emit(
                     paused.thread,
@@ -445,6 +446,9 @@ impl Machine {
         let Some(frame) = self.top(thread) else {
             return false;
         };
+        if frame.sleep_until_ms.is_some() {
+            return false;
+        }
         let point = StopPoint {
             thread,
             frame: frame.id,

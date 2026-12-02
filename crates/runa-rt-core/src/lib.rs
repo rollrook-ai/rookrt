@@ -26,6 +26,7 @@ mod run_prompt;
 mod shell;
 mod state;
 mod store;
+mod timer;
 mod transcript;
 mod typed;
 mod view;
@@ -58,7 +59,7 @@ pub use shell::{RecordedShell, ScriptedShell, Shell, SystemShell};
 pub use state::{
     AnswerValue, AnsweredBy, Caller, EndHow, EndStage, Ending, Frame, GivenAnswer, Job, JobStatus,
     KeptDefer, Mode, Pending, Place, PromptSource, QueuedHandler, RunOptions, RunState, RunStatus,
-    SlotValue, Thread,
+    SlotValue, Thread, Timer, TimerStatus,
 };
 pub use store::{OpenRun, RunStore, StoreError};
 pub use transcript::{AgentEntry, EntryRole, Transcript};

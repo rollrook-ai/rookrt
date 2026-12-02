@@ -215,6 +215,9 @@ impl Machine {
                 input: input.clone(),
             },
         );
+        if !matches!(input, Input::Start { .. }) {
+            self.tick_timers();
+        }
         let mut reply = Reply::default();
         match input {
             Input::Start { options } => self.begin(&options),
@@ -236,6 +239,9 @@ impl Machine {
             Input::Answer { job, answer } => self.take_answer(job.as_deref(), answer),
             Input::Debug { command } => reply = self.debug(command, shell),
             Input::Resume => reply = self.resume_paused(shell, "resume"),
+            Input::Tick { job } => reply = self.tick(job.as_deref(), shell),
+            Input::Hold { job } => reply = self.hold(job.as_deref()),
+            Input::Stop => self.stop(),
         }
         if reply.thread == 0
             && let Some(text) = reply.text.take()
@@ -270,6 +276,12 @@ impl Machine {
             ),
             Input::Debug { command } => self.check_debug(command),
             Input::Resume if self.state.status != RunStatus::Paused => Err(RunError::NotPaused),
+            Input::Tick { job } => self.thread_of_job(job.as_deref()).map(|_| ()),
+            Input::Hold { job } => match self.due_at(self.thread_of_job(job.as_deref())?) {
+                Some(_) => Ok(()),
+                None => Err(RunError::NotSleeping),
+            },
+            Input::Stop if self.state.status == RunStatus::Stopped => Err(RunError::Stopped),
             _ => Ok(()),
         }
     }
@@ -844,7 +856,13 @@ impl Machine {
             .list_threads
             .get(thread)
             .is_some_and(|entry| !entry.list_stack.is_empty());
-        if text.is_none() && !is_done && has_frames && self.state.status != RunStatus::Paused {
+        let is_parked = self.due_at(thread).is_some();
+        if text.is_none()
+            && !is_done
+            && has_frames
+            && !is_parked
+            && self.state.status != RunStatus::Paused
+        {
             self.abandon_job(thread, &job_id);
         }
         let is_without_result = self.state.map_jobs.get(&job_id).is_some_and(|job| {
@@ -923,10 +941,20 @@ impl Machine {
         let Some(main) = self.state.list_threads.first() else {
             return;
         };
+        let held_ms = match &main.pending {
+            Some(Pending::Sleep { until_ms, .. }) => Some(*until_ms),
+            _ => None,
+        };
         let has_pending = main.pending.is_some();
         let has_work = !main.list_stack.is_empty() || !main.list_queue.is_empty();
+        let due_ms = match &self.state.status {
+            RunStatus::Paused | RunStatus::Failed { .. } | RunStatus::Stopped => return,
+            _ => held_ms.or_else(|| self.due_at(0)),
+        };
         self.state.status = match &self.state.status {
-            RunStatus::Paused | RunStatus::Failed { .. } => return,
+            _ if held_ms.is_some() || (!has_pending && due_ms.is_some()) => RunStatus::Sleeping {
+                until_ms: due_ms.unwrap_or(self.now_ms),
+            },
             _ if has_pending => RunStatus::Waiting,
             RunStatus::Done if !has_work => RunStatus::Done,
             _ => RunStatus::Running,
