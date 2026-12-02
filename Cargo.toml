@@ -7,15 +7,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
-runa-bin = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "9ac6cbf" }
-runa-eval = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "9ac6cbf" }
-runa-cc = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "9ac6cbf", default-features = false }
+runa-bin = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "607be79" }
+runa-eval = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "607be79" }
+runa-cc = { git = "https://github.com/rollrook-ai/runa-cc.git", rev = "607be79", default-features = false }
 runa-rt-core = { path = "crates/runa-rt-core" }
 runa-rt-debug = { path = "crates/runa-rt-debug" }
 serde = { version = "1", features = ["derive"] }
@@ -33,10 +33,3 @@ panic = "deny"
 
 [profile.release]
 lto = true
-
-# TEMPORARY: the local runa-cc main, with timers and the rollrook module, until it is pushed;
-# the release drops this patch and pins the runa-cc rev above instead.
-[patch."https://github.com/rollrook-ai/runa-cc.git"]
-runa-bin = { path = "../runa-cc/crates/runa-bin" }
-runa-eval = { path = "../runa-cc/crates/runa-eval" }
-runa-cc = { path = "../runa-cc/crates/runa-cc" }
