@@ -145,6 +145,12 @@ impl App {
             } => self.stop(&target),
             Command::Wait { target, job } => self.wait(&target, job.as_deref()),
             Command::Tick { target, job } => self.tick(&target, job),
+            Command::Due => self.due(),
+            Command::WakeMissed {
+                target,
+                due_ms,
+                tries,
+            } => self.wake_missed(&target, due_ms, tries),
             Command::Run {
                 command: RunCommand::Params { program },
             } => {
@@ -378,7 +384,7 @@ impl App {
         let thread = App::thread_of(run.machine.state(), job.as_deref())?;
         let is_due = run
             .machine
-            .due_at(thread)
+            .clock_at(thread)
             .is_some_and(|due_ms| due_ms <= App::now_ms());
         let mut reply = Reply::default();
         if is_due {
@@ -390,13 +396,41 @@ impl App {
             "job": job,
             "text": reply.text,
             "warnings": reply.list_warnings,
-            "due_ms": run.machine.due_at(thread).or_else(|| {
-                match run.machine.state().list_threads.get(thread)?.pending {
-                    Some(runa_rt_core::Pending::Sleep { until_ms, .. }) => Some(until_ms),
-                    _ => None,
-                }
-            }),
+            "due_ms": run.machine.clock_at(thread),
         })))
+    }
+
+    /// The runs whose session's own agent waits on the clock, read from their snapshots without their
+    /// locks: each run its session still drives and whose status is sleeping, the soonest due first.
+    fn due(&self) -> Result<String, CliError> {
+        let mut list_due = Vec::new();
+        for run_id in self.store.list_runs()? {
+            let Some(state) = self.store.peek_state(&run_id) else {
+                continue;
+            };
+            let RunStatus::Sleeping { until_ms } = state.status else {
+                continue;
+            };
+            let Some(session_id) = state.session_id else {
+                continue;
+            };
+            if self.store.run_of_session(&session_id)?.as_deref() != Some(run_id.as_str()) {
+                continue;
+            }
+            list_due.push(json!({ "run": run_id, "session": session_id, "due_ms": until_ms }));
+        }
+        list_due.sort_by_key(|entry| entry["due_ms"].as_u64());
+        Ok(App::pretty(&json!(list_due)))
+    }
+
+    fn wake_missed(&self, target: &Target, due_ms: u64, tries: u32) -> Result<String, CliError> {
+        let run_id = self.run_id(target)?;
+        let mut run = self.store.open(&run_id)?;
+        self.apply(&mut run.machine, Input::WakeMissed { due_ms, tries })?;
+        run.commit()?;
+        Ok(App::pretty(
+            &json!({ "run": run_id, "due_ms": due_ms, "tries": tries }),
+        ))
     }
 
     fn wait(&self, target: &Target, job: Option<&str>) -> Result<String, CliError> {

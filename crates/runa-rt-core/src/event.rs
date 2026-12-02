@@ -551,6 +551,13 @@ pub enum Input {
     },
     /// Stop the run: it runs nothing more, and its timers are dropped.
     Stop,
+    /// rook gave up waking the session's idle agent for a time come due, after several tries.
+    WakeMissed {
+        /// The time it tried to wake the agent for, in milliseconds since the Unix epoch.
+        due_ms: u64,
+        /// How many times it tried.
+        tries: u32,
+    },
 }
 
 /// A subagent's turn ending.

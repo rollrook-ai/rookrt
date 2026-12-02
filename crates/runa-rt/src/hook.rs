@@ -31,6 +31,12 @@ impl Hook {
     pub const HOOK_WAIT_SECONDS: u64 = 50;
     /// The environment variable that sets how long a hook waits on the clock, in seconds.
     pub const HOOK_WAIT_ENV: &'static str = "RUNA_RT_HOOK_WAIT";
+    /// The prompt rook-link types into an idle agent's pane once its run's time has come: not the
+    /// user's, it moves the run on by the clock and hands the agent what comes of it.
+    pub const HOOK_WAKE_PROMPT: &'static str = "[rook] a cookbook timer is due";
+    /// What the agent woke by rook is told when nothing of its run is for it by then.
+    pub const HOOK_WAKE_NOTHING: &'static str =
+        "[rook] Nothing of the cookbook is for you now. End your turn.";
     /// How much of a subagent's transcript is read for the job its prompt names.
     pub const HOOK_TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
     /// The event Antigravity fires before each model call; its first of a turn carries the prompt.
@@ -122,14 +128,14 @@ impl Hook {
             return Ok(String::new());
         }
         let Some(run_id) = app.store().run_of_session(&session_id)? else {
-            return Ok(String::new());
+            return Ok(self.woken(Reply::default()));
         };
         app.note_pane(&session_id);
         let mut run = app.store().open(&run_id)?;
         self.note_agent(app, &run_id);
         let tokens = self.turn_tokens(app, &run_id);
         let Some(input) = self.input(run.machine.state(), tokens) else {
-            return Ok(String::new());
+            return Ok(self.woken(Reply::default()));
         };
         let model = Some(Hook::text(&self.payload, "model")).filter(|model| !model.is_empty());
         let harness = Some(self.harness.name().to_string());
@@ -141,7 +147,38 @@ impl Hook {
         let reply = app.apply(&mut run.machine, input)?;
         run.commit()?;
         let reply = self.wait_on_clock(app, &run_id, run, reply)?;
+        if self.is_wake() {
+            return Ok(self.woken(reply));
+        }
         Ok(self.output(&reply))
+    }
+
+    /// Whether this is the prompt rook-link types to wake an idle agent for its run's time.
+    fn is_wake(&self) -> bool {
+        self.event == Hook::HOOK_PROMPT
+            && Hook::text(&self.payload, "prompt").trim() == Hook::HOOK_WAKE_PROMPT
+    }
+
+    /// What an agent woke by rook is told as its turn starts: what the run's tick handed it, the
+    /// program's warnings since first, or else that nothing is for it; nothing for any other hook.
+    fn woken(&self, reply: Reply) -> String {
+        if !self.is_wake() {
+            return String::new();
+        }
+        let mut list_parts: Vec<String> = reply
+            .list_warnings
+            .iter()
+            .map(|warning| format!("cookbook warning: {warning}"))
+            .collect();
+        list_parts.push(
+            reply
+                .text
+                .unwrap_or_else(|| Hook::HOOK_WAKE_NOTHING.to_string()),
+        );
+        self.output(&Reply {
+            context: Some(list_parts.join("\n\n")),
+            ..Reply::default()
+        })
     }
 
     /// As an agent ends a turn with nothing for it while its thread waits on the clock, wait in the
@@ -225,6 +262,7 @@ impl Hook {
                 is_session_start: true,
                 prompt: None,
             },
+            Hook::HOOK_PROMPT if self.is_wake() => Input::Tick { job: None },
             Hook::HOOK_PROMPT => Input::Context {
                 is_session_start: false,
                 prompt: Some(Hook::text(&self.payload, "prompt")),

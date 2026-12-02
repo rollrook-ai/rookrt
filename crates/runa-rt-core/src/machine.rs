@@ -262,6 +262,7 @@ impl Machine {
             Input::Tick { job } => reply = self.tick(job.as_deref(), shell),
             Input::Hold { job } => reply = self.hold(job.as_deref()),
             Input::Stop => self.stop(),
+            Input::WakeMissed { due_ms, tries } => self.note_wake_missed(due_ms, tries),
         }
         if reply.thread == 0
             && let Some(text) = reply.text.take()

@@ -354,17 +354,43 @@ impl Machine {
         Ok(duration_ms)
     }
 
+    /// When a thread goes on by the clock: as [`Machine::due_at`] says, or, while its agent was handed
+    /// the wait to hold, the time it holds it until.
+    ///
+    /// # Returns
+    ///
+    /// The time, in milliseconds since the Unix epoch; `None` when the thread does not wait on the
+    /// clock.
+    pub fn clock_at(&self, thread: usize) -> Option<u64> {
+        if matches!(
+            self.state.status,
+            RunStatus::Paused | RunStatus::Failed { .. } | RunStatus::Stopped | RunStatus::Done
+        ) {
+            return None;
+        }
+        match self.thread(thread)?.pending {
+            Some(Pending::Sleep { until_ms, .. }) => Some(until_ms),
+            _ => self.due_at(thread),
+        }
+    }
+
     /// Go on with a thread waiting on the clock, as time has passed: its sleep ends, or the tasks of
-    /// the timers come due run. A thread waiting on its agent is left to its agent.
+    /// the timers come due run. A wait its agent was handed to hold ends once its time has come, as
+    /// when the agent ends that turn. A thread waiting on its agent otherwise is left to its agent.
     pub(crate) fn tick(&mut self, job: Option<&str>, shell: &mut dyn Shell) -> Reply {
         let Ok(thread) = self.thread_of_job(job) else {
             return Reply::default();
         };
         if self
-            .due_at(thread)
+            .clock_at(thread)
             .is_none_or(|due_ms| due_ms > self.now_ms)
         {
             return Reply::default();
+        }
+        if let Some(entry) = self.thread_mut(thread)
+            && matches!(entry.pending, Some(Pending::Sleep { .. }))
+        {
+            entry.pending = None;
         }
         let text = self.advance(thread, shell);
         Reply {
@@ -425,6 +451,16 @@ impl Machine {
             job: job.map(str::to_string),
             ..Reply::default()
         }
+    }
+
+    /// Note in the run's log that rook could not wake its idle agent for a time come due: the agent
+    /// stayed busy, or its input line held text, through every try.
+    pub(crate) fn note_wake_missed(&mut self, due_ms: u64, tries: u32) {
+        let text = format!(
+            "rook could not wake the agent for the time due at {} UTC after {tries} tries, as it was busy or its input line held text; the cookbook goes on when the agent's turn next ends",
+            Machine::clock_text(due_ms)
+        );
+        self.emit(0, EventBody::Warned { text });
     }
 
     /// Stop the run: it runs nothing more, and its timers come due no more.

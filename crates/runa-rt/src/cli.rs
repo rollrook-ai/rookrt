@@ -53,6 +53,21 @@ pub enum Command {
         #[arg(long)]
         job: Option<String>,
     },
+    /// List, as JSON, the runs whose session's own agent waits on the clock, each with its session and
+    /// when it is next due; changes nothing.
+    Due,
+    /// Note in a run's log that rook gave up waking its idle agent for a time come due.
+    WakeMissed {
+        /// The run.
+        #[command(flatten)]
+        target: Target,
+        /// The time it tried to wake the agent for, in milliseconds since the Unix epoch.
+        #[arg(long)]
+        due_ms: u64,
+        /// How many times it tried.
+        #[arg(long)]
+        tries: u32,
+    },
     /// Show where a run stands.
     Status {
         /// The run.
