@@ -1,28 +1,25 @@
 # Cookbooks
 
 A cookbook is a named set of skills plus the standing instructions that go with
-them. The server holds the index; the skill files are fetched from their own git
-repositories, pinned to a commit, and installed into the project you are working
-in.
+them, often with a Runa program ([runa.md](runa.md)). Cookbooks and skills live in
+RollRook on the user's Mac, each user managing their own. Whenever a cookbook is
+needed on a rook (a cookbook loaded into an agent, a session started on one, a
+skill given to a new agent), RollRook packs it with its skills into a bundle and
+sends it with that load or start; roost relays the bundle to the rook and drops it
+once the delivery is delivered or has failed for good. A rook never fetches a skill
+itself and needs no GitHub access. It keeps the last copy of each cookbook it was
+sent, so a cookbook can be loaded again, from the picker as well, without RollRook.
 
 ```bash
-# the server holds the index — see server/API.md for the full CRUD surface
-curl -sH "Authorization: Bearer $TOKEN" "$BASE/v1/skills" \
-  -d '{"source": "owner/repo@review/security", "name": "security-review",
-       "description": "what to check before shipping"}'
-curl -sH "Authorization: Bearer $TOKEN" "$BASE/v1/cookbooks" \
-  -d '{"name": "Backend review", "prompt": "Follow the loaded conventions.",
-       "skills": ["github-com-owner-repo-review-security"]}'
-
-# on a client
-rook-cookbook list
-rook-cookbook install backend-review
+rook-cookbook list                       # the cookbooks this rook has been sent
+rook-cookbook install backend-review     # from the copy this rook keeps
+rook-cookbook install backend-review --bundle backend-review.tar.gz
 rook-cookbook uninstall
 ```
 
-Starting an agent in a rook pane offers you a cookbook in a popup; `Ctrl+t` `p`
-raises the same picker, so you can change a pane's cookbook with an agent already
-running in it. The agent is told on its next turn. When the cookbook's program
+Starting an agent in a rook pane offers you a cookbook in a popup, from those this
+rook has been sent; `Ctrl+t` `p` raises the same picker, so you can change a pane's
+cookbook with an agent already running in it. The agent is told on its next turn. When the cookbook's program
 starts a task that takes parameters, the picker then asks for a value for each,
 one line of text apiece, showing each one's type and default; an empty line
 leaves a parameter with a default at its default. It keeps them on the pane (`@rook-cookbook-args`, as
@@ -34,15 +31,43 @@ The same works from anywhere roost reaches: `rook cookbook <agent> <cookbook> [t
 asks the agent's rook to load the cookbook into the agent's project in place of the
 one its pane follows, then types the text, if any, as a prompt, which the cookbook's
 run takes as its own prompt ([runa.md](runa.md#running-a-program)); inside an agent's
-pane it goes as that agent, which may do it only to a teammate. Raven proposes it
-(`rook-client propose cookbook`) for the user to approve in RollRook. The load runs on
-the rook in the background, so fetching skills never holds up other deliveries.
+pane it goes as that agent, which may do it only to a teammate. Sent this way, with
+no bundle, it loads the copy the rook kept, and fails on a rook never sent that
+cookbook. Raven proposes it (`rook-client propose cookbook`) for the user to approve
+in RollRook, which sends the cookbook as it is on the Mac. The load runs on the rook
+in the background, so it never holds up other deliveries.
 
 `rook-client propose edit-cookbook <cookbook> --lines N-M` proposes replacing lines of a
 cookbook's Runa program with the text on its standard input (or `--text`). It checks
 the lines against the program roost holds and has roost compile the edited program
 (`POST /v1/cookbooks/check`), refusing one that does not parse, so the user is only
-offered a program that runs; RollRook saves it once they take it.
+offered a program that runs; RollRook saves it once they take it. It works only for a
+cookbook roost still holds from before cookbooks moved to RollRook.
+
+## The bundle
+
+A gzip tar of:
+
+| Path | |
+|---|---|
+| `cookbook.json` | `format` (1), `id`, `name`, `description`, `prompt`, `entry`, `source` (the entry module's text), `runa_bin` (the compiled program, or null), and `skills`, each a `name`, `description` and `folder` |
+| `cookbook/` | the cookbook's own files; absent for a session started with skills alone, whose `cookbook.json` has an empty `id` |
+| `skills/<folder>/` | each skill's files, its `SKILL.md` among them |
+
+Only plain files and folders are taken: a bundle holding a link, an absolute path
+or a path that climbs out of it with `..` is refused. `rook-cookbook install <id>
+--delivery <delivery> --sha256 <hex>` fetches a delivery's bundle from roost
+(`GET /v1/messages/<delivery>/bundle`, with the rook's own token) and checks it is
+the one RollRook sent; `--bundle <file>` takes one on disk. Either replaces the
+rook's copy of the cookbook, kept under `~/.local/state/rook/cookbooks/<id>/`, with
+`cookbook.json` beside it as `<id>.json`, which the hooks read to tell the agent and
+rook-client reads the compiled program from. With neither, the install takes that
+copy, and fails with `cookbook <id> has not been sent to this rook; load it from
+RollRook` when there is none. Every skill must be in what was sent before anything
+in the project changes; an install that cannot finish leaves the project and the
+pane as they were. With `--result <file>` it also writes what it came to as
+`{"status": "installed" | "failed", "reason": "..."}`, which rook-link reads for a
+spawn that installs before its agent starts ([link.md](link.md)).
 
 ## Where skills are installed
 
@@ -78,55 +103,3 @@ runs before each model call and says the cookbook once, as the others do.
 
 The roster names each skill's on-disk directory rather than relying on the agent
 noticing a directory that changed after it started.
-
-## Versions
-
-Each skill entry records the commits its ref has pointed at. A cookbook pins each
-skill one of three ways, and the difference matters:
-
-| Pin | |
-|---|---|
-| `latest` (the default) | re-resolved every time the cookbook is loaded, so you get what upstream has now |
-| a branch or tag | re-resolved every time, because a ref is a pointer that moves |
-| a commit | never moves |
-
-Upstream is consulted when a cookbook is loaded — when an agent session starts, or
-when you pick one with `Ctrl+t` `p`. Nothing polls in the background.
-
-Fetched trees are cached by commit under `~/.local/share/rook/skills/`, so
-switching back to a cookbook you have used before costs no network at all.
-
-## Private repositories
-
-A skill in a private repository installs like any other once the rook's own user, the one who connected it, has chosen in RollRook which of their GitHub accounts reads it. roost keeps the accounts and each user's choice per skill ([GitHub accounts](https://github.com/rollrook-ai/rollrook/blob/main/server/API.md#github-accounts)), and a cookbook resolves with each skill's `private` and that user's `github_account`. Before fetching a skill from a repository reached over `https` that roost does not know to be public, `rook-cookbook` asks roost for its token (`GET /v1/credentials/for-skill?skill=<id>`), which is only ever that user's, and hands it to git through its environment and a helper on git's command line, for those fetches alone: roost's reply lands in a temporary directory only this user can read and is deleted as soon as it is read, and the token never shows in a process listing. A skill roost knows to be public is fetched without asking; one whose privacy roost has not learned yet is fetched anonymously when roost has no token for it. A repository reached over ssh uses the machine's own keys. Machines never sign in to GitHub themselves.
-
-A private skill no GitHub account of the user reads fails the install at once, before anything is fetched, naming the skill with roost's own words: `could not install cookbook marsrover-optimization: you have no GitHub account chosen for skill marsrover: in RollRook, choose the GitHub account that reads it`. That holds for one roost could not resolve for that reason (`GitHubAccountMissingError` in `unresolved`) and for one resolved as private with no account chosen, unless roost still hands it a token the user registered before GitHub accounts.
-
-## Fetching without anyone at the keyboard
-
-A cookbook is often installed where no one can answer a prompt: by rook-link before a new session's agent starts, or into a running agent's project. Every git command `rook-cookbook` runs to fetch a skill therefore asks nothing of anyone: `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS` and `SSH_ASKPASS` empty, `GCM_INTERACTIVE=never` for Git Credential Manager, ssh in batch mode with a 15-second connect timeout (`-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new`, added to any `GIT_SSH_COMMAND` already set, so a host never seen before is trusted as typing yes would, and a changed host key fails), standard input from `/dev/null`, and each fetch bounded to two minutes (`timeout`, else `perl`'s alarm). The whole install gives up after ten minutes. A machine with no credentials for a private repository fails at once instead of waiting for a username that never comes.
-
-Every skill is fetched before anything in the project changes. When one cannot be, the install fails, leaving the project and the pane as they were, and says which repository could not be read and why, from `rook-client github-access --explain` (below): `could not install cookbook marsrover-optimization: needs GitHub access to mars-compute-ai/MarsRover: choose a GitHub account for it in RollRook`. With `--result <file>` it also writes what it came to as `{"status": "installed" | "failed", "reason": "..."}`. A spawn that installs a cookbook first runs the install in the new window before its agent, with `--result`, and rook-link holds the delivery `waiting` (`installing cookbook <id> in pane %N before <harness> starts`) until the file says how it went: `delivered` as the agent starts, or `failed` with the install's reason and the agent never started, the window left at a shell showing the error ([link.md](link.md)). A cookbook loaded into a running agent fails its delivery with the same reason.
-
-## Checking access to repositories
-
-`rook-client github-access <repo>...` reads each repository's head with `git ls-remote` exactly as an install would fetch it (the same environment, the token `rook-cookbook` hands it in `ROOK_GIT_PASSWORD` when it runs the check, else this machine's own git credentials and ssh keys; it never asks roost for one), and prints one JSON object of each repository's status by the name it was given, its reasons on standard error, one line each. It exits 0 when every repository can be read, 1 otherwise. RollRook runs it over ssh to test a machine before installing a cookbook on it; it needs only `python3` and `git`, not a running rook-link or a roost.
-
-```bash
-$ rook-client github-access mars-compute-ai/MarsRover octocat/Hello-World
-{"mars-compute-ai/MarsRover": "no-credentials", "octocat/Hello-World": "ok"}
-mars-compute-ai/MarsRover: needs GitHub access to mars-compute-ai/MarsRover: choose a GitHub account for it in RollRook
-```
-
-A repository is `owner/repo` on GitHub (read over `https`), `github.com/owner/repo`, or any git URL. Each status is one of:
-
-| Status | |
-|---|---|
-| `ok` | it can be read |
-| `no-credentials` | the host asked for credentials and this machine has none, or none its ssh server accepts (`Permission denied (publickey)`); GitHub answers a private repository and one that does not exist alike, so a missing repository read without credentials shows here too |
-| `denied` | the credentials given were refused, or a host key changed |
-| `not-found` | the host says there is no such repository, or the credentials given cannot see it |
-| `unreachable` | the host could not be reached, or gave no answer in 30 seconds |
-| `error` | anything else; the reason carries git's last line |
-
-`--explain <repo>` prints the one repository's reason alone, or `ok`; `rook-cookbook` uses it to say why a fetch failed. A GitHub repository that needs credentials says to choose a GitHub account for it in RollRook, never to sign the machine in. Before rook is installed at all, the same answer comes from `GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes" git ls-remote <url> HEAD </dev/null`, read by its exit status and its last line.

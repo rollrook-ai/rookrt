@@ -44,9 +44,6 @@ class FakeRoostHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._record(b"")
-        if self.path.startswith("/v1/cookbooks"):
-            self._answer(200, {"cookbooks": []})
-            return
         self._answer(200, {"ok": True})
 
     def do_PUT(self) -> None:
@@ -261,7 +258,7 @@ class OrganizationHeaderTest(FakeRoostTest):
             [request] = self.roost.list_requests
             self.assertNotIn("x-roost-org", request["headers"])
 
-    def test_uploads_and_cookbook_reads_name_the_organization(self) -> None:
+    def test_uploads_and_bundle_reads_name_the_organization(self) -> None:
         if shutil.which("curl") is None:
             self.skipTest("needs curl")
         self.connect(ORG_ID)
@@ -279,16 +276,16 @@ class OrganizationHeaderTest(FakeRoostTest):
                 timeout=60,
             )
             subprocess.run(
-                [str(HOST_ROOT / "bin" / "rook-cookbook"), "list"],
+                [str(HOST_ROOT / "bin" / "rook-cookbook"), "install", "review", "--delivery", "d-1", "--project", work],
                 env=environment,
                 capture_output=True,
-                check=True,
+                check=False,
                 timeout=60,
             )
         list_uploads = self.roost.requests_to("/v1/sessions/")
         self.assertTrue(list_uploads)
-        self.assertTrue(self.roost.requests_to("/v1/cookbooks"))
-        for map_request in list_uploads + self.roost.requests_to("/v1/cookbooks"):
+        self.assertTrue(self.roost.requests_to("/v1/messages/d-1/bundle"))
+        for map_request in list_uploads + self.roost.requests_to("/v1/messages/d-1/bundle"):
             self.assertEqual(map_request["headers"].get("x-roost-org"), ORG_ID, map_request["path"])
 
 

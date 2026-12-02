@@ -351,16 +351,21 @@ class DeliveryDeskTest(AgentInPaneTest):
     def test_a_cookbook_loads_into_the_agents_pane_then_types_what_it_carries(self) -> None:
         record = self.fake_cookbook_tool(0)
         self.start_session()
-        self.desk.accept(self.delivery("d-1", "", kind="cookbook", options={"cookbook": "review"}))
-        self.desk.accept(self.delivery("d-22", "review the diff again", kind="cookbook", options={"cookbook": "review"}))
+        map_bundle = {"cookbook": "review", "bundle": {"sha256": "ab" * 32, "size": 120}}
+        self.desk.accept(self.delivery("d-1", "", kind="cookbook", options=map_bundle))
         self.desk.process(accepts_prompts=True)
         self.assertIn("loading cookbook review", self.outcome("d-1")["reason"])
         self.assertEqual(self.process_until_finished("d-1")["status"], "delivered")
         self.assertEqual(
-            record.read_text(encoding="utf-8").split("\n")[:11],
-            [f"{TMUX_SOCKET},0,0", "install", "review", "--agent", "claude", "--project", "/src/api", "--pane", "%1", "--quiet", ""],
+            record.read_text(encoding="utf-8").split("\n")[:15],
+            [
+                f"{TMUX_SOCKET},0,0", "install", "review", "--agent", "claude", "--project", "/src/api", "--pane", "%1",
+                "--quiet", "--delivery", "d-1", "--sha256", "ab" * 32, "",
+            ],
         )
+        self.desk.accept(self.delivery("d-22", "review the diff again", kind="cookbook", options={"cookbook": "review"}))
         self.assertEqual(self.process_until_finished("d-22")["status"], "delivered")
+        self.assertNotIn("--delivery", record.read_text(encoding="utf-8"))
         self.assertEqual(self.typer.list_typed, ["review the diff again"])
 
     def test_a_cookbook_that_cannot_load_fails_with_its_reason_and_types_nothing(self) -> None:
@@ -534,14 +539,28 @@ class DeliveryDeskTest(AgentInPaneTest):
             "d-1",
             "",
             kind="spawn",
-            options={"cwd": directory, "harness": "claude", "launch": "l-1", "cookbook": "review"},
+            options={"cwd": directory, "harness": "claude", "launch": "l-1", "cookbook": "review", "bundle": {"sha256": "cd" * 32}},
         ))
         self.desk.process(accepts_prompts=True)
         [(opened_in, command)] = self.typer.list_opened
         self.assertEqual(opened_in, directory)
         install, _, start = command.partition(" && ")
-        self.assertIn("rook-cookbook install review --launch l-1 --agent claude --project .", install)
+        self.assertIn(f"rook-cookbook install review --delivery d-1 --sha256 {'cd' * 32} --agent claude --project .", install)
+        self.assertNotIn("--launch", install)
         self.assertEqual(start, "ROOK_LAUNCH=l-1 claude")
+
+    def test_a_launch_of_skills_alone_installs_them_under_its_launch(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery(
+            "d-1",
+            "",
+            kind="spawn",
+            options={"cwd": directory, "harness": "codex", "launch": "l-2", "skills": ["lint"], "bundle": {"sha256": "ef" * 32}},
+        ))
+        self.desk.process(accepts_prompts=True)
+        [(_, command)] = self.typer.list_opened
+        self.assertIn(f"rook-cookbook install l-2 --delivery d-1 --sha256 {'ef' * 32} --agent codex", command)
 
     def test_a_spawn_first_sets_up_an_agent_installed_since_rook_was(self) -> None:
         directory = tempfile.mkdtemp()
@@ -591,7 +610,7 @@ class DeliveryDeskTest(AgentInPaneTest):
 
     def test_a_launch_whose_cookbook_cannot_install_fails_with_the_installs_reason(self) -> None:
         result = self.spawn_installing("d-1")
-        reason = "could not install cookbook review: needs GitHub access to mars-compute-ai/MarsRover: choose a GitHub account for it in RollRook"
+        reason = "could not install cookbook review: roost would not hand over what RollRook sent (http 404)"
         result.write_text(json.dumps({"status": "failed", "reason": reason}))
         self.desk.process(accepts_prompts=True)
         outcome = self.outcome("d-1")

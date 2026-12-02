@@ -482,6 +482,14 @@ class CookbookEventsTest(unittest.TestCase):
             [("follows", "backend-review"), ("mounts", "review"), ("mounts", "lint")],
         )
 
+    def test_a_skill_sent_with_the_cookbook_is_mounted_by_its_name(self) -> None:
+        map_sent = {"id": "backend-review", "skills": [{"name": "lint", "folder": "skills/lint"}, {"name": " "}]}
+        list_events = rook_client.CookbookEvents.of(SESSION, map_sent)
+        self.assertEqual(
+            [(event["verb"], event["object"]) for event in list_events],
+            [("follows", {"kind": "cookbook", "id": "backend-review"}), ("mounts", {"kind": "skill", "name": "lint"})],
+        )
+
 
 @NEEDS_ROOST
 class QueueAndSendTest(RookHomeTest):
@@ -798,10 +806,9 @@ class AgentCommandsTest(QueueAndSendTest):
 
     def test_a_new_session_is_proposed_with_values_for_its_cookbooks_start_task(self) -> None:
         self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected"}])
-        self.server.default_space().catalog.create("cookbook", {"id": "release", "name": "Release"})
-        output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src", "--cookbook", "release", "--arg", "version=2.4"])
+        output = self.run_client(["propose", "spawn", "studio", "--cwd", "/src", "--cookbook", "release", "--skill", "lint", "--arg", "version=2.4"])
         proposal = json.loads(output.splitlines()[0])["proposal"]
-        self.assertEqual(proposal["args"], {"version": "2.4"})
+        self.assertEqual((proposal["cookbook"], proposal["skills"], proposal["args"]), ("release", ["lint"], {"version": "2.4"}))
         stderr = io.StringIO()
         with mock.patch.object(sys, "stderr", stderr):
             self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--arg", "version=2.4"]), 1)
@@ -824,11 +831,6 @@ class AgentCommandsTest(QueueAndSendTest):
 
     def test_a_cookbook_is_proposed_for_a_running_agent_and_sent_directly_by_a_person(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
-        stderr = io.StringIO()
-        with mock.patch.object(sys, "stderr", stderr):
-            self.assertEqual(rook_client.main(["propose", "cookbook", "busy", "review"]), 1)
-        self.assertIn("no such cookbook", stderr.getvalue())
-        self.server.default_space().catalog.create("cookbook", {"id": "review", "name": "Review", "skills": []})
         output = self.run_client(["propose", "cookbook", "busy", "review", "review", "the", "diff"])
         proposal = json.loads(output.splitlines()[0])["proposal"]
         self.assertEqual((proposal["action"], proposal["cookbook"], proposal["text"]), ("cookbook", "review", "review the diff"))

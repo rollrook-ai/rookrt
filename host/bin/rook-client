@@ -2029,11 +2029,12 @@ class CookbookEvents:
 
     @staticmethod
     def of(session_id: str, map_resolved: dict[str, object]) -> list[dict[str, object]]:
-        """The events for a cookbook as roost resolved it for installing.
+        """The events for a cookbook as it was installed: a skill roost registered by its `skill_id`, one
+        RollRook sent with the cookbook by its name.
 
         Args:
             session_id: the agent session it was loaded into
-            map_resolved: the cookbook's resolution, as `rook-cookbook install` keeps it
+            map_resolved: the cookbook, as `rook-cookbook install` keeps it
 
         Returns:
             the events: one `follows`, then a `mounts` for each skill it installed
@@ -2051,13 +2052,20 @@ class CookbookEvents:
         }]
         list_skills = map_resolved.get("skills")
         for skill in list_skills if isinstance(list_skills, list) else []:
-            if isinstance(skill, dict) and skill.get("skill_id"):
-                list_events.append({
-                    "actor": actor,
-                    "verb": "mounts",
-                    "at": at,
-                    "object": {"kind": "skill", "id": str(skill["skill_id"])},
-                })
+            if not isinstance(skill, dict):
+                continue
+            if skill.get("skill_id"):
+                map_object = {"kind": "skill", "id": str(skill["skill_id"])}
+            elif str(skill.get("name") or "").strip():
+                map_object = {"kind": "skill", "name": str(skill["name"]).strip()}
+            else:
+                continue
+            list_events.append({
+                "actor": actor,
+                "verb": "mounts",
+                "at": at,
+                "object": map_object,
+            })
         return list_events
 
 
@@ -2513,7 +2521,7 @@ class CookbookRun:
     PANE_NO_COOKBOOK = "-"
     PANE_TMUX_TIMEOUT_SECONDS = 5
     RUN_PROGRAM_SUFFIX = ".runabin"
-    """A local runa-cc, used only when roost sent a cookbook without its compiled program."""
+    """A local runa-cc, used only for a cookbook sent without its compiled program."""
     RUN_COMPILER = "runa-cc"
     RUN_COMPILE_TIMEOUT_SECONDS = 30
 
@@ -2524,7 +2532,7 @@ class CookbookRun:
 
     @classmethod
     def cookbooks_dir(cls) -> Path:
-        """Where rook-cookbook keeps the cookbooks it loaded, as roost resolved them."""
+        """Where rook-cookbook keeps the cookbooks this rook was sent."""
         return RookPaths.state_dir() / "cookbooks"
 
     @classmethod
@@ -2672,9 +2680,9 @@ class CookbookRun:
 
     @classmethod
     def program_file(cls, cookbook_id: str) -> Path | None:
-        """The compiled program of a cookbook as it was loaded here, written beside it from the `runa_bin` roost
-        resolved it with, or compiled from its source by a local runa-cc for a roost that sent none; None
-        for a cookbook without a program.
+        """The compiled program of a cookbook as it was loaded here, written beside it from the `runa_bin` it
+        was sent with, or compiled from its source by a local runa-cc when it came with none; None for a
+        cookbook without a program.
 
         Raises:
             RookClientError: if the cookbook has a source but no program could be had for it
@@ -2716,7 +2724,7 @@ class CookbookRun:
             )
         except (OSError, subprocess.SubprocessError) as err:
             raise RookClientError(
-                f"roost sent cookbook {cookbook_id} without its compiled program and no runa-cc is here; update roost"
+                f"cookbook {cookbook_id} came without its compiled program and no runa-cc is here"
             ) from err
         if completed.returncode != 0:
             raise RookClientError(f"cookbook {cookbook_id} does not compile: {completed.stderr.strip()[-500:]}")
@@ -3540,12 +3548,7 @@ class ProposeCommands:
                 "teams": [cls._team_join(connection, spec) for spec in args.team],
             })
             if args.cookbook:
-                if not cls._exists(connection, "cookbook", args.cookbook):
-                    raise RookClientError(f"no such cookbook: {args.cookbook}")
                 proposal["cookbook"] = args.cookbook
-            for skill_id in args.skill:
-                if not cls._exists(connection, "skill", skill_id):
-                    raise RookClientError(f"no such skill: {skill_id}")
         else:
             agent = connection.request("GET", f"/v1/resources/agent/{urllib.parse.quote(args.agent, safe='')}")
             map_attributes = agent.get("attributes") or {}
@@ -3562,8 +3565,6 @@ class ProposeCommands:
             if args.action == "approve":
                 proposal["choice"] = args.choice
             if args.action == "cookbook":
-                if not cls._exists(connection, "cookbook", args.cookbook):
-                    raise RookClientError(f"no such cookbook: {args.cookbook}")
                 proposal["cookbook"] = args.cookbook
         line = json.dumps({"proposal": proposal}, ensure_ascii=False)
         cls._keep(line)

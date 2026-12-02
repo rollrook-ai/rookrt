@@ -74,8 +74,7 @@ the session ran on: short hostname, FQDN, OS, OS release, architecture and unix
 user. The same agent account is usually logged in on several boxes, so that is
 what tells their sessions apart.
 
-To read sessions back off a server, see the [roost API](https://github.com/rollrook-ai/rollrook/blob/main/server/API.md). The
-same server also indexes [cookbooks](cookbooks.md).
+To read sessions back off a server, see the [roost API](https://github.com/rollrook-ai/rollrook/blob/main/server/API.md).
 
 ## Storage layout
 

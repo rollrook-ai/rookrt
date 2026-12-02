@@ -1,16 +1,17 @@
 #!/bin/sh
-# [rook] rook-cookbook — load a server-side cookbook into this project.
+# [rook] rook-cookbook — load a cookbook RollRook sent into this project.
 #
-#   rook-cookbook list                     cookbooks the server holds
-#   rook-cookbook install <id> [options]   fetch its skills and bind them here
+#   rook-cookbook list                     cookbooks this rook has been sent
+#   rook-cookbook install <id> [options]   unpack what was sent and bind its skills here
 #   rook-cookbook uninstall [options]      remove what a previous install left
 #   rook-cookbook current                  which cookbook this pane is on
-#   rook-cookbook resolve <id>             print what the server resolved
+#   rook-cookbook resolve <id>             print the cookbook as this rook keeps it
 #
-# A cookbook lives on the server as an index; the skill files themselves are
-# fetched straight from their git repositories, pinned to the commit the server
-# resolved. Fetched trees are cached by commit, so switching back and forth
-# between cookbooks costs nothing after the first time.
+# Cookbooks and skills live in RollRook on the user's Mac. RollRook packs a
+# cookbook with its skills into a bundle and sends it with the load or the
+# start that needs it; roost relays the bundle and drops it once delivered.
+# This rook keeps the last copy of each cookbook it was sent, so it can be
+# loaded again, from the picker as well, without RollRook.
 #
 # Skills are installed per project, into the directory the agent in question
 # actually reads — those differ, and there is no single directory all of them
@@ -20,7 +21,6 @@ set -u
 
 ROOK_CONNECT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/rook/connect.json"
 ROOK_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rook"
-ROOK_CACHE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rook/skills"
 ROOK_RESOLVED_DIR="$ROOK_STATE_DIR/cookbooks"
 ROOK_INSTALLED_DIR="$ROOK_STATE_DIR/installed"
 ROOK_PANE_STATE_DIR="$ROOK_STATE_DIR/pane-options"
@@ -30,18 +30,14 @@ ROOK_PANE_OPT='@rook-cookbook-pane'
 ROOK_INJECTED_OPT='@rook-cookbook-injected'
 ROOK_ARGS_OPT='@rook-cookbook-args'
 ROOK_AGENTS='claude codex agy'
-ROOK_HTTP_TIMEOUT=60
-ROOK_GIT_TIMEOUT=120
-ROOK_INSTALL_MAX_SECONDS=600
-ROOK_SSH_OPTIONS='-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new'
-ROOK_CLIENT="$HOME/.local/bin/rook-client"
+ROOK_HTTP_TIMEOUT=300
+ROOK_BUNDLE_FORMAT=1
 ROOK_RESULT_FILE=""
 ROOK_LOG_MAX_LINES=2000
 ROOK_PICK_WAIT_SECONDS=30
 ROOK_PICK_NONE='-'
 ROOK_SELF="$HOME/.local/bin/rook-cookbook"
 ROOK_FIELD_SEPARATOR="$(printf '\037')"
-ROOK_ACCOUNT_MISSING_ERROR='GitHubAccountMissingError'
 
 # The log is opened by redirection in several places, and a redirection
 # that cannot be opened makes the command it is attached to fail without
@@ -58,7 +54,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   rook-cookbook list
-  rook-cookbook install <cookbook-id> [--agent <a>] [--project <dir>] [--pane <%n>] [--launch <id>] [--result <file>]
+  rook-cookbook install <cookbook-id> [--delivery <id> --sha256 <hex>] [--bundle <file>] [--agent <a>] [--project <dir>] [--pane <%n>] [--result <file>]
   rook-cookbook uninstall [--agent <a>] [--project <dir>] [--pane <%n>]
   rook-cookbook current [--pane <%n>]
   rook-cookbook resolve <cookbook-id>
@@ -105,7 +101,7 @@ write_result() {
 }
 
 # ─── JSON ─────────────────────────────────────────────────────────────
-# A resolved cookbook is a nested document, so unlike the single scalars
+# A cookbook is a nested document, so unlike the single scalars
 # rook-session reads, this genuinely needs a JSON parser. jq is preferred
 # and python3 is the fallback; there is no third option, and saying so is
 # better than a grep that silently mangles a skill list.
@@ -189,41 +185,6 @@ load_connection() {
   [ -n "$ROOK_BASE_URL" ] && [ -n "$ROOK_TOKEN" ]
 }
 
-url_encode() {
-  # url_encode <text> — the text as one query parameter's value
-  case "$(json_tool)" in
-    jq) printf '%s' "$1" | jq -sRr @uri ;;
-    python3) python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1" ;;
-  esac
-}
-
-is_private() {
-  # is_private <flag> — the server says the skill's repository opens only with a token
-  case "$1" in true|True) return 0 ;; *) return 1 ;; esac
-}
-
-is_public() {
-  # is_public <flag> — the server says the skill's repository opens without a token
-  case "$1" in false|False) return 0 ;; *) return 1 ;; esac
-}
-
-account_missing_reason() {
-  # account_missing_reason <skill-name>
-  printf 'skill %s is in a private repository and you have no GitHub account chosen for it: in RollRook, choose the GitHub account that reads it' "$1"
-}
-
-no_token_reason() {
-  # no_token_reason <reply-file> <skill-name> — why the server gave no token for a private skill, in its own words when it gave any
-  _nt_said="$(json_scalar "$1" message)"
-  if [ -n "$_nt_said" ]; then
-    printf '%s' "$_nt_said"
-  elif [ "$ROOK_STATUS" = 404 ]; then
-    account_missing_reason "$2"
-  else
-    printf 'could not ask the server for the GitHub account that reads skill %s (http %s)' "$2" "$ROOK_STATUS"
-  fi
-}
-
 api_get() {
   # api_get <path> <dest-file>
   set -- -sS -H "Authorization: Bearer $ROOK_TOKEN" \
@@ -232,160 +193,6 @@ api_get() {
   [ -n "$ROOK_ORG" ] && set -- -H "X-Roost-Org: $ROOK_ORG" "$@"
   ROOK_STATUS="$(curl "$@" 2>>"$ROOK_LOG")" || ROOK_STATUS=0
   [ "$ROOK_STATUS" = 200 ]
-}
-
-# ─── fetching one skill at one commit ─────────────────────────────────
-# Cached by commit and path, so a tree is fetched once however many
-# cookbooks pin it.
-#
-# Three attempts, narrowest first: a blobless partial fetch of the exact
-# commit is cheapest, but it needs a server that supports both filtering
-# and fetching an arbitrary commit, and not every git host does. Falling
-# back to the ref and checking what came back keeps self-hosted remotes
-# working at the cost of a little more download.
-checkout_skill() {
-  # checkout_skill <repo-url> <skill-path> <commit> <ref> <dest> <skill-id> <skill-name> <private>
-  _co_repo="$1"; _co_path="$2"; _co_commit="$3"; _co_ref="$4"; _co_dest="$5"
-  _co_id="$6"; _co_name="$7"; _co_private="$8"
-  ROOK_FETCH_REASON=""
-  case "$_co_repo" in
-    https://*|http://*|ssh://*|git://*) ;;
-    *@*:*) ;;
-    *) log "refusing repository $_co_repo"; return 1 ;;
-  esac
-
-  _co_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-skill.XXXXXX")" || return 1
-  git -C "$_co_work" init -q 2>>"$ROOK_LOG" || { rm -rf "$_co_work"; return 1; }
-  git -C "$_co_work" remote add origin "$_co_repo" 2>>"$ROOK_LOG" || { rm -rf "$_co_work"; return 1; }
-
-  # A private repository over https: the token of the GitHub account this
-  # rook's user chose for the skill, asked of the server per skill and handed
-  # to git through its environment for these fetches alone; the server's
-  # reply is deleted as soon as it is read. A skill the server knows to be
-  # public is fetched without one.
-  ROOK_GIT_USERNAME=""; ROOK_GIT_PASSWORD=""
-  case "$_co_repo" in
-    https://*|http://*)
-      if ! is_public "$_co_private"; then
-        if api_get "/v1/credentials/for-skill?skill=$(url_encode "$_co_id")" "$_co_work/credential.json"; then
-          ROOK_GIT_USERNAME="$(json_scalar "$_co_work/credential.json" username)"
-          ROOK_GIT_PASSWORD="$(json_scalar "$_co_work/credential.json" token)"
-        elif is_private "$_co_private"; then
-          ROOK_FETCH_REASON="$(no_token_reason "$_co_work/credential.json" "$_co_name")"
-          rm -rf "$_co_work"
-          log "no token for $_co_repo: $ROOK_FETCH_REASON"
-          return 1
-        fi
-        rm -f "$_co_work/credential.json"
-      fi ;;
-  esac
-  export ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
-
-  _co_got=0
-  for _co_attempt in blobless plain ref; do
-    case "$_co_attempt" in
-      blobless) set -- fetch -q --depth 1 --filter=blob:none origin "$_co_commit" ;;
-      plain)    set -- fetch -q --depth 1 origin "$_co_commit" ;;
-      ref)      [ -n "$_co_ref" ] || continue
-                set -- fetch -q --depth 1 origin "$_co_ref" ;;
-    esac
-    if timeout_git "$_co_work" "$@"; then
-      _co_got=1
-      break
-    fi
-    # A repository this machine cannot read at all fails every attempt alike: say why once, and stop.
-    if [ "$_co_attempt" = blobless ] && [ -x "$ROOK_CLIENT" ]; then
-      _co_why="$("$ROOK_CLIENT" github-access --explain "$_co_repo" </dev/null 2>>"$ROOK_LOG")" || true
-      if [ -n "$_co_why" ] && [ "$_co_why" != ok ]; then
-        ROOK_FETCH_REASON="$_co_why"
-        break
-      fi
-    fi
-  done
-  if [ "$_co_got" -ne 1 ]; then
-    unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
-    [ -n "$ROOK_FETCH_REASON" ] || ROOK_FETCH_REASON="could not fetch commit $_co_commit from $_co_repo"
-    rm -rf "$_co_work"
-    log "could not fetch $_co_repo: $ROOK_FETCH_REASON"
-    return 1
-  fi
-
-  # A ref fetch can land on a different commit than the server resolved;
-  # taking it anyway would install something nobody asked for.
-  _co_head="$(git -C "$_co_work" rev-parse FETCH_HEAD 2>/dev/null)" || _co_head=""
-  if [ "$_co_attempt" = ref ] && [ "$_co_head" != "$_co_commit" ]; then
-    unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
-    rm -rf "$_co_work"
-    ROOK_FETCH_REASON="$_co_repo has no commit $_co_commit, and $_co_ref is at $_co_head"
-    log "$ROOK_FETCH_REASON"
-    return 1
-  fi
-
-  # A blobless fetch leaves the files' contents on the remote, so checking
-  # them out fetches again: through the same bounded, prompt-free git and
-  # with the same token as the fetch, or it would stop at a password prompt.
-  if [ -n "$_co_path" ]; then
-    timeout_git "$_co_work" checkout -q FETCH_HEAD -- "$_co_path" || {
-      unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
-      rm -rf "$_co_work"; ROOK_FETCH_REASON="could not check out $_co_path of $_co_repo at $_co_commit"; log "$ROOK_FETCH_REASON"; return 1; }
-    _co_src="$_co_work/$_co_path"
-  else
-    timeout_git "$_co_work" checkout -q FETCH_HEAD || {
-      unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
-      rm -rf "$_co_work"; ROOK_FETCH_REASON="could not check out $_co_repo at $_co_commit"; log "$ROOK_FETCH_REASON"; return 1; }
-    rm -rf "$_co_work/.git"
-    _co_src="$_co_work"
-  fi
-  unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
-
-  mkdir -p "$(dirname "$_co_dest")" || { rm -rf "$_co_work"; return 1; }
-  rm -rf "$_co_dest.partial"
-  if [ -d "$_co_src" ]; then
-    cp -R "$_co_src" "$_co_dest.partial" || { rm -rf "$_co_work"; return 1; }
-  else
-    # A skill cited as a single file still becomes a directory on disk,
-    # because that is the shape every agent looks for.
-    mkdir -p "$_co_dest.partial" &&
-      cp "$_co_src" "$_co_dest.partial/" || { rm -rf "$_co_work"; return 1; }
-  fi
-  rm -rf "$_co_work"
-  rm -rf "$_co_dest"
-  mv "$_co_dest.partial" "$_co_dest" || return 1
-  # An agent loads a skill only from a directory holding a SKILL.md.
-  [ -f "$_co_dest/SKILL.md" ] ||
-    log "installed $_co_dest, which has no SKILL.md; agents will not load it as a skill"
-  return 0
-}
-
-timeout_git() {
-  # timeout_git <repo-dir> <git-args>... — bounded, and never asking anyone
-  # anything: no git prompt, no askpass program, no Git Credential Manager
-  # dialog, ssh in batch mode, nothing on stdin. With a token in
-  # ROOK_GIT_PASSWORD, git takes it from its environment through a helper,
-  # so it never shows on a command line.
-  _tg_dir="$1"; shift
-  if [ -n "${ROOK_GIT_PASSWORD:-}" ]; then
-    set -- -c credential.helper= \
-      -c 'credential.helper=!f() { echo "username=$ROOK_GIT_USERNAME"; echo "password=$ROOK_GIT_PASSWORD"; }; f' \
-      -C "$_tg_dir" "$@"
-  else
-    set -- -C "$_tg_dir" "$@"
-  fi
-  if command -v timeout >/dev/null 2>&1; then
-    set -- timeout "$ROOK_GIT_TIMEOUT" git "$@"
-  elif command -v perl >/dev/null 2>&1; then
-    set -- perl -e 'alarm shift; exec @ARGV or exit 127' "$ROOK_GIT_TIMEOUT" git "$@"
-  else
-    set -- git "$@"
-  fi
-  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= GCM_INTERACTIVE=never \
-    GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} $ROOK_SSH_OPTIONS" \
-    "$@" </dev/null 2>>"$ROOK_LOG"
-}
-
-cache_path_of() {
-  # cache_path_of <commit> <skill-id>
-  printf '%s/%s/%s' "$ROOK_CACHE_DIR" "$1" "$2"
 }
 
 # ─── where "this project" is ──────────────────────────────────────────
@@ -434,6 +241,68 @@ sanitize_name() {
   printf '%s' "$1" | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9._-]/-/g' -e 's/^[-._]*//' -e 's/[-._]*$//' | cut -c1-64
 }
 
+# ─── the bundle RollRook sends ────────────────────────────────────────
+# A gzip tar holding cookbook.json, the cookbook's own files under
+# cookbook/, and each skill's folder under skills/. Only plain files and
+# folders are taken, every path inside the bundle's own root.
+sha256_of() {
+  # sha256_of <file>
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  else
+    sha256sum "$1" | cut -d' ' -f1
+  fi
+}
+
+is_usable_id() {
+  # is_usable_id <id> — fit to name a file in this rook's copy of what it was sent
+  case "$1" in
+    ''|.*|*/*|*[!A-Za-z0-9._@:-]*) return 1 ;;
+  esac
+  return 0
+}
+
+unpack_bundle() {
+  # unpack_bundle <file> <dest-dir>; fails with ROOK_BUNDLE_REASON saying why
+  ROOK_BUNDLE_REASON=""
+  _ub_list="$2.list"
+  if ! tar -tzf "$1" > "$_ub_list" 2>>"$ROOK_LOG"; then
+    ROOK_BUNDLE_REASON="the bundle is not a gzip tar"
+    return 1
+  fi
+  while IFS= read -r _ub_path; do
+    case "/$_ub_path/" in
+      //*|*/../*) ROOK_BUNDLE_REASON="the bundle names a path outside itself: $_ub_path"; return 1 ;;
+    esac
+  done < "$_ub_list"
+  if ! tar -tvzf "$1" > "$_ub_list" 2>>"$ROOK_LOG"; then
+    ROOK_BUNDLE_REASON="the bundle is not a gzip tar"
+    return 1
+  fi
+  while IFS= read -r _ub_line; do
+    case "$_ub_line" in
+      -*|d*) ;;
+      *) ROOK_BUNDLE_REASON="the bundle holds something other than files and folders: ${_ub_line##* }"; return 1 ;;
+    esac
+  done < "$_ub_list"
+  rm -f "$_ub_list"
+  mkdir -p "$2" || { ROOK_BUNDLE_REASON="cannot unpack the bundle"; return 1; }
+  if ! tar -xzf "$1" -C "$2" --no-same-owner 2>>"$ROOK_LOG"; then
+    ROOK_BUNDLE_REASON="cannot unpack the bundle"
+    return 1
+  fi
+  if [ ! -f "$2/cookbook.json" ]; then
+    ROOK_BUNDLE_REASON="the bundle has no cookbook.json"
+    return 1
+  fi
+  _ub_format="$(json_scalar "$2/cookbook.json" format)"
+  if [ "$_ub_format" != "$ROOK_BUNDLE_FORMAT" ]; then
+    ROOK_BUNDLE_REASON="the bundle is of format ${_ub_format:-unknown}, not $ROOK_BUNDLE_FORMAT; update rook"
+    return 1
+  fi
+  return 0
+}
+
 # ─── install ──────────────────────────────────────────────────────────
 cmd_install() {
   [ $# -ge 1 ] || usage
@@ -442,99 +311,91 @@ cmd_install() {
   _in_project=""
   _in_pane=""
   _in_quiet=0
-  _in_launch=""
+  _in_delivery=""
+  _in_sha256=""
+  _in_bundle=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --agent)   _in_agents="${2:-}"; shift 2 ;;
-      --launch)  _in_launch="${2:-}"; shift 2 ;;
-      --project) _in_project="${2:-}"; shift 2 ;;
-      --pane)    _in_pane="${2:-}"; shift 2 ;;
-      --quiet)   _in_quiet=1; shift ;;
-      --result)  ROOK_RESULT_FILE="${2:-}"; shift 2 ;;
+      --agent)    _in_agents="${2:-}"; shift 2 ;;
+      --delivery) _in_delivery="${2:-}"; shift 2 ;;
+      --sha256)   _in_sha256="${2:-}"; shift 2 ;;
+      --bundle)   _in_bundle="${2:-}"; shift 2 ;;
+      --project)  _in_project="${2:-}"; shift 2 ;;
+      --pane)     _in_pane="${2:-}"; shift 2 ;;
+      --quiet)    _in_quiet=1; shift ;;
+      --result)   ROOK_RESULT_FILE="${2:-}"; shift 2 ;;
       *) die "unknown flag $1" ;;
     esac
   done
   [ -z "$ROOK_RESULT_FILE" ] || rm -f "$ROOK_RESULT_FILE"
-  json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
-  load_connection || die "not connected; run: rook login"
+  json_tool >/dev/null || die "needs jq or python3 to read a cookbook"
+  is_usable_id "$_in_id" || die "could not install cookbook: unusable id '$_in_id'"
   [ -n "$_in_project" ] || _in_project="$PWD"
   _in_project="$(project_root_of "$_in_project")"
   [ -n "$_in_agents" ] || _in_agents="$ROOK_AGENTS"
+  _in_cache="$ROOK_RESOLVED_DIR/$_in_id"
+  _in_json="$ROOK_RESOLVED_DIR/$_in_id.json"
 
   _in_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-cookbook.XXXXXX")" || die "no temp dir"
   trap 'rm -rf "$_in_work"' EXIT HUP INT TERM
 
-  # A launch installs its cookbook with the further skills it names, as the server resolves them together.
-  _in_resolve="/v1/cookbooks/$_in_id/resolve"
-  [ -z "$_in_launch" ] || _in_resolve="/v1/launches/$_in_launch/resolve"
-  if ! api_get "$_in_resolve" "$_in_work/resolved.json"; then
-    die "server would not resolve cookbook '$_in_id' (http $ROOK_STATUS)"
-  fi
-  json_rows "$_in_work/resolved.json" skills \
-    repo_url skill_path commit ref name skill_id private github_account |
-    tr '\t' "$ROOK_FIELD_SEPARATOR" > "$_in_work/skills.tsv"
-  json_rows "$_in_work/resolved.json" unresolved skill_id error reason |
-    tr '\t' "$ROOK_FIELD_SEPARATOR" > "$_in_work/unresolved.tsv"
-
-  # Cached so the hook that injects this cookbook never needs the network.
-  mkdir -p "$ROOK_RESOLVED_DIR" "$ROOK_INSTALLED_DIR" "$ROOK_CACHE_DIR"
-  cp "$_in_work/resolved.json" "$ROOK_RESOLVED_DIR/$_in_id.json"
-  chmod 600 "$ROOK_RESOLVED_DIR/$_in_id.json" 2>/dev/null || true
-
-  # A private skill no GitHub account of this rook's user reads fails the install before anything is fetched.
-  : > "$_in_work/missing.txt"
-  while IFS="$ROOK_FIELD_SEPARATOR" read -r _u_id _u_error _u_reason; do
-    [ "${_u_error:-}" = "$ROOK_ACCOUNT_MISSING_ERROR" ] || continue
-    printf '%s\n' "${_u_reason:-$(account_missing_reason "$_u_id")}" >> "$_in_work/missing.txt"
-  done < "$_in_work/unresolved.tsv"
-  while IFS="$ROOK_FIELD_SEPARATOR" read -r _s_repo _s_path _s_commit _s_ref _s_name _s_id _s_private _s_account; do
-    case "${_s_repo:-}" in https://*|http://*) ;; *) continue ;; esac
-    is_private "${_s_private:-}" && [ -z "${_s_account:-}" ] || continue
-    # A token from before GitHub accounts still reads it, and the server hands that one out alike.
-    if api_get "/v1/credentials/for-skill?skill=$(url_encode "$_s_id")" "$_in_work/credential.json"; then
-      rm -f "$_in_work/credential.json"
-      continue
+  # What was sent replaces this rook's copy; with nothing sent, the copy is what installs.
+  if [ -n "$_in_delivery" ]; then
+    load_connection || die "could not install cookbook $_in_id: not connected; run: rook login"
+    _in_bundle="$_in_work/bundle.tar.gz"
+    if ! api_get "/v1/messages/$_in_delivery/bundle" "$_in_bundle"; then
+      die "could not install cookbook $_in_id: roost would not hand over what RollRook sent (http $ROOK_STATUS)"
     fi
-    no_token_reason "$_in_work/credential.json" "${_s_name:-$_s_id}" >> "$_in_work/missing.txt"
-    printf '\n' >> "$_in_work/missing.txt"
-    rm -f "$_in_work/credential.json"
-  done < "$_in_work/skills.tsv"
-  if [ -s "$_in_work/missing.txt" ]; then
-    log "could not install $_in_id: private skill(s) without a GitHub account"
-    die "could not install cookbook $_in_id: $(awk '!seen[$0]++' "$_in_work/missing.txt" | paste -sd ';' - | sed 's/;/; /g')"
+    if [ -n "$_in_sha256" ] && [ "$(sha256_of "$_in_bundle")" != "$(printf '%s' "$_in_sha256" | tr 'A-F' 'a-f')" ]; then
+      die "could not install cookbook $_in_id: the bundle roost handed over is not the one RollRook sent"
+    fi
+  fi
+  if [ -n "$_in_bundle" ]; then
+    [ -f "$_in_bundle" ] || die "could not install cookbook $_in_id: no bundle at $_in_bundle"
+    if ! unpack_bundle "$_in_bundle" "$_in_work/unpacked"; then
+      die "could not install cookbook $_in_id: $ROOK_BUNDLE_REASON"
+    fi
+    _in_source="$_in_work/unpacked"
+    _in_doc="$_in_source/cookbook.json"
+  elif [ -f "$_in_json" ] && [ -d "$_in_cache" ]; then
+    _in_source="$_in_cache"
+    _in_doc="$_in_json"
+  else
+    die "cookbook $_in_id has not been sent to this rook; load it from RollRook"
   fi
 
-  # Every skill is fetched before anything in the project changes: one that cannot be fails the install,
-  # saying which repository could not be read and why, rather than load the cookbook short of it.
-  _in_fetched=0
-  _in_failed=0
-  _in_started_at="$(date +%s)"
+  # Every skill must be there before anything changes.
   : > "$_in_work/ready.tsv"
-  : > "$_in_work/reasons.txt"
-  while IFS="$ROOK_FIELD_SEPARATOR" read -r _s_repo _s_path _s_commit _s_ref _s_name _s_id _s_private _s_account; do
-    [ -n "${_s_commit:-}" ] || continue
-    _s_cache="$(cache_path_of "$_s_commit" "$_s_id")"
-    if [ ! -d "$_s_cache" ]; then
-      if [ $(($(date +%s) - _in_started_at)) -ge "$ROOK_INSTALL_MAX_SECONDS" ]; then
-        _in_failed=$((_in_failed + 1))
-        printf 'fetching its skills took longer than %s seconds\n' "$ROOK_INSTALL_MAX_SECONDS" >> "$_in_work/reasons.txt"
-        break
-      fi
-      if ! checkout_skill "$_s_repo" "$_s_path" "$_s_commit" "$_s_ref" "$_s_cache" \
-          "$_s_id" "${_s_name:-$_s_id}" "${_s_private:-}" </dev/null; then
-        _in_failed=$((_in_failed + 1))
-        printf '%s\n' "$ROOK_FETCH_REASON" >> "$_in_work/reasons.txt"
-        printf '  could not fetch %s: %s\n' "${_s_name:-$_s_id}" "$ROOK_FETCH_REASON" >&2
-        continue
-      fi
-    fi
+  json_rows "$_in_doc" skills name folder | tr '\t' "$ROOK_FIELD_SEPARATOR" > "$_in_work/skills.tsv"
+  _in_fetched=0
+  while IFS="$ROOK_FIELD_SEPARATOR" read -r _s_name _s_folder; do
+    _s_dir="${_s_folder#skills/}"
+    case "$_s_folder" in
+      skills/?*) ;;
+      *) die "could not install cookbook $_in_id: unusable skill folder '$_s_folder'" ;;
+    esac
+    case "$_s_dir" in
+      .*|*[!a-z0-9._-]*) die "could not install cookbook $_in_id: unusable skill folder '$_s_folder'" ;;
+    esac
+    [ -d "$_in_source/$_s_folder" ] ||
+      die "could not install cookbook $_in_id: skill ${_s_name:-$_s_dir} is missing from what was sent"
+    [ -f "$_in_source/$_s_folder/SKILL.md" ] ||
+      log "skill $_s_folder of $_in_id has no SKILL.md; agents will not load it as a skill"
     _in_fetched=$((_in_fetched + 1))
-    printf '%s\t%s\n' "$(sanitize_name "${_s_name:-$_s_id}")" "$_s_cache" >> "$_in_work/ready.tsv"
+    printf '%s\t%s\n' "$(sanitize_name "${_s_name:-$_s_dir}")" "$_in_cache/$_s_folder" >> "$_in_work/ready.tsv"
   done < "$_in_work/skills.tsv"
-  if [ "$_in_failed" -gt 0 ]; then
-    log "could not install $_in_id: $_in_failed skill(s) not fetched"
-    die "could not install cookbook $_in_id: $(awk '!seen[$0]++' "$_in_work/reasons.txt" | paste -sd ';' - | sed 's/;/; /g')"
+
+  if [ "$_in_source" != "$_in_cache" ]; then
+    mkdir -p "$ROOK_RESOLVED_DIR" || die "cannot create $ROOK_RESOLVED_DIR"
+    rm -rf "$_in_cache.partial"
+    mv "$_in_source" "$_in_cache.partial" || die "cannot keep cookbook $_in_id on this rook"
+    rm -rf "$_in_cache"
+    mv "$_in_cache.partial" "$_in_cache" || die "cannot keep cookbook $_in_id on this rook"
+    { cp "$_in_cache/cookbook.json" "$_in_json.partial" && mv "$_in_json.partial" "$_in_json"; } ||
+      die "cannot keep cookbook $_in_id on this rook"
+    chmod 600 "$_in_json" 2>/dev/null || true
   fi
+  mkdir -p "$ROOK_INSTALLED_DIR" || die "cannot create $ROOK_INSTALLED_DIR"
 
   _in_dirs=""
   for _in_agent in $_in_agents; do
@@ -551,7 +412,7 @@ cmd_install() {
     while IFS='	' read -r _r_name _r_cache; do
       [ -n "${_r_name:-}" ] || continue
       _r_target="$_r_name"
-      # Two skills of the same name from different repositories must not
+      # Two skills of the same name from different places must not
       # overwrite each other.
       _r_n=2
       while :; do
@@ -706,26 +567,32 @@ cmd_current() {
   exit 0
 }
 
+kept_rows() {
+  # kept_rows — one tab-separated row of id, name and description for each cookbook this rook was sent,
+  # by name; a launch's skills alone, kept under no cookbook id, are not one
+  for _kr_file in "$ROOK_RESOLVED_DIR"/*.json; do
+    [ -f "$_kr_file" ] || continue
+    [ -n "$(json_scalar "$_kr_file" id)" ] || continue
+    _kr_id="${_kr_file##*/}"
+    _kr_name="$(json_scalar "$_kr_file" name)"
+    _kr_description="$(json_scalar "$_kr_file" description)"
+    printf '%s\t%s\t%s\n' "${_kr_id%.json}" \
+      "$(printf '%s' "$_kr_name" | tr '\t\n\r' '   ')" \
+      "$(printf '%s' "$_kr_description" | tr '\t\n\r' '   ')"
+  done | sort -t '	' -k2,2
+}
+
 cmd_list() {
-  json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
-  load_connection || die "not connected; run: rook login"
-  _li_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-cookbook.XXXXXX")" || die "no temp dir"
-  trap 'rm -rf "$_li_work"' EXIT HUP INT TERM
-  api_get "/v1/cookbooks" "$_li_work/cookbooks.json" ||
-    die "server would not list cookbooks (http $ROOK_STATUS)"
-  json_rows "$_li_work/cookbooks.json" cookbooks id name description
+  json_tool >/dev/null || die "needs jq or python3 to read a cookbook"
+  kept_rows
   exit 0
 }
 
 cmd_resolve() {
   [ $# -ge 1 ] || usage
-  json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
-  load_connection || die "not connected; run: rook login"
-  _re_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-cookbook.XXXXXX")" || die "no temp dir"
-  trap 'rm -rf "$_re_work"' EXIT HUP INT TERM
-  api_get "/v1/cookbooks/$1/resolve" "$_re_work/resolved.json" ||
-    die "server would not resolve cookbook '$1' (http $ROOK_STATUS)"
-  cat "$_re_work/resolved.json"
+  is_usable_id "$1" && [ -f "$ROOK_RESOLVED_DIR/$1.json" ] ||
+    die "cookbook $1 has not been sent to this rook; load it from RollRook"
+  cat "$ROOK_RESOLVED_DIR/$1.json"
   exit 0
 }
 
@@ -738,7 +605,7 @@ trim_log() {
 }
 
 # ─── the standing instructions a loaded cookbook contributes ──────────
-# Built from the copy of the server's resolution that install cached, so
+# Built from the copy of the cookbook install kept, so
 # injecting costs nothing and works with the server unreachable.
 #
 # The skill roster is spelled out with on-disk paths on purpose. The files
@@ -823,21 +690,10 @@ cmd_pick() {
     pick_pause
     exit 0
   fi
-  if ! load_connection; then
-    printf 'Not connected to a session server.\n  rook login\n'
-    pick_pause
-    exit 0
-  fi
   _pk_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-pick.XXXXXX")" || exit 0
-  if ! api_get "/v1/cookbooks" "$_pk_work/cookbooks.json"; then
-    printf 'Server would not list cookbooks (http %s).\n' "$ROOK_STATUS"
-    rm -rf "$_pk_work"
-    pick_pause
-    exit 0
-  fi
-  json_rows "$_pk_work/cookbooks.json" cookbooks id name description > "$_pk_work/rows.tsv"
+  kept_rows > "$_pk_work/rows.tsv"
   if [ ! -s "$_pk_work/rows.tsv" ]; then
-    printf 'No cookbooks on the server yet.\n'
+    printf 'No cookbooks have been sent to this rook yet; start one from RollRook.\n'
     rm -rf "$_pk_work"
     pick_pause
     exit 0

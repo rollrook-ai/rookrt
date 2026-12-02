@@ -1419,6 +1419,7 @@ class DeliveryDesk:
                         "--pane",
                         agent_pane.pane,
                         "--quiet",
+                        *self.bundle_arguments(delivery_id, map_delivery.get("options") or {}),
                     ],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
@@ -1655,11 +1656,12 @@ class DeliveryDesk:
         if folder_assignment:
             command = f"{folder_assignment} {command}"
         install_result = None
-        if launch_id and (map_options.get("cookbook") or map_options.get("skills")):
+        if launch_id and (map_options.get("cookbook") or map_options.get("skills") or map_options.get("bundle")):
             install_result = self.install_result_path(str(map_delivery["id"]))
             install_result.parent.mkdir(parents=True, exist_ok=True)
             install_result.unlink(missing_ok=True)
-            command = f"{self._install_command(launch_id, harness, map_options, install_result)} && {command}"
+            install_command = self._install_command(str(map_delivery["id"]), launch_id, harness, map_options, install_result)
+            command = f"{install_command} && {command}"
         FolderTrust.grant(harness, cwd, rook_client.CodeAgentAccounts.own_or_folder(harness, account))
         if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE:
             claude_home = Path(map_folder.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())
@@ -1729,16 +1731,23 @@ class DeliveryDesk:
         return text if map_options.get("cookbook") else ""
 
     @classmethod
-    def _install_command(cls, launch_id: str, harness: str, map_options: dict[str, object], result: Path) -> str:
-        """The shell command that installs a launch's cookbook and skills into the directory its session
-        starts in, bound to the session's pane, before the session starts, writing how it went to a file."""
+    def _install_command(
+        cls,
+        delivery_id: str,
+        launch_id: str,
+        harness: str,
+        map_options: dict[str, object],
+        result: Path,
+    ) -> str:
+        """The shell command that installs a launch's cookbook and skills, from the bundle RollRook sent with
+        it, into the directory its session starts in, bound to the session's pane, before the session starts,
+        writing how it went to a file."""
         install_id = str(map_options.get("cookbook") or launch_id)
         return " ".join([
             shlex.quote(str(Path.home() / cls.DESK_COOKBOOK_TOOL)),
             "install",
             shlex.quote(install_id),
-            "--launch",
-            shlex.quote(launch_id),
+            *map(shlex.quote, cls.bundle_arguments(delivery_id, map_options)),
             "--agent",
             shlex.quote(harness),
             "--project",
@@ -1748,6 +1757,28 @@ class DeliveryDesk:
             shlex.quote(str(result)),
             "--quiet",
         ])
+
+    @staticmethod
+    def bundle_arguments(delivery_id: str, map_options: dict[str, object]) -> list[str]:
+        """What tells rook-cookbook to take the bundle RollRook sent with a delivery from roost and check it
+        is the one sent; none for a delivery that carries no bundle, whose cookbook installs from the copy
+        this rook kept.
+
+        Args:
+            delivery_id: the delivery
+            map_options: its options, the bundle's `sha256` and `size` under `bundle`
+
+        Returns:
+            the arguments
+        """
+        map_bundle = map_options.get("bundle")
+        if not isinstance(map_bundle, dict):
+            return []
+        list_arguments = ["--delivery", delivery_id]
+        sha256 = str(map_bundle.get("sha256") or "")
+        if sha256:
+            list_arguments += ["--sha256", sha256]
+        return list_arguments
 
     def _sign_in(self, map_record: dict[str, object]) -> None:
         """Move a sign-in step on: start an account signing in and tell roost how it stands until it ends,
