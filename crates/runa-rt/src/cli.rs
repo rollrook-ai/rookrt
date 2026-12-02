@@ -33,6 +33,26 @@ pub enum Command {
     },
     /// Answer the question the cookbook asked.
     Answer(AnswerArgs),
+    /// Hold the agent's turn while the cookbook waits on the clock: return when the time comes, or
+    /// after nine minutes at most.
+    Wait {
+        /// The run.
+        #[command(flatten)]
+        target: Target,
+        /// The job whose subagent holds the turn.
+        #[arg(long)]
+        job: Option<String>,
+    },
+    /// Move a run on as time passes: its timers come due and a sleep ends. Print, as JSON, what the
+    /// agent is to be handed, which the caller hands it, and when the run is next due.
+    Tick {
+        /// The run.
+        #[command(flatten)]
+        target: Target,
+        /// The job whose thread goes on; the session's own agent's by default.
+        #[arg(long)]
+        job: Option<String>,
+    },
     /// Show where a run stands.
     Status {
         /// The run.
@@ -109,6 +129,13 @@ pub enum RunCommand {
     Start(StartArgs),
     /// List the runs kept.
     List,
+    /// Stop a run: it runs nothing more, its timers come due no more, and a hook or `runa-rt wait`
+    /// waiting on its clock returns.
+    Stop {
+        /// The run.
+        #[command(flatten)]
+        target: Target,
+    },
     /// Print the task a program starts and the parameters it takes, whose values a run is launched
     /// with, as JSON.
     Params {

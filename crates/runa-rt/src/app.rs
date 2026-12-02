@@ -7,14 +7,14 @@ use runa_bin::{AskForm, Event as HandlerEvent, RunaBin};
 use runa_rt_core::{
     AgentQuery, AnswerValue, AnsweredBy, BreakTarget, DataFlow, DebugCommand, Env, FlowError,
     ForkChange, ForkRequest, GivenAnswer, Input, Machine, Mode, Point, Replay, Reply, RunDiff,
-    RunError, RunOptions, RunStore, StoreError, SystemShell, Typed, WindowPick,
+    RunError, RunOptions, RunStatus, RunStore, StoreError, SystemShell, Typed, WindowPick,
 };
 use runa_rt_debug::{DebugServer, DebugSession, Message, RunTarget, ServeError};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The command line's hold on the state directory.
 pub struct App {
@@ -84,6 +84,19 @@ impl App {
     pub const APP_AGENT_ENV: &'static str = "ROOK_AGENT_ID";
     /// The directory, in the state directory, naming the session each tmux pane runs last.
     pub const APP_PANES_DIR: &'static str = "panes";
+    /// How often a process waiting on a run's clock looks at the run, to see it stopped.
+    pub const APP_CLOCK_POLL: Duration = Duration::from_millis(250);
+    /// The most `runa-rt wait` waits before it returns, so the agent's command does not time out.
+    pub const APP_WAIT_MAX_SECONDS: u64 = Machine::MACHINE_WAIT_MAX_MINUTES * 60;
+    /// What `runa-rt wait` says when the time has come.
+    pub const APP_WAIT_DONE: &'static str =
+        "The time has come. End your turn now; rook moves the cookbook on.";
+    /// What `runa-rt wait` says when it has waited as long as it may and the time has not come.
+    pub const APP_WAIT_AGAIN: &'static str =
+        "Still waiting. End your turn now; rook hands you the wait again.";
+    /// What `runa-rt wait` says when the cookbook no longer waits on the clock for this agent.
+    pub const APP_WAIT_NOTHING: &'static str =
+        "The cookbook is not waiting on the clock for you now. End your turn.";
     /// What `runa-rt answer` says once it has recorded an answer.
     pub const APP_ANSWERED: &'static str =
         "Answer recorded. End your turn; rook moves the cookbook on.";
@@ -127,6 +140,11 @@ impl App {
             Command::Run {
                 command: RunCommand::List,
             } => Ok(App::pretty(&json!({ "runs": self.store.list_runs()? }))),
+            Command::Run {
+                command: RunCommand::Stop { target },
+            } => self.stop(&target),
+            Command::Wait { target, job } => self.wait(&target, job.as_deref()),
+            Command::Tick { target, job } => self.tick(&target, job),
             Command::Run {
                 command: RunCommand::Params { program },
             } => {
@@ -346,6 +364,134 @@ impl App {
         Ok(format!("{}\n", App::APP_ANSWERED))
     }
 
+    fn stop(&self, target: &Target) -> Result<String, CliError> {
+        let run_id = self.run_id(target)?;
+        let mut run = self.store.open(&run_id)?;
+        self.apply(&mut run.machine, Input::Stop)?;
+        run.commit()?;
+        Ok(App::pretty(&json!({ "run": run_id, "status": "stopped" })))
+    }
+
+    fn tick(&self, target: &Target, job: Option<String>) -> Result<String, CliError> {
+        let run_id = self.run_id(target)?;
+        let mut run = self.store.open(&run_id)?;
+        let thread = App::thread_of(run.machine.state(), job.as_deref())?;
+        let is_due = run
+            .machine
+            .due_at(thread)
+            .is_some_and(|due_ms| due_ms <= App::now_ms());
+        let mut reply = Reply::default();
+        if is_due {
+            reply = self.apply(&mut run.machine, Input::Tick { job: job.clone() })?;
+            run.commit()?;
+        }
+        Ok(App::pretty(&json!({
+            "run": run_id,
+            "job": job,
+            "text": reply.text,
+            "warnings": reply.list_warnings,
+            "due_ms": run.machine.due_at(thread).or_else(|| {
+                match run.machine.state().list_threads.get(thread)?.pending {
+                    Some(runa_rt_core::Pending::Sleep { until_ms, .. }) => Some(until_ms),
+                    _ => None,
+                }
+            }),
+        })))
+    }
+
+    fn wait(&self, target: &Target, job: Option<&str>) -> Result<String, CliError> {
+        let run_id = self.run_id(target)?;
+        let session_id = self
+            .store
+            .peek_state(&run_id)
+            .and_then(|state| state.session_id);
+        let deadline = Instant::now() + Duration::from_secs(App::APP_WAIT_MAX_SECONDS);
+        loop {
+            let held_ms = self.store.peek_state(&run_id).and_then(|state| {
+                state
+                    .list_threads
+                    .iter()
+                    .find(|thread| thread.job.as_deref() == job)
+                    .and_then(|thread| match thread.pending {
+                        Some(runa_rt_core::Pending::Sleep { until_ms, .. }) => Some(until_ms),
+                        _ => None,
+                    })
+            });
+            let Some(until_ms) = held_ms else {
+                return Ok(format!("{}\n", App::APP_WAIT_NOTHING));
+            };
+            if until_ms <= App::now_ms() {
+                return Ok(format!("{}\n", App::APP_WAIT_DONE));
+            }
+            if Instant::now() >= deadline {
+                return Ok(format!("{}\n", App::APP_WAIT_AGAIN));
+            }
+            if !self.is_still_driven(&run_id, session_id.as_deref()) {
+                return Ok(format!("{}\n", App::APP_WAIT_NOTHING));
+            }
+            std::thread::sleep(App::APP_CLOCK_POLL.min(App::until(until_ms)));
+        }
+    }
+
+    /// Wait for the clock to reach a time, looking at the run as it waits: give up when the run is
+    /// stopped, paused, fails or is done, or its session drives another run now.
+    ///
+    /// # Returns
+    ///
+    /// Whether the time came with the run still waiting on it.
+    pub fn wait_for_clock(&self, run_id: &str, session_id: Option<&str>, due_ms: u64) -> bool {
+        loop {
+            if due_ms <= App::now_ms() {
+                return true;
+            }
+            if !self.is_still_driven(run_id, session_id) {
+                return false;
+            }
+            std::thread::sleep(App::APP_CLOCK_POLL.min(App::until(due_ms)));
+        }
+    }
+
+    /// Whether a run is still one its session drives and may still go on: not stopped, paused,
+    /// failed or done.
+    fn is_still_driven(&self, run_id: &str, session_id: Option<&str>) -> bool {
+        let is_running = self.store.peek_state(run_id).is_some_and(|state| {
+            !matches!(
+                state.status,
+                RunStatus::Stopped | RunStatus::Paused | RunStatus::Failed { .. } | RunStatus::Done
+            )
+        });
+        let is_driven = session_id.is_none_or(|session_id| {
+            self.store
+                .run_of_session(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|driven| driven == run_id)
+        });
+        is_running && is_driven
+    }
+
+    /// The thread a job runs in, or the session's own agent's for none.
+    fn thread_of(state: &runa_rt_core::RunState, job: Option<&str>) -> Result<usize, CliError> {
+        let Some(job) = job else {
+            return Ok(0);
+        };
+        state
+            .list_threads
+            .iter()
+            .find(|thread| thread.job.as_deref() == Some(job))
+            .map(|thread| thread.id)
+            .ok_or_else(|| {
+                CliError::Run(RunError::NoSuchJob {
+                    job: job.to_string(),
+                })
+            })
+    }
+
+    /// How long until a time, from now.
+    fn until(at_ms: u64) -> Duration {
+        Duration::from_millis(at_ms.saturating_sub(App::now_ms()))
+    }
+
     fn status(&self, target: &Target, is_json: bool) -> Result<String, CliError> {
         let run_id = self.run_id(target)?;
         let run = self.store.open(&run_id)?;
@@ -385,10 +531,36 @@ impl App {
                     runa_rt_core::Pending::Step { line, file, .. } => ("a step", line, file),
                     runa_rt_core::Pending::Ask { line, file, .. } => ("an answer", line, file),
                     runa_rt_core::Pending::Wait { line, file, .. } => ("jobs", line, file),
+                    runa_rt_core::Pending::Sleep { line, file, .. } => ("the clock", line, file),
                 };
                 let place = Machine::place_text(program, file.as_deref(), *line);
                 text.push_str(&format!("  waiting on {kind} at {place}\n"));
             }
+        }
+        if let runa_rt_core::RunStatus::Sleeping { until_ms } = inspection.status {
+            text.push_str(&format!(
+                "  sleeping until {} UTC\n",
+                Machine::clock_text(until_ms)
+            ));
+        }
+        for timer in &inspection.list_timers {
+            let program = run.machine.program();
+            let place = Machine::place_text(program, timer.file.as_deref(), timer.line);
+            let how = match timer.every_ms {
+                Some(every_ms) => format!("every {}", Machine::span_text(every_ms)),
+                None => "once".to_string(),
+            };
+            let when = match timer.status {
+                runa_rt_core::TimerStatus::Pending => {
+                    format!("next at {} UTC", Machine::clock_text(timer.due_ms))
+                }
+                runa_rt_core::TimerStatus::Done => "run out".to_string(),
+                runa_rt_core::TimerStatus::Cancelled => "cancelled".to_string(),
+            };
+            text.push_str(&format!(
+                "  timer {} runs {} {how}, set at {place}, {when}\n",
+                timer.id, timer.name
+            ));
         }
         Ok(text)
     }
@@ -808,7 +980,8 @@ impl App {
         }
     }
 
-    fn now_ms() -> u64 {
+    /// The time now, in milliseconds since the Unix epoch.
+    pub fn now_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))

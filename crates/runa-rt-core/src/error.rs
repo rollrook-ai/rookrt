@@ -126,6 +126,10 @@ pub enum RunError {
     },
     #[error("this program starts no task, so it takes no arguments")]
     ArgumentsWithoutStart,
+    #[error("the cookbook is not waiting on the clock now")]
+    NotSleeping,
+    #[error("the run is stopped")]
+    Stopped,
 }
 
 impl RunError {

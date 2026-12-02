@@ -4,7 +4,7 @@ use crate::event::Event;
 use crate::expression::ExpressionParser;
 use crate::machine::Machine;
 use crate::state::{
-    Caller, Ending, Frame, Job, Mode, Pending, Place, PromptSource, QueuedHandler, RunStatus,
+    Caller, Ending, Frame, Job, Mode, Pending, Place, PromptSource, QueuedHandler, RunStatus, Timer,
 };
 use crate::typed::Typed;
 use runa_bin::{AgentField, Constant, Expr, FunctionId, InstructionId};
@@ -49,6 +49,9 @@ pub struct Inspection {
     /// The jobs.
     #[serde(rename = "jobs")]
     pub list_jobs: Vec<Job>,
+    /// The timers `After` and `Every` set.
+    #[serde(rename = "timers", default, skip_serializing_if = "Vec::is_empty")]
+    pub list_timers: Vec<Timer>,
     /// Its latest events.
     #[serde(rename = "trace")]
     pub list_trace: Vec<Event>,
@@ -127,6 +130,7 @@ impl Machine {
             step: self.state.debug.step,
             paused: self.state.debug.paused.clone(),
             list_jobs: self.state.map_jobs.values().cloned().collect(),
+            list_timers: self.state.map_timers.values().cloned().collect(),
             list_trace: list_recent[skipped..].to_vec(),
         }
     }

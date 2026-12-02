@@ -122,6 +122,15 @@ impl Machine {
                     self.answer_hint(form, list_among.as_ref().map(Vec::len), job.as_deref())
                 )
             }
+            Pending::Sleep {
+                until_ms,
+                line,
+                file,
+            } => format!(
+                "{lead}{} {}",
+                mark(&file, line),
+                self.sleep_text(until_ms, job.as_deref())
+            ),
             Pending::Wait {
                 list_jobs,
                 line,
@@ -217,6 +226,12 @@ impl Machine {
     /// The answer command, naming the running runa-rt by its full path when this is runa-rt, so an
     /// agent whose shell does not have it on its PATH still reaches it.
     pub fn answer_command() -> String {
+        Machine::runtime_command(Machine::MACHINE_ANSWER_VERB)
+    }
+
+    /// A subcommand of the runtime as the agent runs it: through the running runa-rt's full path
+    /// when the hook runs as runa-rt, so an agent whose shell lacks it on its PATH still reaches it.
+    pub fn runtime_command(verb: &str) -> String {
         let program = std::env::current_exe()
             .ok()
             .filter(|path| {
@@ -226,8 +241,8 @@ impl Machine {
             .map(|path| path.to_string_lossy().into_owned())
             .filter(|path| !path.contains(char::is_whitespace));
         match program {
-            Some(path) => format!("{path} {}", Machine::MACHINE_ANSWER_VERB),
-            None => Machine::MACHINE_ANSWER_COMMAND.to_string(),
+            Some(path) => format!("{path} {verb}"),
+            None => format!("{} {verb}", Machine::MACHINE_PROGRAM),
         }
     }
 

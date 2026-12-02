@@ -220,6 +220,15 @@ impl RunStore {
         })
     }
 
+    /// A run's last snapshot, read without its lock, as a process waiting on the clock looks at it
+    /// to see whether the run has moved on or been stopped; `None` when there is none or it does
+    /// not read.
+    pub fn peek_state(&self, run_id: &str) -> Option<RunState> {
+        let path = self.run_dir(run_id).join(RunStore::STORE_STATE_FILE);
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
     /// The program a run runs.
     ///
     /// # Errors

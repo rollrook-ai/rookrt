@@ -37,6 +37,9 @@ Values are runa-bin's constants, tagged by `type` ([runa-bin's constants](https:
 | `answer` | `job`, `answer`: `value`, `why`, `by` (`agent`, `debugger`, `fork`). `value` is `true` or `false` for a yes-or-no question, an array of strings for a list, a string for text or a choice (checked against the choice's options as the turn ends), or `{"windows": [...]}` for a window or windows question, each pick `{"index": n}` (its number in the list asked among, from 1) or `{"app": "…", "title": "…"}`, and `{"windows": []}` for none | `runa-rt answer` |
 | `debug` | `command`, tagged by `command`: `break` (`target`; a line's is `{"type": "line", "line", "file"}`, `file` the entry's when left out), `delete` (`id`), `clear` (`line`, and `file` when not the entry's), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`: a Python literal as text, `"'2.4.1'"`, `"[1, 2]"`; `job`), `answer` (`value`, as JSON, `why`, `job`), `prompt` (`prompt`) | `runa-rt debug …` |
 | `resume` | | going on from where a fork stopped its run |
+| `tick` | `job` (left out for the session's own agent) | time has passed for a thread waiting on the clock between its agent's turns: a hook that waited out a sleep or a timer ([hooks.md](hooks.md#sleep-and-timers)), or `runa-rt tick` |
+| `hold` | `job` | a hook hands the agent the wait for the clock to hold, the time being further off than a hook waits |
+| `stop` | | `runa-rt run stop` |
 
 An input the run refuses (an answer of the wrong form, a debugger command in use mode, a `set` whose value is not a literal, …) is not written: it changed nothing. An answer to a choice that is none of its options is of the right form: it is written, and the question is asked again as the turn ends.
 
@@ -44,7 +47,7 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 
 | `kind` | Fields | Written when |
 |---|---|---|
-| `told` | `what` (`step`, `question`, `reminder`, `wait`, `spawn`, `rules`, `prompt`), `text` (as the program wrote it, shown as text; for `prompt`, the run's prompt), `prompt` (everything handed over) | the agent is handed something; `prompt` when it is told the run's prompt, which its program does not read, or that the cookbook leads from the prompt just submitted |
+| `told` | `what` (`step`, `question`, `reminder`, `wait`, `spawn`, `rules`, `prompt`, `sleep`: to hold the turn while the program waits on the clock), `text` (as the program wrote it, shown as text; for `prompt`, the run's prompt), `prompt` (everything handed over) | the agent is handed something; `prompt` when it is told the run's prompt, which its program does not read, or that the cookbook leads from the prompt just submitted |
 | `step_done` | `text` | the agent ends the turn it was handed a step for |
 | `answered` | `question`, `form` (`yes`, `text`, `list`, `choice`, `window`, `windows`), `answer` | an answer is taken for the pending question |
 | `unanswered` | `question` | a question goes unanswered past its third reminder, a choice answered with none of its options counting as unanswered; `raised` follows, with `Failure("the question on line N went unanswered")` |
@@ -75,8 +78,15 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 | `paused` | `reason` (`type`: `breakpoint` with `id`, `watch` with `id` and `name`, `step`, `next`, `finish`, `pause`, `fork`, `entry`) | the run stops |
 | `resumed` | `by` | the run goes on from a stop |
 | `breakpoint_set` / `breakpoint_cleared` | `breakpoint` / `id` | `break`, `watch` / `delete`, `clear` |
-| `finished` | | nothing is left to run until a handler is set off again |
+| `finished` | | nothing is left to run until a handler is set off again: the start task has ended and no timer is still to come due |
 | `run_failed` | `error` | the run gives up, its status `failed`: the start task or a handler ended failed (`error` is the failure's message); or, between two yields, the program ran out of its step budget a fourth time (`Machine::MACHINE_BUDGET_REFILLS_MAX` is 3; each time the failure is raised, for a `try` to catch, with a full budget again), or ran more than 5,000,000 instructions (`Machine::MACHINE_INSTRUCTIONS_MAX`) ([hooks.md](hooks.md#the-step-budget)) |
+| `timer_set` | `timer` (`t1`, `t2`, …), `task`, `name`, `args` (copies of the arguments, constants), `every_ms` (the interval, `null` for `After`), `due_ms` (when it first comes due, milliseconds since the Unix epoch) | `After` or `Every`; its `location` is the line that set it |
+| `timer_fired` | `timer`, `name`, `due_ms` (when it was due), `next_ms` (when an `Every` comes due next; `null` once the timer runs no more), `line` and `file` (where the timer was set) | an input arrives at or after a timer's due time: its task is queued in the session's agent's thread, and runs as a handler does; `frame_pushed` follows with `caller` `{"by": "timer", "timer": "t1"}` when it starts |
+| `timer_skipped` | as `timer_fired` | a timer comes due while its last firing is still queued or running: this one is dropped. An `Every` that missed several periods comes due once, and `next_ms` is the first period after the input's time |
+| `timer_cancelled` | `timer`, `name`, `line`, `file` (where it was set) | `Cancel` of a timer still to come due, or whose firing is queued but not begun (that firing is dropped); a timer run out or cancelled before writes nothing |
+| `sleeping` | `frame`, `until_ms` | `Sleep` begins; the thread waits on the clock, with no turn of its agent's |
+| `woke` | `frame` | the first input at or after `until_ms` finds the thread between its agent's turns, and the sleep ends |
+| `run_stopped` | | `stop`: the run runs nothing more, and its pending timers are cancelled |
 | `prompt_set` | `prompt`, `by` (`first_prompt`, `debugger`, `none`) | the run takes the session's first prompt as its own, the debugger gives it one before it begins, or it begins with none and its prompt is empty; a prompt given at launch is the `start` input's |
 
 ## Replaying
@@ -87,6 +97,8 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 2. Each later input is applied in order, with its own `at_ms` as the time, and with every `Sh` given, in order, the result an `sh` event of the log recorded, so no command runs again. A replay has no window host, so its window queries raise as a run's do today; `windows_found` results are not yet fed back.
 3. Every event the replay writes is compared with the one the log holds; the first that differs is an error (`Diverged`), as is a command the log has no result for. A log only replays against the program it ran (the snapshot names its `source.hash`, and a changed program writes different events).
 
+Time in a run is the time its inputs arrived: a timer comes due, and a sleep ends, at the first input whose `at_ms` is at or past its time, and every event that input causes carries that `at_ms`. A replay feeds each input with the `at_ms` the log recorded, so timers fire, are skipped and wake sleeps exactly as they did, whatever the clock says now; a fork goes on from its point at the time it is made.
+
 `Replay::resume` does the same from a snapshot, feeding only the events past the snapshot's `seq`. `runa-rt replay --run R` rebuilds a run from its log alone and says whether it matches its snapshot. `Replay::rebuild_to(Some(n))` stops just after event `n`; the context at a point ([data-flow.md](data-flow.md)) is read that way.
 
 ## Writing
@@ -96,5 +108,7 @@ An input is applied under the run's lock (`runs/<run>/lock`, an exclusive `flock
 ## Versioning
 
 The log has no header: its version is that of the `start` input's reader. Within a version, kinds and fields are only ever added; a kind is never renamed or given another meaning. A change an old reader would misread is a new version of this page.
+
+Timers added the inputs `tick`, `hold` and `stop`, the effects `timer_set`, `timer_fired`, `timer_skipped`, `timer_cancelled`, `sleeping`, `woke` and `run_stopped`, `told`'s `what: sleep` and the caller `timer`, within version 2.
 
 Version 2 came with runa-bin 5, which replaces runa-bin 1 to 4 outright. Its values are typed constants where version 1 had `text`, `list`, `answer`, `command` and `job` values; `frame_ending`'s `how` lost `errored`; `loop_started` carries `value` in place of `items`; failures travel as `raised`, `caught`, `defer_failed` and the `failure` fields, and `runtime_error` is left to faults of the runtime. No reader reads both: a version 1 log belongs to a runa-bin this runtime no longer reads, so it is neither resumed nor replayed.

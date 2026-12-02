@@ -178,6 +178,48 @@ impl<'a> EventMapper<'a> {
                     log_seq,
                 },
             )],
+            EventBody::TimerSet {
+                timer,
+                name,
+                every_ms,
+                due_ms,
+                ..
+            } => {
+                let how = match every_ms {
+                    Some(every_ms) => format!("every {}", Machine::span_text(*every_ms)),
+                    None => "once".to_string(),
+                };
+                self.output(
+                    event,
+                    EventMapper::CATEGORY_CONSOLE,
+                    &format!(
+                        "timer {timer} set: runs {name} {how}, first at {} UTC",
+                        Machine::clock_text(*due_ms)
+                    ),
+                )
+            }
+            EventBody::TimerFired { timer, name, .. } => self.output(
+                event,
+                EventMapper::CATEGORY_CONSOLE,
+                &format!("timer {timer} came due: {name} runs"),
+            ),
+            EventBody::TimerSkipped { timer, name, .. } => self.output(
+                event,
+                EventMapper::CATEGORY_CONSOLE,
+                &format!("timer {timer} came due while {name} still ran, and was skipped"),
+            ),
+            EventBody::TimerCancelled { timer, name, .. } => self.output(
+                event,
+                EventMapper::CATEGORY_CONSOLE,
+                &format!("timer {timer} of {name} cancelled"),
+            ),
+            EventBody::Sleeping { until_ms, .. } => self.output(
+                event,
+                EventMapper::CATEGORY_CONSOLE,
+                &format!("sleeping until {} UTC", Machine::clock_text(*until_ms)),
+            ),
+            EventBody::Woke { .. } => self.output(event, EventMapper::CATEGORY_CONSOLE, "woke"),
+            EventBody::RunStopped => vec![EventMapper::terminated("stopped", log_seq)],
             EventBody::JobAttached { job, .. } => self.thread_event(job, "started", log_seq),
             EventBody::JobDone { job, .. } => self.thread_event(job, "exited", log_seq),
             _ => Vec::new(),

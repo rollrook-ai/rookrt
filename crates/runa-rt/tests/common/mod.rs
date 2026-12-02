@@ -118,6 +118,7 @@ impl Rt {
             .env_remove("RUNA_RT_PROMPT")
             .env_remove("RUNA_RT_STATE_DIR")
             .env_remove("RUNA_RT_SESSION")
+            .env_remove("RUNA_RT_HOOK_WAIT")
             .env_remove("ROOK_AGENT_ID")
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")

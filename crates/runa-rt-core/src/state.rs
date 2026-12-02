@@ -44,6 +44,12 @@ pub struct RunState {
     pub map_jobs: BTreeMap<String, Job>,
     /// How many jobs the run has started, for the next job's id.
     pub job_count: usize,
+    /// The timers `After` and `Every` set, by id.
+    #[serde(rename = "timers", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub map_timers: BTreeMap<String, Timer>,
+    /// How many timers the run has set, for the next timer's id.
+    #[serde(default)]
+    pub timer_count: usize,
     /// How many frames the run has pushed, for the next frame's id.
     pub frame_count: u64,
     /// Whether the agent has been told the program's rules this session.
@@ -99,10 +105,19 @@ pub enum RunStatus {
     Running,
     /// Waiting on the agent: a step to do, a question to answer, or jobs to wait for.
     Waiting,
+    /// Waiting on the clock, with nothing for the agent until then: a task of the session's agent
+    /// sleeps, or the program has nothing left to run but a timer that has not come due.
+    Sleeping {
+        /// When the first of them comes due, in milliseconds since the Unix epoch.
+        until_ms: u64,
+    },
     /// Stopped by the debugger, or by a fork at its point.
     Paused,
     /// Nothing left to run until a handler is set off again.
     Done,
+    /// Stopped from outside (`runa-rt run stop`): it takes inputs but runs nothing, and its timers
+    /// fire no more.
+    Stopped,
     /// Given up: the run went past its step budget or its state stopped holding together.
     Failed {
         /// Why.
@@ -130,6 +145,9 @@ pub struct Thread {
     /// The handlers due to run in this thread, in order.
     #[serde(rename = "queue")]
     pub list_queue: Vec<QueuedHandler>,
+    /// The timers come due whose tasks are to run in this thread, the session's agent's, in order.
+    #[serde(rename = "timers_due", default, skip_serializing_if = "Vec::is_empty")]
+    pub list_timers_due: Vec<String>,
     /// Warnings not yet shown to the user.
     #[serde(rename = "warnings")]
     pub list_warnings: Vec<String>,
@@ -173,6 +191,9 @@ pub struct Frame {
     pub list_jobs: Vec<String>,
     /// How it is ending, once it is.
     pub ending: Option<Ending>,
+    /// While it sleeps at a `sleep`, when it wakes, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_until_ms: Option<u64>,
     /// What set a handler off; empty for a task.
     pub subject: String,
     /// What pushed it, and so what its end hands back to.
@@ -199,6 +220,11 @@ pub enum Caller {
     Job {
         /// The job.
         job: String,
+    },
+    /// A timer come due: the frame runs its task, as a handler runs.
+    Timer {
+        /// The timer.
+        timer: String,
     },
 }
 
@@ -304,6 +330,17 @@ pub enum Pending {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rejected: Option<String>,
     },
+    /// The agent holds its turn while the thread waits on the clock: a sleep, or a timer, further
+    /// off than a hook waits.
+    Sleep {
+        /// When the wait is over, in milliseconds since the Unix epoch.
+        until_ms: u64,
+        /// The line of the sleep, or of the `After` or `Every` that set the timer.
+        line: usize,
+        /// The file of the line, as the runa-bin's `sources` name it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
     /// Jobs to be done before the thread goes on.
     Wait {
         /// The jobs not yet done.
@@ -381,6 +418,47 @@ pub struct Job {
     /// The failure it ended with, which reading its result raises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+}
+
+/// A timer `After` or `Every` set: the task it runs, with copies of its arguments, and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Timer {
+    /// Its id: `t` and a number.
+    pub id: String,
+    /// The task it runs.
+    pub function: FunctionId,
+    /// The task's name.
+    pub name: String,
+    /// The arguments, copied as the timer was set.
+    #[serde(rename = "args")]
+    pub list_args: Vec<Constant>,
+    /// For `Every`, the interval, in milliseconds; `None` for `After`, which runs once.
+    pub every_ms: Option<u64>,
+    /// When it next comes due, in milliseconds since the Unix epoch.
+    pub due_ms: u64,
+    /// Where it stands.
+    pub status: TimerStatus,
+    /// How many times its task has been started.
+    pub firings: u64,
+    /// Whether a firing of it is queued or running, so the next one due is skipped.
+    pub is_firing: bool,
+    /// The line of the `After` or `Every` that set it.
+    pub line: usize,
+    /// The file of the line, as the runa-bin's `sources` name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+/// Where a timer stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerStatus {
+    /// It comes due at `due_ms`.
+    Pending,
+    /// An `After` that has come due: it runs no more.
+    Done,
+    /// Cancelled: it runs no more.
+    Cancelled,
 }
 
 /// Where a job stands.
@@ -481,6 +559,8 @@ impl RunState {
             list_threads: vec![Thread::new(0, None)],
             map_jobs: BTreeMap::new(),
             job_count: 0,
+            map_timers: BTreeMap::new(),
+            timer_count: 0,
             frame_count: 0,
             is_ruled: false,
             is_idle_fired: false,
@@ -504,6 +584,7 @@ impl Thread {
             reminders: 0,
             list_notices: Vec::new(),
             list_queue: Vec::new(),
+            list_timers_due: Vec::new(),
             list_warnings: Vec::new(),
         }
     }

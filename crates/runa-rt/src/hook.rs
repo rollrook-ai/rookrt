@@ -1,9 +1,12 @@
 use crate::app::{App, CliError};
 use crate::cli::Harness;
 use crate::tokens::TokenMeter;
-use runa_rt_core::{AgentAsk, AgentHarness, AgentRecord, Input, Reply, RunState, SubagentTurn};
+use runa_rt_core::{
+    AgentAsk, AgentHarness, AgentRecord, Input, OpenRun, Reply, RunState, SubagentTurn,
+};
 use serde_json::{Value as Json, json};
 use std::io::Read;
+use std::time::{Duration, Instant};
 
 /// One hook firing: the harness, its event and its payload, mapped onto the run its session drives.
 pub struct Hook {
@@ -23,6 +26,11 @@ impl Hook {
     pub const HOOK_STOP: &'static str = "Stop";
     /// The event a subagent ends a turn with.
     pub const HOOK_SUBAGENT_STOP: &'static str = "SubagentStop";
+    /// How long a hook waits on the clock in all, in seconds, before it hands the agent the wait to
+    /// hold instead: under the minute a harness gives a hook at the least.
+    pub const HOOK_WAIT_SECONDS: u64 = 50;
+    /// The environment variable that sets how long a hook waits on the clock, in seconds.
+    pub const HOOK_WAIT_ENV: &'static str = "RUNA_RT_HOOK_WAIT";
     /// How much of a subagent's transcript is read for the job its prompt names.
     pub const HOOK_TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
 
@@ -84,7 +92,83 @@ impl Hook {
         }
         let reply = app.apply(&mut run.machine, input)?;
         run.commit()?;
+        let reply = self.wait_on_clock(app, &run_id, run, reply)?;
         Ok(self.output(&reply))
+    }
+
+    /// As an agent ends a turn with nothing for it while its thread waits on the clock, wait in the
+    /// hook for the time to come, and go on then, so a short sleep or timer costs the agent no turn.
+    /// A time further off than the hook may wait ([`Hook::wait_budget`]) is handed to the agent to
+    /// hold its turn for instead. The run's lock is let go while the hook waits, and the wait ends
+    /// early when the run is stopped or its session drives another.
+    ///
+    /// # Errors
+    ///
+    /// A [`CliError`] when the run cannot be opened or kept again.
+    fn wait_on_clock(
+        &self,
+        app: &App,
+        run_id: &str,
+        run: OpenRun,
+        reply: Reply,
+    ) -> Result<Reply, CliError> {
+        if !matches!(
+            self.event.as_str(),
+            Hook::HOOK_STOP | Hook::HOOK_SUBAGENT_STOP
+        ) {
+            return Ok(reply);
+        }
+        let started = Instant::now();
+        let budget = Hook::wait_budget();
+        let mut run = run;
+        let mut reply = reply;
+        let mut list_warnings = std::mem::take(&mut reply.list_warnings);
+        while reply.text.is_none() {
+            let Some(due_ms) = run.machine.due_at(reply.thread) else {
+                break;
+            };
+            let wait = Duration::from_millis(due_ms.saturating_sub(App::now_ms()));
+            if started.elapsed() + wait > budget {
+                let held = app.apply(
+                    &mut run.machine,
+                    Input::Hold {
+                        job: reply.job.clone(),
+                    },
+                )?;
+                run.commit()?;
+                list_warnings.extend(held.list_warnings);
+                reply.text = held.text;
+                break;
+            }
+            let session_id = run.machine.state().session_id.clone();
+            drop(run);
+            if !app.wait_for_clock(run_id, session_id.as_deref(), due_ms) {
+                reply.list_warnings = list_warnings;
+                return Ok(reply);
+            }
+            run = app.store().open(run_id)?;
+            let ticked = app.apply(
+                &mut run.machine,
+                Input::Tick {
+                    job: reply.job.clone(),
+                },
+            )?;
+            run.commit()?;
+            list_warnings.extend(ticked.list_warnings);
+            reply.text = ticked.text;
+        }
+        reply.list_warnings = list_warnings;
+        Ok(reply)
+    }
+
+    /// How long a hook may wait on the clock in all: `RUNA_RT_HOOK_WAIT` seconds, else
+    /// [`Hook::HOOK_WAIT_SECONDS`].
+    fn wait_budget() -> Duration {
+        let seconds = std::env::var(Hook::HOOK_WAIT_ENV)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(Hook::HOOK_WAIT_SECONDS);
+        Duration::from_secs(seconds)
     }
 
     fn input(&self, state: &RunState, tokens: Option<u64>) -> Option<Input> {
