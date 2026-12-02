@@ -619,42 +619,248 @@ fn a_copy_of_the_agent_is_asked_apart_from_the_run_and_the_agent() {
     assert_eq!(rt.kinds(&run), list_kinds);
 }
 
-#[test]
-fn a_copy_of_a_codex_agent_is_not_asked() {
-    let mut rt = Rt::new("dap-ask-codex");
-    let notes = fake_claude(&mut rt);
-    rt.start(RELEASE, "s31", &[]);
-    rt.hook(
-        "codex",
-        "s31",
-        json!({"hook_event_name": "SessionStart", "transcript_path": rt.path("rollout.jsonl").to_string_lossy()}),
-    );
-    let refused = request(&rt, "s31", "agentAsk", json!({"question": "why?"}));
-    assert_eq!(refused["response"]["success"], false);
-    assert_eq!(
-        refused["response"]["message"],
-        "asking a copy of a Codex agent is not supported yet; tell the agent instead"
-    );
-    assert!(!notes.join("count").exists());
+const FAKE_CODEX: &str = r#"#!/bin/sh
+n=$(($(cat "$FAKE_CLAUDE_DIR/count" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$FAKE_CLAUDE_DIR/count"
+for argument in "$@"; do printf '%s\n' "$argument"; done > "$FAKE_CLAUDE_DIR/args-$n"
+env > "$FAKE_CLAUDE_DIR/env-$n"
+if [ -n "${FAKE_CLAUDE_FAIL:-}" ]; then
+  printf '{"type":"thread.started","thread_id":"copy-%s"}\n' "$n"
+  printf '{"type":"turn.failed","error":{"message":"boom: no such session"}}\n'
+  exit 1
+fi
+printf '{"type":"thread.started","thread_id":"copy-%s"}\n' "$n"
+printf '{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Codex is ignoring 3 unrecognized configuration settings."}}\n'
+printf '{"type":"turn.started"}\n'
+printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Looking."}}\n'
+printf '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"I was never told the version."}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":3}}\n'
+"#;
+
+const FAKE_AGY: &str = r#"#!/bin/sh
+n=$(($(cat "$FAKE_CLAUDE_DIR/count" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$FAKE_CLAUDE_DIR/count"
+for argument in "$@"; do printf '%s\n' "$argument"; done > "$FAKE_CLAUDE_DIR/args-$n"
+env > "$FAKE_CLAUDE_DIR/env-$n"
+printf '{"conversation_id":"%s","status":"SUCCESS","response":"I was never told the version.\\n","num_turns":1}\n' "$2"
+"#;
+
+/// A fake harness on PATH under a name, noting its argv and environment as `fake_claude`'s does.
+fn fake_harness(rt: &mut Rt, name: &str, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let notes = fake_claude(rt);
+    let program = rt.path("fake-bin").join(name);
+    write(&program, script);
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    notes
 }
 
 #[test]
-fn a_copy_of_an_agy_agent_is_not_asked() {
-    let mut rt = Rt::new("dap-ask-agy");
-    let notes = fake_claude(&mut rt);
-    rt.start(RELEASE, "s32", &[]);
+fn a_copy_of_a_codex_agent_is_its_session_forked_read_only_then_resumed() {
+    let mut rt = Rt::new("dap-ask-codex");
+    let codex_home = rt.path("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    rt.list_env.push((
+        "CODEX_HOME".to_string(),
+        codex_home.to_string_lossy().into_owned(),
+    ));
+    let notes = fake_harness(&mut rt, "codex", FAKE_CODEX);
+    rt.start(RELEASE, "s31", &[]);
+    let session = "01a23549-d41c-7f42-934d-b895cfcb4c9a";
+    let rollout = rt.path(&format!("rollout-2026-12-02T13-46-05-{session}.jsonl"));
     rt.hook(
-        "agy",
-        "s32",
-        json!({"hook_event_name": "SessionStart", "transcriptPath": rt.path("transcript_full.jsonl").to_string_lossy()}),
+        "codex",
+        "s31",
+        json!({"hook_event_name": "SessionStart", "transcript_path": rollout.to_string_lossy()}),
     );
-    let refused = request(&rt, "s32", "agentAsk", json!({"question": "why?"}));
-    assert_eq!(refused["response"]["success"], false);
+    rt.list_env
+        .push(("TMUX_PANE".to_string(), "%3".to_string()));
+    let first = request(&rt, "s31", "agentAsk", json!({"question": "-why?"}));
+    assert_eq!(first["response"]["success"], true, "{first}");
     assert_eq!(
-        refused["response"]["message"],
-        "asking a copy of an Antigravity agent is not supported yet; tell the agent instead"
+        first["response"]["body"],
+        json!({"answer": "I was never told the version.", "fork": "copy-1", "harness": "codex"})
     );
-    assert!(!notes.join("count").exists());
+    let list_args = noted(&notes, "args-1");
+    assert_eq!(list_args[..4], ["exec", "fork", session, "--json"]);
+    for (flag, value) in [
+        ("-c", "sandbox_mode=\"read-only\""),
+        ("-c", "approval_policy=\"never\""),
+        ("--disable", "hooks"),
+    ] {
+        assert!(
+            list_args
+                .windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == value),
+            "{flag} {value} missing from {list_args:?}"
+        );
+    }
+    let at = list_args
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap();
+    let prompt = list_args[at + 1..].join("\n");
+    assert!(prompt.starts_with("The author of the cookbook"), "{prompt}");
+    assert!(prompt.ends_with("The author asks:\n\n-why?"), "{prompt}");
+    let list_env = noted(&notes, "env-1");
+    assert!(list_env.contains(&"ROOK_AGENT_COPY=1".to_string()));
+    assert!(list_env.contains(&format!("CODEX_HOME={}", codex_home.to_string_lossy())));
+    assert!(!list_env.iter().any(|line| line.starts_with("TMUX_PANE=")));
+    let follow_up = request(
+        &rt,
+        "s31",
+        "agentAsk",
+        json!({"question": "and the tag?", "fork": "copy-1"}),
+    );
+    assert_eq!(follow_up["response"]["body"]["fork"], "copy-2");
+    let list_args = noted(&notes, "args-2");
+    assert_eq!(list_args[..3], ["exec", "resume", "copy-1"]);
+    assert_eq!(list_args[list_args.len() - 2..], ["--", "and the tag?"]);
+    rt.list_env
+        .push(("FAKE_CLAUDE_FAIL".to_string(), "1".to_string()));
+    let failed = request(&rt, "s31", "agentAsk", json!({"question": "again?"}));
+    assert_eq!(failed["response"]["success"], false);
+    let message = failed["response"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("codex failed: boom: no such session"),
+        "{message}"
+    );
+}
+
+/// Run `sqlite3` on a database, as the test sets it up.
+fn sqlite(database: &std::path::Path, sql: &str) -> String {
+    let output = Command::new("sqlite3")
+        .arg(database)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn a_copy_of_an_agy_agent_is_a_copy_of_its_conversation_under_new_ids() {
+    if Command::new("sqlite3").arg("-version").output().is_err() {
+        eprintln!("sqlite3 is not installed; the copy of an Antigravity conversation is not tried");
+        return;
+    }
+    let mut rt = Rt::new("dap-ask-agy");
+    let home = rt.path("home");
+    let data = home.join(".gemini/antigravity-cli");
+    let conversations = data.join("conversations");
+    std::fs::create_dir_all(&conversations).unwrap();
+    rt.list_env
+        .push(("HOME".to_string(), home.to_string_lossy().into_owned()));
+    let notes = fake_harness(&mut rt, "agy", FAKE_AGY);
+    let conversation = "4200d2ce-d3ad-4c46-ace6-d34d32af2ba9";
+    let trajectory = "a2d6a3ad-fee7-46e1-9f1e-b400a863be6e";
+    let original = conversations.join(format!("{conversation}.db"));
+    sqlite(
+        &original,
+        &format!(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text, PRIMARY KEY (trajectory_id));
+             CREATE TABLE trajectory_metadata_blob (id text DEFAULT 'main', data blob, PRIMARY KEY (id));
+             CREATE TABLE steps (idx integer, step_payload blob, PRIMARY KEY (idx));
+             INSERT INTO trajectory_meta VALUES ('{trajectory}', '{conversation}');
+             INSERT INTO trajectory_metadata_blob VALUES ('main', CAST(X'0a24' || CAST('{conversation}' AS BLOB) || X'1224' || CAST('{trajectory}' AS BLOB) AS BLOB));
+             INSERT INTO steps VALUES (0, CAST('the user asked in {conversation}' AS BLOB));"
+        ),
+    );
+    let before = std::fs::read(&original).unwrap();
+    let transcript = data
+        .join("brain")
+        .join(conversation)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    rt.start(RELEASE, conversation, &[]);
+    rt.run(
+        &["hook", "agy", "SessionStart"],
+        &json!({"conversationId": conversation, "hookEventName": "SessionStart",
+                "transcriptPath": transcript.to_string_lossy(), "cwd": rt.project.path.to_string_lossy()})
+        .to_string(),
+    );
+    let first = request(&rt, conversation, "agentAsk", json!({"question": "-why?"}));
+    assert_eq!(first["response"]["success"], true, "{first}");
+    let copy = first["response"]["body"]["fork"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(copy, conversation);
+    assert_eq!(copy.len(), conversation.len());
+    assert_eq!(
+        first["response"]["body"],
+        json!({"answer": "I was never told the version.", "fork": copy, "harness": "agy"})
+    );
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+    let copied = conversations.join(format!("{copy}.db"));
+    assert_eq!(sqlite(&copied, "PRAGMA integrity_check"), "ok");
+    let meta = sqlite(
+        &copied,
+        "SELECT trajectory_id || ' ' || cascade_id FROM trajectory_meta",
+    );
+    let (new_trajectory, cascade) = meta.split_once(' ').unwrap();
+    assert_eq!(cascade, copy);
+    assert_ne!(new_trajectory, trajectory);
+    assert_eq!(
+        sqlite(
+            &copied,
+            &format!(
+                "SELECT instr(data, CAST('{conversation}' AS BLOB)) FROM trajectory_metadata_blob"
+            )
+        ),
+        "0"
+    );
+    assert_eq!(
+        sqlite(&copied, "SELECT CAST(step_payload AS TEXT) FROM steps"),
+        format!("the user asked in {copy}")
+    );
+    let list_args = noted(&notes, "args-1");
+    assert_eq!(list_args[..2], ["--conversation".to_string(), copy.clone()]);
+    let settings = &list_args[list_args
+        .iter()
+        .position(|argument| argument == "--settings")
+        .unwrap()
+        + 1];
+    assert!(
+        settings.contains("\"toolPermission\":\"request-review\""),
+        "{settings}"
+    );
+    let print = list_args
+        .iter()
+        .find(|argument| argument.starts_with("--print="))
+        .unwrap();
+    assert!(
+        print.starts_with("--print=The author of the cookbook"),
+        "{print}"
+    );
+    assert!(noted(&notes, "env-1").contains(&"ROOK_AGENT_COPY=1".to_string()));
+    let follow_up = request(
+        &rt,
+        conversation,
+        "agentAsk",
+        json!({"question": "and the tag?", "fork": copy}),
+    );
+    assert_eq!(follow_up["response"]["body"]["fork"], json!(copy));
+    let list_args = noted(&notes, "args-2");
+    assert_eq!(list_args[..2], ["--conversation".to_string(), copy.clone()]);
+    assert_eq!(list_args.last().unwrap(), "--print=and the tag?");
+    let list_copies: Vec<String> = std::fs::read_dir(&conversations)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".db"))
+        .collect();
+    assert_eq!(list_copies.len(), 2, "{list_copies:?}");
+    let missing = request(
+        &rt,
+        conversation,
+        "agentAsk",
+        json!({"question": "why?", "job": "j1"}),
+    );
+    assert_eq!(missing["response"]["success"], false);
 }
 
 #[test]
