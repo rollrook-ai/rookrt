@@ -539,9 +539,55 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.process(accepts_prompts=True)
         [(opened_in, command)] = self.typer.list_opened
         self.assertEqual(opened_in, directory)
-        install, _, start = command.partition("; ")
+        install, _, start = command.partition(" && ")
         self.assertIn("rook-cookbook install review --launch l-1 --agent claude --project .", install)
         self.assertEqual(start, "ROOK_LAUNCH=l-1 claude")
+
+    def spawn_installing(self, delivery_id: str) -> Path:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery(
+            delivery_id,
+            "",
+            kind="spawn",
+            options={"cwd": directory, "harness": "claude", "launch": "l-1", "cookbook": "review"},
+        ))
+        self.desk.process(accepts_prompts=True)
+        result = rook_link.DeliveryDesk.install_result_path(delivery_id)
+        self.assertIn(f"--result {result}", self.typer.list_opened[-1][1])
+        return result
+
+    def test_a_launch_is_held_open_until_its_cookbook_installs_then_delivered(self) -> None:
+        result = self.spawn_installing("d-1")
+        self.desk.process(accepts_prompts=True)
+        outcome = self.outcome("d-1")
+        self.assertEqual(outcome["status"], "waiting")
+        self.assertIn("installing cookbook review in pane %9 before claude starts", outcome["reason"])
+        result.write_text(json.dumps({"status": "installed", "reason": "loaded cookbook review: 2 skill(s) into /src"}))
+        self.desk.process(accepts_prompts=True)
+        outcome = self.outcome("d-1")
+        self.assertEqual(outcome["status"], "delivered")
+        self.assertIn("having loaded cookbook review: 2 skill(s)", outcome["reason"])
+        self.assertFalse(result.exists())
+        self.assertEqual(len(self.typer.list_opened), 1)
+
+    def test_a_launch_whose_cookbook_cannot_install_fails_with_the_installs_reason(self) -> None:
+        result = self.spawn_installing("d-1")
+        reason = "could not install cookbook review: needs GitHub access to mars-compute-ai/MarsRover: no credentials on this machine"
+        result.write_text(json.dumps({"status": "failed", "reason": reason}))
+        self.desk.process(accepts_prompts=True)
+        outcome = self.outcome("d-1")
+        self.assertEqual(outcome["status"], "failed")
+        self.assertTrue(outcome["reason"].startswith(reason), outcome["reason"])
+        self.assertIn("claude was not started in", outcome["reason"])
+
+    def test_a_launch_whose_install_never_ends_fails_in_time(self) -> None:
+        self.spawn_installing("d-1")
+        with mock.patch.object(rook_link.DeliveryDesk, "DESK_INSTALL_TIMEOUT_SECONDS", 0):
+            self.desk.process(accepts_prompts=True)
+        outcome = self.outcome("d-1")
+        self.assertEqual(outcome["status"], "failed")
+        self.assertIn("did not install within 0 minutes", outcome["reason"])
 
     def test_a_session_under_the_debugger_runs_straight_on_only_when_asked(self) -> None:
         directory = tempfile.mkdtemp()
@@ -580,7 +626,7 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-3", "hello", kind="spawn", options={"cwd": directory, "harness": "claude"}))
         self.desk.accept(self.delivery("d-4", "", kind="spawn", options=map_options))
         self.desk.process(accepts_prompts=True)
-        list_words = [shlex.split(command.partition("; ")[2] or command) for _, command in self.typer.list_opened]
+        list_words = [shlex.split(command.partition(" && ")[2] or command) for _, command in self.typer.list_opened]
         self.assertEqual(list_words[0][0], "RUNA_RT_PROMPT=fix issue 42")
         self.assertEqual(list_words[0][-2:], ["--", "fix issue 42"])
         self.assertEqual(list_words[1][0], "RUNA_RT_PROMPT=it's the run's")

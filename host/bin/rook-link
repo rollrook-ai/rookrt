@@ -1101,6 +1101,10 @@ class DeliveryDesk:
     DESK_FIRST_PROMPT_FLAGS = {"agy": "-i"}
     """How much of a failed cookbook load's error the server is told."""
     DESK_ERROR_TAIL_CHARS = 300
+    """How long a cookbook may take to install, into a running agent's project or before a new session's agent
+    starts, before it is given up; rook-cookbook gives up on its own well before."""
+    DESK_INSTALL_TIMEOUT_SECONDS = 900
+    DESK_INSTALLED = "installed"
     """How long whether a session has rook's hooks is taken as known before its pane is looked at again."""
     DESK_HOOKS_CHECK_SECONDS = 30.0
     """How long after one text typed into a session without rook's hooks the next is typed."""
@@ -1423,10 +1427,17 @@ class DeliveryDesk:
                     env=map_environment,
                 )
                 map_record["reason"] = f"loading cookbook {cookbook_id}"
+                map_record["load_started_at"] = time.time()
                 map_record["is_reported"] = False
                 self._save(map_record)
                 return False
             if process.poll() is None:
+                if time.time() - float(map_record.get("load_started_at") or time.time()) < self.DESK_INSTALL_TIMEOUT_SECONDS:
+                    return False
+                process.kill()
+                process.wait()
+                del self._map_loads[delivery_id]
+                self._finish(map_record, "failed", f"could not load cookbook {cookbook_id}: it did not install within {self.DESK_INSTALL_TIMEOUT_SECONDS // 60} minutes")
                 return False
             del self._map_loads[delivery_id]
             _, error = process.communicate()
@@ -1586,6 +1597,9 @@ class DeliveryDesk:
         self._finish(map_record, "delivered", f"started again in {agent_pane.cwd}, pane {pane}")
 
     def _spawn(self, map_record: dict[str, object]) -> None:
+        if map_record.get("install_result"):
+            self._await_install(map_record)
+            return
         map_delivery = map_record["delivery"]
         map_options = map_delivery.get("options") or {}
         cwd = str(map_options.get("cwd") or "")
@@ -1630,8 +1644,12 @@ class DeliveryDesk:
             command = f"{self.DESK_PROMPT_ENV}={shlex.quote(run_prompt)} {command}"
         if folder_assignment:
             command = f"{folder_assignment} {command}"
+        install_result = None
         if launch_id and (map_options.get("cookbook") or map_options.get("skills")):
-            command = f"{self._install_command(launch_id, harness, map_options)}; {command}"
+            install_result = self.install_result_path(str(map_delivery["id"]))
+            install_result.parent.mkdir(parents=True, exist_ok=True)
+            install_result.unlink(missing_ok=True)
+            command = f"{self._install_command(launch_id, harness, map_options, install_result)} && {command}"
         FolderTrust.grant(harness, cwd, rook_client.CodeAgentAccounts.own_or_folder(harness, account))
         if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE:
             claude_home = Path(map_folder.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())
@@ -1642,7 +1660,43 @@ class DeliveryDesk:
             self._finish(map_record, "failed", err.message)
             return
         where = f"{cwd}, created for it" if is_created else cwd
-        self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
+        if install_result is None:
+            self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
+            return
+        install_id = str(map_options.get("cookbook") or launch_id)
+        map_record["install_result"] = str(install_result)
+        map_record["install_started_at"] = time.time()
+        map_record["window"] = f"{where}, pane {pane}"
+        map_record["harness"] = harness
+        map_record["reason"] = f"installing cookbook {install_id} in pane {pane} before {harness} starts"
+        map_record["is_reported"] = False
+        self._save(map_record)
+
+    def _await_install(self, map_record: dict[str, object]) -> None:
+        """Finish a spawn once the cookbook it installs first has: delivered as its agent starts, or failed
+        with the reason the install gave, its agent never started."""
+        result_path = Path(str(map_record["install_result"]))
+        window = str(map_record.get("window") or "")
+        harness = str(map_record.get("harness") or "its agent")
+        try:
+            map_result = json.loads(result_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if time.time() - float(map_record.get("install_started_at") or 0) < self.DESK_INSTALL_TIMEOUT_SECONDS:
+                return
+            map_result = {"status": "failed", "reason": f"the cookbook did not install within {self.DESK_INSTALL_TIMEOUT_SECONDS // 60} minutes"}
+        except (OSError, ValueError) as err:
+            map_result = {"status": "failed", "reason": f"cannot read how the cookbook's install went: {err}"}
+        result_path.unlink(missing_ok=True)
+        reason = str(map_result.get("reason") or "") if isinstance(map_result, dict) else ""
+        if isinstance(map_result, dict) and map_result.get("status") == self.DESK_INSTALLED:
+            self._finish(map_record, "delivered", f"started {harness} in {window}" + (f", having {reason}" if reason else ""))
+            return
+        self._finish(map_record, "failed", f"{reason or 'the cookbook did not install'}; {harness} was not started in {window}")
+
+    @staticmethod
+    def install_result_path(delivery_id: str) -> Path:
+        """Where the install a spawn runs first says how it went, for rook-link to report."""
+        return rook_client.RookPaths.state_dir() / "installs" / f"{rook_client.RookPaths.key_of(delivery_id)}.json"
 
     @classmethod
     def first_prompt_flag(cls, harness: str) -> str:
@@ -1665,9 +1719,9 @@ class DeliveryDesk:
         return text if map_options.get("cookbook") else ""
 
     @classmethod
-    def _install_command(cls, launch_id: str, harness: str, map_options: dict[str, object]) -> str:
+    def _install_command(cls, launch_id: str, harness: str, map_options: dict[str, object], result: Path) -> str:
         """The shell command that installs a launch's cookbook and skills into the directory its session
-        starts in, bound to the session's pane, before the session starts."""
+        starts in, bound to the session's pane, before the session starts, writing how it went to a file."""
         install_id = str(map_options.get("cookbook") or launch_id)
         return " ".join([
             shlex.quote(str(Path.home() / cls.DESK_COOKBOOK_TOOL)),
@@ -1680,6 +1734,8 @@ class DeliveryDesk:
             "--project",
             ".",
             '--pane "$TMUX_PANE"',
+            "--result",
+            shlex.quote(str(result)),
             "--quiet",
         ])
 
