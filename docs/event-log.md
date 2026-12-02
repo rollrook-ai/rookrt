@@ -37,9 +37,10 @@ Values are runa-bin's constants, tagged by `type` ([runa-bin's constants](https:
 | `answer` | `job`, `answer`: `value`, `why`, `by` (`agent`, `debugger`, `fork`). `value` is `true` or `false` for a yes-or-no question, an array of strings for a list, a string for text or a choice (checked against the choice's options as the turn ends), or `{"windows": [...]}` for a window or windows question, each pick `{"index": n}` (its number in the list asked among, from 1) or `{"app": "…", "title": "…"}`, and `{"windows": []}` for none | `runa-rt answer` |
 | `debug` | `command`, tagged by `command`: `break` (`target`; a line's is `{"type": "line", "line", "file"}`, `file` the entry's when left out), `delete` (`id`), `clear` (`line`, and `file` when not the entry's), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`: a Python literal as text, `"'2.4.1'"`, `"[1, 2]"`; `job`), `answer` (`value`, as JSON, `why`, `job`), `prompt` (`prompt`) | `runa-rt debug …` |
 | `resume` | | going on from where a fork stopped its run |
-| `tick` | `job` (left out for the session's own agent) | time has passed for a thread waiting on the clock between its agent's turns: a hook that waited out a sleep or a timer ([hooks.md](hooks.md#sleep-and-timers)), or `runa-rt tick` |
+| `tick` | `job` (left out for the session's own agent) | time has passed for a thread waiting on the clock between its agent's turns: a hook that waited out a sleep or a timer ([hooks.md](hooks.md#sleep-and-timers)), the prompt hook rook's wake sets off, or `runa-rt tick`; a wait the agent was handed to hold ends with it once its time has come |
 | `hold` | `job` | a hook hands the agent the wait for the clock to hold, the time being further off than a hook waits |
 | `stop` | | `runa-rt run stop` |
+| `wake_missed` | `due_ms`, `tries` | `runa-rt wake-missed`: rook gave up waking the session's idle agent for a time come due ([hooks.md](hooks.md#waking-an-idle-agent)); written with a `warned` |
 
 An input the run refuses (an answer of the wrong form, a debugger command in use mode, a `set` whose value is not a literal, …) is not written: it changed nothing. An answer to a choice that is none of its options is of the right form: it is written, and the question is asked again as the turn ends.
 
@@ -64,7 +65,7 @@ An input the run refuses (an answer of the wrong form, a debugger command in use
 | `defer_kept` | `frame`, `region`, `values` (each `slot` and `value`, a copy) | `Defer`, or a block `@Defer`, which captures nothing |
 | `defer_run` | `frame`, `region`, `values` | a kept defer starts, its captured slots given back |
 | `defer_failed` | `frame`, `region`, `failure` | a failure escapes a defer region; the frame's next defer runs |
-| `warned` | `text` | `Warn` |
+| `warned` | `text` | `Warn`, or a `wake_missed` input |
 | `printed` | `text` | `print`: the line goes to the log only, never to the agent or the user |
 | `raised` | `failure` | a failure is raised at the instruction: by `raise` or `Fail`, by an expression (a `KeyError`, a `TypeError`, a limit), by a type check of a task's arguments or return value, by an unanswered question, by a window query with no host, by the step budget, or again at a call whose callee ended failed |
 | `caught` | `target` | a try region of the frame catches the failure just raised; the run goes on at `target` |
@@ -110,6 +111,6 @@ An input is applied under the run's lock (`runs/<run>/lock`, an exclusive `flock
 
 The log has no header: its version is that of the `start` input's reader. Within a version, kinds and fields are only ever added; a kind is never renamed or given another meaning. A change an old reader would misread is a new version of this page.
 
-Timers added the inputs `tick`, `hold` and `stop`, the effects `timer_set`, `timer_fired`, `timer_skipped`, `timer_cancelled`, `sleeping`, `woke` and `run_stopped`, `told`'s `what: sleep` and the caller `timer`, within version 2.
+Timers added the inputs `tick`, `hold`, `stop` and `wake_missed`, the effects `timer_set`, `timer_fired`, `timer_skipped`, `timer_cancelled`, `sleeping`, `woke` and `run_stopped`, `told`'s `what: sleep` and the caller `timer`, within version 2.
 
 Version 2 came with runa-bin 5, which replaces runa-bin 1 to 4 outright. Its values are typed constants where version 1 had `text`, `list`, `answer`, `command` and `job` values; `frame_ending`'s `how` lost `errored`; `loop_started` carries `value` in place of `items`; failures travel as `raised`, `caught`, `defer_failed` and the `failure` fields, and `runtime_error` is left to faults of the runtime. No reader reads both: a version 1 log belongs to a runa-bin this runtime no longer reads, so it is neither resumed nor replayed.

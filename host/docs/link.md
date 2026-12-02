@@ -43,6 +43,19 @@ Claude Code's own panels never hold an unattended session up (`ClaudePrompts`). 
 
 Two deliveries never land in one prompt: after typing one, rook-link waits for the agent to change state before typing the next. A message from another agent arrives with the sender's id and title, its team and thread, and the `rook message` line that answers it in that thread, or a note that no answer is wanted; a person's prompt arrives as written. Agents message only teammates; see [teams](teams.md).
 
+## Waking an agent for its cookbook
+
+A cookbook's timers and sleeps run in the session's own agent between its turns, and a hook moves them on only while the agent is in a turn ([runa-rt's hooks](../../docs/hooks.md#sleep-and-timers)). When the agent sits idle at its prompt as a time comes due, rook-link wakes it (`TimerWake`): it types `[rook] a cookbook timer is due` into the agent's pane with Enter, as it types a delivery, and the agent's prompt hook takes that as rook's, moves the run on and hands the agent its next step, or tells it nothing is for it and to end its turn ([waking an idle agent](../../docs/hooks.md#waking-an-idle-agent)).
+
+rook-link keeps each run's next due time from `runa-rt due`, which it asks again whenever a run's event log has grown, and looks every second while linked and every five seconds while not, so long as the rook takes prompts (`rook link prompts on`). A run no longer waiting on the clock, being stopped, failed or done, drops out, and one due at another time starts over. At the time, it wakes the agent only when all of these hold, else it tries again 15, 30, 60 and 120 seconds later:
+
+- the session's pane still runs that session, which still drives the run;
+- the agent is idle at its prompt (its recorded state `idle` or `done`) and runs with rook's hooks, which a session started by hand does not;
+- nothing rook-link typed into it is still waiting to start a turn;
+- its input line holds nothing typed (`PaneTyper.input_text`): the text after the prompt mark (`>`, `❯`, `›`) on the lowest line of the screen that opens with one, leaving out what the harness draws dim or grey, its placeholder and hints, and the cursor drawn inverted. Anything else counts as typed, coloured text included, and a screen showing no input line, as when a panel or an approval is open, is not woken.
+
+A due time is woken for once at most. After the fifth try, or when the due time still stands two minutes after the wake, rook-link gives it up and writes a warning into the run's log (`runa-rt wake-missed`); the run then goes on when the agent's turn next ends. Each wake and each give-up goes to `events.log`. Only the session's own agent is woken; a job's subagent is not.
+
 ## Interrupts, approvals and new sessions
 
 A delivery carries a kind; the table above is a `prompt`'s. `rook link prompts off` turns all of these away too.
