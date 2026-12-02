@@ -490,7 +490,11 @@ fn codexs_skills_are_found_in_agents_skills_from_the_git_root_down() {
         cwd,
         config_dir: config,
     };
-    let list_names: Vec<String> = memory.skills().into_iter().map(|skill| skill.name).collect();
+    let list_names: Vec<String> = memory
+        .skills()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
     assert_eq!(list_names, ["cookbook", "local", "mine"]);
 }
 
