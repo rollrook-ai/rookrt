@@ -185,6 +185,19 @@ class RookHooksTest(RookHomeTest):
         self.assertTrue(settings.is_file())
         self.assertEqual(rook_client.RookHooks.arguments("gemini"), [])
 
+    def test_agy_has_rooks_hooks_while_rooks_plugin_is_installed_and_on(self) -> None:
+        config = self.home / ".gemini" / "config"
+        self.assertEqual(rook_client.RookHooks.arguments("agy"), [])
+        self.assertFalse(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+        plugin = config / "plugins" / "rook" / "hooks.json"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text("{}")
+        self.assertTrue(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+        (config / "config.json").write_text(json.dumps({"plugins": {"rook": {"enabled": False}, "other": {"enabled": True}}}))
+        self.assertFalse(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+        (config / "config.json").write_text(json.dumps({"plugins": {"rook": {"enabled": True}}}))
+        self.assertTrue(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+
     def test_codex_hashes_a_hook_as_codex_does(self) -> None:
         self.assertEqual(
             rook_client.RookHooks.codex_hash("SessionStart", None, {"type": "command", "command": "echo hi"}),

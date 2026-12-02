@@ -198,7 +198,7 @@ class RookConfig:
         empty for the harness's own.
 
         Args:
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
 
         Returns:
             the folder as a delivery names it, or empty
@@ -291,8 +291,11 @@ class RookHooks:
     `--settings`; Codex takes each event's hooks as an override of its configuration (`-c hooks.<event>=`),
     which it trusts once its account's `config.toml` holds each hook's hash under `hooks.state`, as Codex's
     `/hooks` writes it when the user trusts one. A Claude Code or Codex the user starts by hand has none of
-    them."""
+    them. Antigravity takes hooks from no command line: rook installs them as an Antigravity plugin named
+    `rook`, which every `agy` runs, and each of them does nothing outside a session of rook's."""
 
+    """The harnesses rook starts and hears from."""
+    HOOKS_HARNESSES = ("claude", "codex", "agy")
     HOOKS_CLAUDE_FILE = "claude-settings.json"
     HOOKS_CODEX_FILE = "codex-hooks.json"
     HOOKS_TOOL = ".local/bin/rook-hooks"
@@ -308,6 +311,12 @@ class RookHooks:
     HOOKS_CODEX_TIMEOUT_SECONDS = 600
     HOOKS_CODEX_SESSION_END_TIMEOUT_SECONDS = 1
     HOOKS_CODEX_SESSION_END = "SessionEnd"
+    """Where Antigravity keeps its plugins and whether each is turned on, from the home folder."""
+    HOOKS_AGY_CONFIG = ".gemini/config"
+    HOOKS_AGY_PLUGINS = "plugins"
+    HOOKS_AGY_STATE = "config.json"
+    HOOKS_AGY_PLUGIN = "rook"
+    HOOKS_AGY_PLUGIN_HOOKS = "hooks.json"
 
     @classmethod
     def claude_file(cls) -> Path:
@@ -325,13 +334,14 @@ class RookHooks:
         missing.
 
         Args:
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
             map_account_env: the account folder it starts with, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`;
                 none for the one this process names, else the harness's own
 
         Returns:
             the options, to come right after the harness's name, before any subcommand of its own; empty
-            for another harness, or when rook has no hooks for it
+            for Antigravity, whose hooks come from rook's plugin, for another harness, or when rook has no
+            hooks for it
         """
         cls.ensure()
         if harness == "claude":
@@ -347,10 +357,11 @@ class RookHooks:
     def is_hooked(cls, harness: str, list_arguments: list[str]) -> bool:
         """Whether a harness was started with rook's hooks, read from its command line: Claude Code given
         rook's settings file with `--settings`, Codex given hooks with `-c hooks.<event>=`. A harness started
-        by hand has neither, and reports nothing through rook.
+        by hand has neither, and reports nothing through rook. Antigravity has them whenever rook's plugin is
+        installed and turned on, wherever it was started.
 
         Args:
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
             list_arguments: its command line, its program first
 
         Returns:
@@ -369,7 +380,29 @@ class RookHooks:
                 argument == cls.HOOKS_CODEX_FLAG and list_arguments[index + 1].startswith("hooks.")
                 for index, argument in enumerate(list_arguments[:-1])
             )
+        if harness == AgyHook.AGY_HARNESS:
+            return cls.is_agy_plugin_on()
         return True
+
+    @classmethod
+    def is_agy_plugin_on(cls) -> bool:
+        """Whether rook's Antigravity plugin is installed and turned on, as Antigravity's own files say: its
+        hooks in the plugin's folder, and no `"enabled": false` for it in Antigravity's `config.json`, which
+        `agy plugin disable rook` writes.
+
+        Returns:
+            whether every Antigravity session runs rook's hooks
+        """
+        config = Path.home() / cls.HOOKS_AGY_CONFIG
+        if not (config / cls.HOOKS_AGY_PLUGINS / cls.HOOKS_AGY_PLUGIN / cls.HOOKS_AGY_PLUGIN_HOOKS).is_file():
+            return False
+        try:
+            map_state = json.loads((config / cls.HOOKS_AGY_STATE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True
+        map_plugins = map_state.get("plugins") if isinstance(map_state, dict) else None
+        map_plugin = map_plugins.get(cls.HOOKS_AGY_PLUGIN) if isinstance(map_plugins, dict) else None
+        return not (isinstance(map_plugin, dict) and map_plugin.get("enabled") is False)
 
     @classmethod
     def ensure(cls) -> None:
@@ -515,10 +548,10 @@ class RookHooks:
     @classmethod
     def launch(cls, harness: str, list_args: list[str]) -> int:
         """Start a harness here, in this process's place, as an agent of rook's with rook's hooks: what
-        `runa-rt claude` and `runa-rt codex` do.
+        `runa-rt claude`, `runa-rt codex` and `runa-rt agy` do.
 
         Args:
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
             list_args: its own arguments, after rook's
 
         Returns:
@@ -688,12 +721,116 @@ class Connection:
         return raw
 
 
+class AgyHook:
+    """Antigravity's hooks, read as Claude Code's and answered as Antigravity takes it. Its payload names
+    things its own way (`conversationId`, `transcriptPath`, a `toolCall`), has no event for a prompt but
+    the first model call of a turn (`PreInvocation` with `invocationNum` 0), and tells a turn that failed
+    by its `Stop`'s `terminationReason`; it takes context added to the conversation as a system message
+    (`injectSteps`), and keeps a turn going with the text it is handed (`Stop`'s `"decision": "continue"`).
+    It has no event for an approval or a question it waits on, nor for a session's end."""
+
+    AGY_HARNESS = "agy"
+    """Antigravity's payload fields, by the names Claude Code gives them."""
+    AGY_FIELDS = (
+        ("session_id", "conversationId"),
+        ("transcript_path", "transcriptPath"),
+        ("model", "modelName"),
+        ("prompt", "lastUserInput"),
+    )
+    AGY_INVOCATION = "PreInvocation"
+    AGY_PROMPT = "UserPromptSubmit"
+    AGY_STOP = "Stop"
+    AGY_STOP_FAILURE = "StopFailure"
+    """The ends of a turn that stopped on a failure rather than with the agent's answer."""
+    AGY_FAILED_REASONS = frozenset({"ERROR"})
+    """The keys Antigravity's tools name the file they read or write under."""
+    AGY_PATH_KEYS = ("TargetFile", "Path", "AbsolutePath", "FilePath")
+
+    @classmethod
+    def claude_shaped(cls, map_payload: dict[str, object]) -> dict[str, object]:
+        """An Antigravity hook payload as Claude Code's, keeping Antigravity's own fields beside.
+
+        Args:
+            map_payload: the payload Antigravity handed the hook
+
+        Returns:
+            the payload with `session_id`, `hook_event_name`, `transcript_path`, `model`, `prompt`, `cwd`,
+            and for a tool call `tool_name` and `tool_input` (its file as `file_path` too); the first model
+            call of a turn is `UserPromptSubmit`, a turn ended on a failure `StopFailure`
+        """
+        map_shaped = dict(map_payload)
+        for name, agy_name in cls.AGY_FIELDS:
+            if name not in map_shaped and agy_name in map_payload:
+                map_shaped[name] = map_payload[agy_name]
+        event = str(map_payload.get("hookEventName") or map_payload.get("hook_event_name") or "")
+        if event == cls.AGY_INVOCATION and map_payload.get("invocationNum") == 0:
+            event = cls.AGY_PROMPT
+        elif event == cls.AGY_STOP and (
+            map_payload.get("terminationReason") in cls.AGY_FAILED_REASONS or map_payload.get("error")
+        ):
+            event = cls.AGY_STOP_FAILURE
+        map_shaped["hook_event_name"] = event
+        map_call = map_payload.get("toolCall")
+        if isinstance(map_call, dict):
+            map_args = map_call.get("args")
+            map_input = dict(map_args) if isinstance(map_args, dict) else {}
+            for key in cls.AGY_PATH_KEYS:
+                if isinstance(map_input.get(key), str) and "file_path" not in map_input:
+                    map_input["file_path"] = map_input[key]
+            map_shaped["tool_name"] = str(map_call.get("name") or "")
+            map_shaped["tool_input"] = map_input
+        return map_shaped
+
+    @staticmethod
+    def output(list_contexts: list[str], list_reasons: list[str]) -> dict[str, object]:
+        """What an Antigravity hook prints: the context to add as a system message, and the text to keep the
+        agent going with.
+
+        Args:
+            list_contexts: what to tell the agent as its turn starts
+            list_reasons: what to hand it as its turn ends, which keeps it going
+
+        Returns:
+            the output; empty for nothing
+        """
+        map_output: dict[str, object] = {}
+        if list_contexts:
+            map_output["injectSteps"] = [{"systemMessage": {"systemMessage": "\n\n".join(list_contexts)}}]
+        if list_reasons:
+            map_output["decision"] = "continue"
+            map_output["reason"] = RookClient.CLIENT_MESSAGE_SEPARATOR.join(list_reasons)
+        return map_output
+
+    @staticmethod
+    def contexts_of(map_output: dict[str, object]) -> list[str]:
+        """The system messages an Antigravity hook's output adds to the conversation."""
+        list_steps = map_output.get("injectSteps")
+        list_texts: list[str] = []
+        for map_step in list_steps if isinstance(list_steps, list) else []:
+            map_message = map_step.get("systemMessage") if isinstance(map_step, dict) else None
+            text = map_message.get("systemMessage") if isinstance(map_message, dict) else None
+            if isinstance(text, str) and text:
+                list_texts.append(text)
+        return list_texts
+
+
 class HookEventMapper:
     """Turns one hook payload of a code agent into the events roost takes, following docs/resources.md."""
 
     MAPPER_MEMORY_PATTERN = re.compile(r"/projects/(?P<project>[^/]+)/memory/(?P<file>[^/]+\.md)$")
     MAPPER_SKILL_PATTERN = re.compile(r"/\.(?:claude|agents)/skills/(?P<name>[^/]+)/")
-    MAPPER_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+    """The tools that write a file: Claude Code's and Antigravity's."""
+    MAPPER_WRITE_TOOLS = frozenset({
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_file",
+        "edit_file",
+    })
     MAPPER_SKILL_TOOL = "Skill"
     MAPPER_MEMORY_TEXT_MAX_BYTES = 64 * 1024
     MAPPER_FRONTMATTER_NAME_PATTERN = re.compile(r"^name:\s*(?P<name>.+?)\s*$", re.MULTILINE)
@@ -711,6 +848,7 @@ class HookEventMapper:
         "UserPromptSubmit": "thinking",
         "PreToolUse": "working",
         "PostToolUse": "working",
+        "PreInvocation": "working",
         "PermissionRequest": "needs_approval",
         "PreCompact": "compacting",
         "Stop": "done",
@@ -724,7 +862,7 @@ class HookEventMapper:
 
     @property
     def harness(self) -> str:
-        """The harness the hook fired in: claude or codex."""
+        """The harness the hook fired in: claude, codex or agy."""
         return self._harness
 
     @property
@@ -1173,7 +1311,7 @@ class RookRuntime:
     RUNTIME_MODE_USE = "use"
     """How long one call may take: a hook runs the program's `sh` commands, whose own timeout is runa-rt's."""
     RUNTIME_TIMEOUT_SECONDS = 600
-    RUNTIME_HARNESSES = frozenset({"claude", "codex"})
+    RUNTIME_HARNESSES = frozenset(RookHooks.HOOKS_HARNESSES)
     """Holds, as JSON, the values a session's launch gives the parameters of its cookbook's start task."""
     RUNTIME_ARGS_ENV = "RUNA_RT_ARGS"
     """Holds the run's prompt a session's launch gives the first run of its cookbook's program."""
@@ -1803,10 +1941,27 @@ class EventQueue:
 
 
 class TranscriptLines:
-    """A Claude Code transcript or a codex rollout as a person reads it: who said what, and each tool call
-    in one line. Thinking, tool output and injected context are left out."""
+    """A Claude Code transcript, a codex rollout or Antigravity's steps as a person reads them: who said what,
+    and each tool call in one line. Thinking, tool output and injected context are left out."""
 
-    TRANSCRIPT_TOOL_KEYS = ("command", "file_path", "path", "pattern", "url", "description", "prompt", "skill")
+    TRANSCRIPT_TOOL_KEYS = (
+        "command",
+        "CommandLine",
+        "file_path",
+        "TargetFile",
+        "AbsolutePath",
+        "Path",
+        "path",
+        "pattern",
+        "Query",
+        "url",
+        "Url",
+        "description",
+        "prompt",
+        "skill",
+    )
+    """The tags Antigravity wraps the user's words in, within a prompt that carries its own metadata."""
+    TRANSCRIPT_AGY_REQUEST = re.compile(r"<USER_REQUEST>\s*(?P<request>.*?)\s*</USER_REQUEST>", re.DOTALL)
     TRANSCRIPT_TOOL_MAX_CHARS = 200
     """A command that sends a message through rook, shown whole up to this, so whoever reads the tail reads the
     message as it was sent, not its first words."""
@@ -1833,6 +1988,8 @@ class TranscriptLines:
                 continue
             if map_line.get("type") == "response_item" and isinstance(map_line.get("payload"), dict):
                 list_lines.extend(cls._codex(map_line["payload"]))
+            elif "step_index" in map_line:
+                list_lines.extend(cls._agy(map_line))
             else:
                 list_lines.extend(cls._claude(map_line))
         return list_lines
@@ -1877,6 +2034,21 @@ class TranscriptLines:
                 parsed = arguments
             return [f"[tool {payload.get('name')}] {cls._summary(parsed)}"]
         return []
+
+    @classmethod
+    def _agy(cls, map_step: dict[str, object]) -> list[str]:
+        content = str(map_step.get("content") or "")
+        if map_step.get("type") == "USER_INPUT":
+            request = cls.TRANSCRIPT_AGY_REQUEST.search(content)
+            return cls._said("user", request.group("request") if request else content)
+        if map_step.get("type") != "PLANNER_RESPONSE":
+            return []
+        list_lines = cls._said("assistant", content)
+        list_calls = map_step.get("tool_calls")
+        for map_call in list_calls if isinstance(list_calls, list) else []:
+            if isinstance(map_call, dict):
+                list_lines.append(f"[tool {map_call.get('name')}] {cls._summary(map_call.get('args'))}")
+        return list_lines
 
     @staticmethod
     def _said(role: str, text: str) -> list[str]:
@@ -2164,7 +2336,7 @@ class ProposeCommands:
     PROPOSE_ID_BYTES = 6
     PROPOSE_APPROVAL_STATE = "needs_approval"
     PROPOSE_APPROVAL_CHOICES = ("once", "deny")
-    PROPOSE_HARNESSES = ("claude", "codex")
+    PROPOSE_HARNESSES = RookHooks.HOOKS_HARNESSES
     """Where RollRook has each proposal kept, besides the command's output."""
     PROPOSE_FILE_ENV = "ROOK_PROPOSALS_FILE"
 
@@ -2666,7 +2838,7 @@ class GdbCommands:
         start_parser.add_argument("cookbook", help="the cookbook whose program to debug")
         start_parser.add_argument("--rook", required=True, help="the rook to start it on")
         start_parser.add_argument("--cwd", required=True, help="the directory there, an absolute path")
-        start_parser.add_argument("--harness", choices=("claude", "codex"), default="claude")
+        start_parser.add_argument("--harness", choices=RookHooks.HOOKS_HARNESSES, default="claude")
         start_parser.add_argument(
             "--arg",
             action="append",
@@ -3992,7 +4164,7 @@ class RookClient:
     so the copy neither moves the run nor shows up as an agent of its own."""
     CLIENT_AGENT_COPY_ENV = "ROOK_AGENT_COPY"
     """The harnesses whose hooks take context to add to the conversation, as rook tells an agent of its teams."""
-    CLIENT_CONTEXT_HARNESSES = frozenset({"claude", "codex"})
+    CLIENT_CONTEXT_HARNESSES = frozenset(RookHooks.HOOKS_HARNESSES)
     CLIENT_MESSAGE_SEPARATOR = "\n\n---\n\n"
     CLIENT_SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -4015,8 +4187,8 @@ class RookClient:
 
     @classmethod
     def session_id_of_transcript(cls, transcript: Path) -> str:
-        """The session a transcript is of, by its file name: Claude Code names it for the session, and codex
-        ends its name with it.
+        """The session a transcript is of, by its path: Claude Code names the file for the session, codex
+        ends the file's name with it, and Antigravity names a folder above it for the conversation.
 
         Args:
             transcript: the transcript's path
@@ -4025,7 +4197,12 @@ class RookClient:
             the session id
         """
         match = cls.CLIENT_SESSION_ID_PATTERN.search(transcript.stem)
-        return match.group(0) if match else transcript.stem
+        if match:
+            return match.group(0)
+        for folder in reversed(transcript.parent.parts):
+            if cls.CLIENT_SESSION_ID_PATTERN.fullmatch(folder):
+                return folder
+        return transcript.stem
 
     @classmethod
     def hook(cls, harness: str) -> int:
@@ -4042,6 +4219,8 @@ class RookClient:
             map_payload = json.loads(sys.stdin.read() or "{}")
             if not isinstance(map_payload, dict) or not cls.reports_session(harness):
                 return 0
+            if harness == AgyHook.AGY_HARNESS:
+                map_payload = AgyHook.claude_shaped(map_payload)
             mapper = HookEventMapper(harness, map_payload)
             list_events = mapper.events()
             if (
@@ -4065,25 +4244,17 @@ class RookClient:
                 list_reasons += [message["text"] for message in Mailbox.take(mapper.session_id)]
             list_warnings: list[str] = []
             list_reasons += cls._run_cookbook(mapper, map_payload, list_contexts, list_warnings)
-            map_output: dict[str, object] = {}
             if list_reasons:
-                map_output = {"decision": "block", "reason": cls.CLIENT_MESSAGE_SEPARATOR.join(list_reasons)}
                 list_events = [cls._still_thinking(event) for event in list_events]
                 if hook == cls.CLIENT_SUBAGENT_STOP_HOOK:
                     list_events = [event for event in list_events if event["verb"] != "ended"]
-            if list_warnings:
-                map_output["systemMessage"] = "\n".join(list_warnings)
-            if map_output:
-                json.dump(map_output, sys.stdout)
             list_events = [event for event in list_events if cls._is_worth_sending(mapper, event)]
             briefing = cls._brief(harness, mapper, map_payload)
             if briefing:
                 list_contexts.insert(0, briefing)
-            if list_contexts and hook in (cls.CLIENT_START_HOOK, cls.CLIENT_PROMPT_HOOK):
-                json.dump(
-                    {"hookSpecificOutput": {"hookEventName": hook, "additionalContext": "\n\n".join(list_contexts)}},
-                    sys.stdout,
-                )
+            if hook not in (cls.CLIENT_START_HOOK, cls.CLIENT_PROMPT_HOOK):
+                list_contexts = []
+            cls._answer(harness, str(hook or ""), list_contexts, list_reasons, list_warnings)
             if not list_events:
                 return 0
             EventQueue.append(list_events)
@@ -4092,6 +4263,48 @@ class RookClient:
         except (OSError, ValueError) as err:
             EventQueue.log(f"hook {harness} could not queue its events: {err}")
         return 0
+
+    @classmethod
+    def _answer(
+        cls,
+        harness: str,
+        hook: str,
+        list_contexts: list[str],
+        list_reasons: list[str],
+        list_warnings: list[str],
+    ) -> None:
+        """Print what the harness is told: context as a turn starts, the text that keeps the agent going as
+        its turn ends, and warnings for the user. Antigravity shows the user nothing a hook prints, so its
+        warnings go to the agent with the text it is handed, and to the log without one.
+
+        Args:
+            harness: the harness the hook fired in
+            hook: the hook's event, as Claude Code names it
+            list_contexts: what to tell the agent as its turn starts
+            list_reasons: what to hand it as its turn ends
+            list_warnings: what to show the user
+        """
+        if harness == AgyHook.AGY_HARNESS:
+            if list_warnings and list_reasons:
+                list_reasons = ["\n".join(list_warnings), *list_reasons]
+            elif list_warnings:
+                EventQueue.log(f"not shown to the agy session: {'; '.join(list_warnings)}")
+            map_agy = AgyHook.output(list_contexts, list_reasons)
+            if map_agy:
+                json.dump(map_agy, sys.stdout)
+            return
+        map_output: dict[str, object] = {}
+        if list_reasons:
+            map_output = {"decision": "block", "reason": cls.CLIENT_MESSAGE_SEPARATOR.join(list_reasons)}
+        if list_warnings:
+            map_output["systemMessage"] = "\n".join(list_warnings)
+        if map_output:
+            json.dump(map_output, sys.stdout)
+        if list_contexts:
+            json.dump(
+                {"hookSpecificOutput": {"hookEventName": hook, "additionalContext": "\n\n".join(list_contexts)}},
+                sys.stdout,
+            )
 
     @classmethod
     def _run_cookbook(
@@ -4141,9 +4354,10 @@ class RookClient:
         map_specific = map_output.get("hookSpecificOutput")
         if isinstance(map_specific, dict) and map_specific.get("additionalContext"):
             list_contexts.append(str(map_specific["additionalContext"]))
+        list_contexts.extend(AgyHook.contexts_of(map_output))
         if map_output.get("systemMessage"):
             list_warnings.append(str(map_output["systemMessage"]))
-        if map_output.get("decision") == "block" and map_output.get("reason"):
+        if map_output.get("decision") in ("block", "continue") and map_output.get("reason"):
             return [str(map_output["reason"])]
         return []
 
@@ -4303,9 +4517,9 @@ def main(list_argv: list[str] | None = None) -> int:
     event_parser = commands.add_parser("event")
     event_commands = event_parser.add_subparsers(dest="event_command", required=True)
     hook_parser = event_commands.add_parser("hook")
-    hook_parser.add_argument("harness", choices=("claude", "codex"))
+    hook_parser.add_argument("harness", choices=RookHooks.HOOKS_HARNESSES)
     reports_parser = event_commands.add_parser("reports", help="exit 0 if this session is reported, 1 if left out")
-    reports_parser.add_argument("harness", choices=("claude", "codex"))
+    reports_parser.add_argument("harness", choices=RookHooks.HOOKS_HARNESSES)
     reports_parser.add_argument("--transcript", help="judge by the transcript rather than this process's start")
     event_commands.add_parser("flush")
     cookbook_parser = event_commands.add_parser("cookbook")
@@ -4328,8 +4542,8 @@ def main(list_argv: list[str] | None = None) -> int:
     GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's cookbook runs"))
     UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook when it is newer"))
     LoginCommands.build_parser(commands.add_parser("login", help="sign this machine in to roost"))
-    launch_parser = commands.add_parser("launch", help="start Claude Code or Codex here with rook's hooks")
-    launch_parser.add_argument("harness", choices=("claude", "codex"))
+    launch_parser = commands.add_parser("launch", help="start Claude Code, Codex or Antigravity here with rook's hooks")
+    launch_parser.add_argument("harness", choices=RookHooks.HOOKS_HARNESSES)
     launch_parser.add_argument("harness_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(list_argv)
     if args.command == "event":
