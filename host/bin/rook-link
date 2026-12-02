@@ -1596,10 +1596,20 @@ class DeliveryDesk:
             return
         self._finish(map_record, "delivered", f"started again in {agent_pane.cwd}, pane {pane}")
 
+    def refresh_harnesses(self) -> None:
+        """Set rook up for a code agent installed or signed in since it last did; the accounts are told again
+        when one was."""
+        try:
+            if rook_client.HarnessSetup.ensure(Path.home()):
+                self.is_accounts_stale = True
+        except (OSError, ValueError, rook_client.RookClientError) as err:
+            rook_client.EventQueue.log(f"could not set the code agents up: {err}")
+
     def _spawn(self, map_record: dict[str, object]) -> None:
         if map_record.get("install_result"):
             self._await_install(map_record)
             return
+        self.refresh_harnesses()
         map_delivery = map_record["delivery"]
         map_options = map_delivery.get("options") or {}
         cwd = str(map_options.get("cwd") or "")
@@ -2268,6 +2278,8 @@ class RookLink:
     LINK_PRUNE_EVERY_SECONDS = 3600.0
     LINK_ACCOUNTS_EVERY_SECONDS = 120.0
     LINK_SESSIONS_EVERY_SECONDS = 30.0
+    """How often the code agents here are looked at for one installed or signed in since rook set them up."""
+    LINK_HARNESSES_EVERY_SECONDS = 60.0
 
     def __init__(self, desk: DeliveryDesk) -> None:
         self._desk = desk
@@ -2278,6 +2290,7 @@ class RookLink:
         self._pruned_at = 0.0
         self._accounts_checked_at = 0.0
         self._sessions_checked_at = 0.0
+        self._harnesses_checked_at = 0.0
         self._list_accounts: list[dict[str, object]] = []
         self._map_toolset: dict[str, object] = {}
         self.is_restarting = False
@@ -2297,6 +2310,7 @@ class RookLink:
         for line in SessionResume.restore_after_boot(self._desk.typer):
             rook_client.EventQueue.log(line)
         while not self._is_stopping:
+            self.check_harnesses()
             connection = rook_client.Connection.load()
             if connection is None:
                 self._write_status(False, "not connected; run rook login")
@@ -2391,10 +2405,19 @@ class RookLink:
             list_hooks = SessionWatch.hook_changes(self._desk)
             if list_hooks:
                 rook_client.EventQueue.append(list_hooks)
+        self.check_harnesses()
         if self._desk.is_accounts_stale or time.time() - self._accounts_checked_at > self.LINK_ACCOUNTS_EVERY_SECONDS:
             self._desk.is_accounts_stale = False
             ClaudePrompts.decline_for_all(Path.home())
             self.report_accounts_if_changed()
+
+    def check_harnesses(self) -> None:
+        """Set rook up for a code agent installed or signed in since it last did, about once a minute, and tell
+        roost the accounts again when one was."""
+        if time.time() - self._harnesses_checked_at < self.LINK_HARNESSES_EVERY_SECONDS:
+            return
+        self._harnesses_checked_at = time.time()
+        self._desk.refresh_harnesses()
 
     def _wake_due(self) -> None:
         """Wake the idle agents whose cookbook runs have come due, while this rook takes prompts."""

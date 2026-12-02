@@ -543,6 +543,24 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertIn("rook-cookbook install review --launch l-1 --agent claude --project .", install)
         self.assertEqual(start, "ROOK_LAUNCH=l-1 claude")
 
+    def test_a_spawn_first_sets_up_an_agent_installed_since_rook_was(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options={"cwd": directory, "harness": "agy"}))
+        with mock.patch.object(rook_link.rook_client.HarnessSetup, "ensure", return_value=["installed /x"]) as ensure:
+            self.desk.process(accepts_prompts=True)
+        ensure.assert_called_once()
+        self.assertTrue(self.desk.is_accounts_stale)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+
+    def test_the_link_looks_for_new_agents_about_once_a_minute(self) -> None:
+        link = rook_link.RookLink(self.desk)
+        with mock.patch.object(rook_link.rook_client.HarnessSetup, "ensure", return_value=[]) as ensure:
+            link.check_harnesses()
+            link.check_harnesses()
+        ensure.assert_called_once()
+        self.assertFalse(self.desk.is_accounts_stale)
+
     def spawn_installing(self, delivery_id: str) -> Path:
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)

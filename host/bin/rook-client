@@ -1187,6 +1187,146 @@ class GitAccess:
         return 0 if all(result.status == cls.ACCESS_OK for result in list_results) else 1
 
 
+class HarnessSetup:
+    """What rook sets up for each code agent on this machine, done again whenever one is installed, signed in
+    or given a new account after rook was: rook's hook files and Antigravity plugin (`rook-hooks install`,
+    which installs the plugin only where `agy` is), and the rook-team skill in each place a harness reads
+    skills from, Claude Code's for its own account and each `~/.claude-<name>`, the shared `~/.agents/skills`
+    Codex reads, and Antigravity's `~/.gemini/config/skills` where `agy` is installed. Which harnesses and
+    accounts it last set up for is kept, so a look that finds them as they were costs one account discovery."""
+
+    SETUP_STATE_FILE = "harnesses.json"
+    SETUP_HOOKS_TIMEOUT_SECONDS = 120
+    SETUP_SKILL = "rook-team"
+    SETUP_SKILL_FILE = "SKILL.md"
+    """Where setup keeps the rook-team skill as it came, from which each harness's copy is made."""
+    SETUP_SKILL_SOURCE = ".local/share/rook/skills"
+    SETUP_SHARED_SKILLS = ".agents/skills"
+    SETUP_AGY_SKILLS = ".gemini/config/skills"
+    SETUP_CLAUDE_HOME = ".claude"
+    SETUP_SKILLS = "skills"
+
+    @classmethod
+    def state_file(cls) -> Path:
+        """The harnesses and accounts rook last set up for."""
+        return RookPaths.state_dir() / cls.SETUP_STATE_FILE
+
+    @classmethod
+    def skill_source(cls, home: Path) -> Path:
+        """The rook-team skill as setup installed it."""
+        return home / cls.SETUP_SKILL_SOURCE / cls.SETUP_SKILL / cls.SETUP_SKILL_FILE
+
+    @staticmethod
+    def fingerprint(list_accounts: list[dict[str, object]]) -> list[str]:
+        """What a change of which calls for setting up again: each account by harness and folder, with
+        whether its harness is installed and it is signed in."""
+        return sorted(
+            f"{map_account['harness']} {map_account['account'] or '-'}"
+            f" {'installed' if map_account['installed'] else 'absent'}"
+            f" {'signed-in' if map_account['logged_in'] else 'signed-out'}"
+            for map_account in list_accounts
+        )
+
+    @classmethod
+    def ensure(cls, home: Path, is_forced: bool = False) -> list[str]:
+        """Set rook up for the code agents here again when they changed since it last did.
+
+        Args:
+            home: the home folder
+            is_forced: set up whether or not anything changed
+
+        Returns:
+            one line per thing done, as `rook-hooks install` prints them (`written <file>`, `installed <dir>`,
+            ...) and `skill <dir>` for each copy of the rook-team skill written; empty when nothing changed
+        """
+        list_accounts = CodeAgentAccounts.discover(home)
+        list_fingerprint = cls.fingerprint(list_accounts)
+        try:
+            list_previous = json.loads(cls.state_file().read_text(encoding="utf-8")).get("harnesses")
+        except (OSError, ValueError, AttributeError):
+            list_previous = None
+        if list_fingerprint == list_previous and not is_forced:
+            return []
+        list_lines = cls._install_hooks(home)
+        list_lines += [f"skill {folder}" for folder in cls._install_skill(home, list_accounts)]
+        path = cls.state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"harnesses": list_fingerprint, "at": HookEventMapper.now()}) + "\n", encoding="utf-8")
+        set_before = set(list_previous) if isinstance(list_previous, list) else set()
+        list_changes = [line for line in list_fingerprint if line not in set_before]
+        EventQueue.log(
+            "set the code agents up again"
+            + (f" ({'; '.join(list_changes)})" if list_changes else "")
+            + (f": {', '.join(list_lines)}" if list_lines else "")
+        )
+        return list_lines
+
+    @classmethod
+    def skill_folders(cls, home: Path, list_accounts: list[dict[str, object]]) -> list[Path]:
+        """Each folder the rook-team skill goes in, by the harnesses and accounts here."""
+        claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or str(home / cls.SETUP_CLAUDE_HOME)
+        list_folders = [Path(claude_home) / cls.SETUP_SKILLS, home / cls.SETUP_SHARED_SKILLS]
+        for map_account in list_accounts:
+            if map_account["harness"] == CodeAgentAccounts.ACCOUNTS_CLAUDE and map_account["account"]:
+                list_folders.append(Path(os.path.expanduser(str(map_account["account"]))) / cls.SETUP_SKILLS)
+            if map_account["harness"] == CodeAgentAccounts.ACCOUNTS_AGY and map_account["installed"]:
+                list_folders.append(home / cls.SETUP_AGY_SKILLS)
+        return [folder / cls.SETUP_SKILL for folder in list_folders]
+
+    @classmethod
+    def _install_skill(cls, home: Path, list_accounts: list[dict[str, object]]) -> list[Path]:
+        """Copy the rook-team skill into each folder that lacks it as setup installed it."""
+        try:
+            text = cls.skill_source(home).read_text(encoding="utf-8")
+        except OSError:
+            return []
+        list_written: list[Path] = []
+        for folder in cls.skill_folders(home, list_accounts):
+            target = folder / cls.SETUP_SKILL_FILE
+            try:
+                if target.is_file() and target.read_text(encoding="utf-8") == text:
+                    continue
+                folder.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            except OSError as err:
+                EventQueue.log(f"could not put the rook-team skill in {folder}: {err.strerror or err}")
+                continue
+            list_written.append(folder)
+        return list_written
+
+    @classmethod
+    def _install_hooks(cls, home: Path) -> list[str]:
+        """Run `rook-hooks install`, which writes rook's hook files and installs its plugin where agy is."""
+        tool = home / RookHooks.HOOKS_TOOL
+        if not tool.is_file():
+            return []
+        try:
+            completed = subprocess.run(
+                [str(tool), "install"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.SETUP_HOOKS_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            EventQueue.log(f"rook-hooks install did not run: {err}")
+            return []
+        return [line for line in completed.stdout.splitlines() if line.strip()]
+
+    @classmethod
+    def run(cls, args: argparse.Namespace) -> int:
+        """`rook-client setup-agents [--force]`: set rook up for the code agents here when they changed, and
+        print what was done, one line each.
+
+        Returns:
+            0
+        """
+        for line in cls.ensure(Path.home(), is_forced=args.force):
+            print(line)
+        return 0
+
+
 class AgyHook:
     """Antigravity's hooks, read as Claude Code's and answered as Antigravity takes it. Its payload names
     things its own way (`conversationId`, `transcriptPath`, a `toolCall`), has no event for a prompt but
@@ -5318,6 +5458,11 @@ def main(list_argv: list[str] | None = None) -> int:
     )
     access_parser.add_argument("repos", nargs="+", metavar="repo", help="owner/repo on GitHub, or a git URL")
     access_parser.add_argument("--explain", action="store_true", help="print the first repository's reason alone, or ok")
+    setup_parser = commands.add_parser(
+        "setup-agents",
+        help="set rook up for the code agents installed or signed in here since it last did",
+    )
+    setup_parser.add_argument("--force", action="store_true", help="set up whether or not anything changed")
     launch_parser = commands.add_parser("launch", help="start Claude Code, Codex or Antigravity here with rook's hooks")
     launch_parser.add_argument("harness", choices=RookHooks.HOOKS_HARNESSES)
     launch_parser.add_argument("harness_args", nargs=argparse.REMAINDER)
@@ -5345,6 +5490,8 @@ def main(list_argv: list[str] | None = None) -> int:
         return RookHooks.launch(args.harness, args.harness_args)
     if args.command == "github-access":
         return GitAccess.run(args)
+    if args.command == "setup-agents":
+        return HarnessSetup.run(args)
     if args.command == "host":
         try:
             return HostCommands.run(args)

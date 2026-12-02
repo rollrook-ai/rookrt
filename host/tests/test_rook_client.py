@@ -1515,3 +1515,57 @@ class GitAccessTest(RookHomeTest):
         with mock.patch.object(sys, "stdout", output), mock.patch.object(rook_client.shutil, "which", return_value=None):
             rook_client.main(["github-access", "--explain", url])
         self.assertEqual(output.getvalue().strip(), "needs 127.0.0.1 access to owner/secret: no credentials on this machine")
+
+
+class HarnessSetupTest(RookHomeTest):
+    """rook set up on a machine with no Antigravity, which is then installed: rook-link's look sets it up
+    without rook being installed again."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        bin_dir = self.home / ".local" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "rook-hooks").symlink_to(HOST_ROOT / "bin" / "rook-hooks")
+        source = rook_client.HarnessSetup.skill_source(self.home)
+        source.parent.mkdir(parents=True)
+        source.write_text((HOST_ROOT / "skills" / "rook-team" / "SKILL.md").read_text())
+        patcher = mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(rook_client.shutil, "which", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_an_agent_installed_after_rook_is_set_up_once_it_appears(self) -> None:
+        list_lines = rook_client.HarnessSetup.ensure(self.home)
+        self.assertIn(f"written {self.home / 'config' / 'rook' / 'claude-settings.json'}", list_lines)
+        self.assertIn(f"skill {self.home / 'claude' / 'skills' / 'rook-team'}", list_lines)
+        self.assertIn(f"skill {self.home / '.agents' / 'skills' / 'rook-team'}", list_lines)
+        self.assertFalse((self.home / ".gemini").exists())
+        self.assertEqual(rook_client.HarnessSetup.ensure(self.home), [])
+        agy = self.home / ".local" / "bin" / "agy"
+        agy.write_text(FAKE_AGY)
+        agy.chmod(0o755)
+        list_lines = rook_client.HarnessSetup.ensure(self.home)
+        self.assertIn(f"installed {self.home / '.gemini' / 'config' / 'plugins' / 'rook'}", list_lines)
+        self.assertIn(f"skill {self.home / '.gemini' / 'config' / 'skills' / 'rook-team'}", list_lines)
+        self.assertTrue((self.home / ".gemini" / "config" / "plugins" / "rook" / "hooks.json").is_file())
+        self.assertEqual(rook_client.HarnessSetup.ensure(self.home), [])
+        self.assertIn("agy - installed signed-in", rook_client.RookPaths.log_file().read_text())
+
+    def test_a_new_claude_account_gets_the_skill_and_a_forced_setup_rewrites_nothing_new(self) -> None:
+        rook_client.HarnessSetup.ensure(self.home)
+        account = self.home / ".claude-work"
+        account.mkdir()
+        (account / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "w@example.com"}}))
+        list_lines = rook_client.HarnessSetup.ensure(self.home)
+        self.assertEqual([line for line in list_lines if line.startswith("skill")], [f"skill {account / 'skills' / 'rook-team'}"])
+        self.assertEqual(
+            (account / "skills" / "rook-team" / "SKILL.md").read_text(),
+            (HOST_ROOT / "skills" / "rook-team" / "SKILL.md").read_text(),
+        )
+        list_forced = rook_client.HarnessSetup.ensure(self.home, is_forced=True)
+        self.assertFalse(any(line.startswith("skill") for line in list_forced))
