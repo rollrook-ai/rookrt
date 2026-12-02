@@ -33,3 +33,10 @@ panic = "deny"
 
 [profile.release]
 lto = true
+
+# TEMPORARY: the local runa-cc main, with timers and the rollrook module, until it is pushed;
+# the release drops this patch and pins the runa-cc rev above instead.
+[patch."https://github.com/rollrook-ai/runa-cc.git"]
+runa-bin = { path = "../runa-cc/crates/runa-bin" }
+runa-eval = { path = "../runa-cc/crates/runa-eval" }
+runa-cc = { path = "../runa-cc/crates/runa-cc" }
