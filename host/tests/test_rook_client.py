@@ -1,4 +1,5 @@
 from __future__ import annotations
+import base64
 import importlib.machinery
 import importlib.util
 import io
@@ -1390,8 +1391,13 @@ class TeamCommandsTest(QueueAndSendTest):
 class FakeGitHost:
     """A git host and a roost in one local HTTP server: `/v1/cookbooks/private/resolve` resolves a cookbook to
     a skill in `/owner/secret.git`, which asks for credentials and refuses any it is given, as a private
-    repository does; `/owner/missing.git` is not there; `/v1/credentials/match` holds a token only once one
-    is set."""
+    repository does, keeping the Authorization each git request brought; `/owner/missing.git` is not there.
+    The skill's `private` and `github_account`, and the cookbook's `unresolved`, are whatever the test sets;
+    `/v1/credentials/for-skill` holds a token only once one is set. Every path asked is kept, query and all."""
+
+    SKILL_ID = "s-a"
+    SKILL_NAME = "a"
+    TOKEN_USERNAME = "x-access-token"
 
     def __init__(self) -> None:
         import http.server
@@ -1399,25 +1405,36 @@ class FakeGitHost:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
+                host.list_requests.append(self.path)
                 path = self.path.split("?")[0]
                 if path == "/v1/cookbooks/private/resolve":
-                    self._json(200, {"id": "private", "skills": [{
+                    self._json(200, {"id": "private", "unresolved": host.list_unresolved, "skills": [{
                         "repo_url": f"{host.base_url}/owner/secret.git",
                         "skill_path": "skills/a",
                         "commit": "0" * 40,
                         "ref": "main",
-                        "name": "a",
-                        "skill_id": "s-a",
+                        "name": FakeGitHost.SKILL_NAME,
+                        "skill_id": FakeGitHost.SKILL_ID,
+                        "private": host.private,
+                        "github_account": host.github_account,
                     }]})
                 elif path == "/v1/healthz":
                     self._json(200, {"ok": True})
-                elif path == "/v1/credentials/match":
+                elif path == "/v1/credentials/for-skill":
                     if host.token:
-                        self._json(200, {"host": "127.0.0.1", "username": "x-access-token", "token": host.token})
+                        self._json(200, {
+                            "skill_id": FakeGitHost.SKILL_ID,
+                            "repo_url": f"{host.base_url}/owner/secret.git",
+                            "login": host.github_account,
+                            "username": FakeGitHost.TOKEN_USERNAME,
+                            "token": host.token,
+                        })
                     else:
-                        self._json(404, {"error": "no credential"})
+                        self._json(404, {"error": "NotFoundError", "message": host.missing_message})
                 elif path.startswith("/owner/secret.git/"):
-                    if self.headers.get("Authorization"):
+                    authorization = self.headers.get("Authorization")
+                    host.list_git_authorizations.append(authorization or "")
+                    if authorization:
                         self._json(403, {"error": "denied"})
                     else:
                         self.send_response(401)
@@ -1439,9 +1456,22 @@ class FakeGitHost:
                 return
 
         self.token = ""
+        self.private: bool | None = None
+        self.github_account = ""
+        self.missing_message = (
+            f"you have no GitHub account chosen for skill {FakeGitHost.SKILL_NAME}: in RollRook, choose the GitHub"
+            " account that reads it"
+        )
+        self.list_unresolved: list[dict[str, object]] = []
+        self.list_requests: list[str] = []
+        self.list_git_authorizations: list[str] = []
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def asked_for_token(self) -> bool:
+        """Whether anyone asked this roost for the skill's token."""
+        return any(path.startswith("/v1/credentials/for-skill") for path in self.list_requests)
 
     def close(self) -> None:
         self.server.shutdown()
@@ -1489,32 +1519,47 @@ class GitAccessTest(RookHomeTest):
 
     def test_a_private_repository_without_credentials_says_so_at_once(self) -> None:
         started_at = time.monotonic()
-        with mock.patch.object(rook_client.shutil, "which", return_value=None):
-            result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
+        result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
         self.assertLess(time.monotonic() - started_at, 10)
         self.assertEqual(result.status, "no-credentials")
         self.assertEqual(result.reason, "needs 127.0.0.1 access to owner/secret: no credentials on this machine")
         missing = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/missing.git")
         self.assertEqual(missing.status, "not-found")
 
-    def test_the_token_the_users_server_holds_is_tried_and_named_when_refused(self) -> None:
+    def test_a_github_repository_without_credentials_points_to_choosing_an_account_in_rollrook(self) -> None:
+        result = rook_client.GitAccess._result(
+            "o/r",
+            "https://github.com/o/r.git",
+            "no-credentials",
+            "terminal prompts disabled",
+        )
+        self.assertEqual(result.reason, "needs GitHub access to o/r: choose a GitHub account for it in RollRook")
+
+    def test_the_users_server_is_never_asked_for_a_token(self) -> None:
         self.git_host.connect(self.home)
-        self.git_host.token = "ghp_refused"
+        self.git_host.token = "ghp_unused"
         result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
+        self.assertEqual(result.status, "no-credentials")
+        self.assertTrue(self.git_host.list_git_authorizations)
+        self.assertFalse(any(path.startswith("/v1/") for path in self.git_host.list_requests))
+
+    def test_the_token_rook_cookbook_hands_over_is_tried_and_named_when_refused(self) -> None:
+        with mock.patch.dict(os.environ, {"ROOK_GIT_USERNAME": "x-access-token", "ROOK_GIT_PASSWORD": "ghp_refused"}):
+            result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
         self.assertEqual(result.status, "denied")
-        self.assertIn("the token your server holds for it was refused", result.reason)
+        self.assertIn("the token of the GitHub account chosen for it was refused", result.reason)
+        self.assertIn("Basic " + base64.b64encode(b"x-access-token:ghp_refused").decode(), self.git_host.list_git_authorizations)
 
     def test_the_command_prints_each_repositorys_status_as_json(self) -> None:
         url = f"{self.git_host.base_url}/owner/secret.git"
         output = io.StringIO()
         errors = io.StringIO()
-        with mock.patch.object(sys, "stdout", output), mock.patch.object(sys, "stderr", errors), \
-                mock.patch.object(rook_client.shutil, "which", return_value=None):
+        with mock.patch.object(sys, "stdout", output), mock.patch.object(sys, "stderr", errors):
             self.assertEqual(rook_client.main(["github-access", url]), 1)
         self.assertEqual(json.loads(output.getvalue()), {url: "no-credentials"})
         self.assertIn(f"{url}: needs 127.0.0.1 access to owner/secret", errors.getvalue())
         output = io.StringIO()
-        with mock.patch.object(sys, "stdout", output), mock.patch.object(rook_client.shutil, "which", return_value=None):
+        with mock.patch.object(sys, "stdout", output):
             rook_client.main(["github-access", "--explain", url])
         self.assertEqual(output.getvalue().strip(), "needs 127.0.0.1 access to owner/secret: no credentials on this machine")
 

@@ -591,7 +591,7 @@ class DeliveryDeskTest(AgentInPaneTest):
 
     def test_a_launch_whose_cookbook_cannot_install_fails_with_the_installs_reason(self) -> None:
         result = self.spawn_installing("d-1")
-        reason = "could not install cookbook review: needs GitHub access to mars-compute-ai/MarsRover: no credentials on this machine"
+        reason = "could not install cookbook review: needs GitHub access to mars-compute-ai/MarsRover: choose a GitHub account for it in RollRook"
         result.write_text(json.dumps({"status": "failed", "reason": reason}))
         self.desk.process(accepts_prompts=True)
         outcome = self.outcome("d-1")

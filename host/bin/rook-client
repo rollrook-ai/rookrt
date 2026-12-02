@@ -984,8 +984,9 @@ class GitAccess:
     """Reads git repositories as rook does when it installs a cookbook's skills, with no one at the keyboard:
     git never asks for a username, a password or a passphrase, ssh never asks to trust a host or for a key,
     and each read is bounded in time. Says whether a repository can be read and, when it cannot, which one
-    and why, in words to show the user. A repository over https is read with the token the user's roost holds
-    for its host, as `rook-cookbook` reads it, else with this machine's own git credentials."""
+    and why, in words to show the user. A repository is read with the token `rook-cookbook` hands it in
+    `ROOK_GIT_PASSWORD`, that of the GitHub account the user chose for the skill in RollRook, else with this
+    machine's own git credentials and ssh keys; a machine never signs in to GitHub itself."""
 
     ACCESS_OK = "ok"
     ACCESS_NO_CREDENTIALS = "no-credentials"
@@ -994,15 +995,15 @@ class GitAccess:
     ACCESS_UNREACHABLE = "unreachable"
     ACCESS_ERROR = "error"
     ACCESS_TIMEOUT_SECONDS = 30
-    ACCESS_GH_TIMEOUT_SECONDS = 10
     ACCESS_GITHUB_HOST = "github.com"
+    ACCESS_GITHUB_NAME = "GitHub"
     ACCESS_GIT_SUFFIX = ".git"
     """The word git and its remote helpers put before what they say, which tells the user nothing."""
     ACCESS_LEVEL_PATTERN = re.compile(r"^(fatal|error|remote|ERROR):\s*")
     ACCESS_URL_PATTERN = re.compile(r"^[a-z+]+://(?:[^@/]+@)?(?P<host>[^/:]+)(?::\d+)?/(?P<path>.*)$")
     ACCESS_SCP_PATTERN = re.compile(r"^[^@/\s]+@(?P<host>[^:/\s]+):(?P<path>.*)$")
     ACCESS_SSH_OPTIONS = "-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new"
-    """The variables `rook-cookbook` hands git a roost-held token in, which a check run from it reads too."""
+    """The variables `rook-cookbook` hands git a skill's token in, which a check run from it reads too."""
     ACCESS_USERNAME_ENV = "ROOK_GIT_USERNAME"
     ACCESS_PASSWORD_ENV = "ROOK_GIT_PASSWORD"
     ACCESS_CREDENTIAL_HELPER = '!f() { echo "username=$ROOK_GIT_USERNAME"; echo "password=$ROOK_GIT_PASSWORD"; }; f'
@@ -1066,7 +1067,7 @@ class GitAccess:
         match = cls.ACCESS_URL_PATTERN.match(url) or cls.ACCESS_SCP_PATTERN.match(url)
         if match is None:
             return ""
-        return "GitHub" if match.group("host") == cls.ACCESS_GITHUB_HOST else match.group("host")
+        return cls.ACCESS_GITHUB_NAME if match.group("host") == cls.ACCESS_GITHUB_HOST else match.group("host")
 
     @classmethod
     def path_of(cls, url: str) -> str:
@@ -1090,12 +1091,6 @@ class GitAccess:
         map_environment = cls.environment()
         list_config: list[str] = []
         has_token = bool(map_environment.get(cls.ACCESS_PASSWORD_ENV))
-        if not has_token and url.startswith(("https://", "http://")):
-            map_credential = cls._roost_credential(url)
-            if map_credential:
-                map_environment[cls.ACCESS_USERNAME_ENV] = map_credential["username"]
-                map_environment[cls.ACCESS_PASSWORD_ENV] = map_credential["token"]
-                has_token = True
         if has_token:
             list_config = ["-c", "credential.helper=", "-c", f"credential.helper={cls.ACCESS_CREDENTIAL_HELPER}"]
         try:
@@ -1118,7 +1113,7 @@ class GitAccess:
         said = completed.stderr.strip()
         status = cls.status_of(said)
         if status == cls.ACCESS_DENIED and has_token:
-            return cls._result(repo, url, status, "the token your server holds for it was refused")
+            return cls._result(repo, url, status, "the token of the GitHub account chosen for it was refused")
         list_lines = [line.strip() for line in said.splitlines() if line.strip()]
         last_line = cls.ACCESS_LEVEL_PATTERN.sub("", list_lines[-1]) if list_lines else ""
         return cls._result(repo, url, status, last_line or f"git exited with status {completed.returncode}")
@@ -1137,10 +1132,10 @@ class GitAccess:
         host = cls.host_of(url)
         path = cls.path_of(url)
         on_host = f" on {host}" if host else ""
-        if status == cls.ACCESS_NO_CREDENTIALS:
+        if status == cls.ACCESS_NO_CREDENTIALS and host == cls.ACCESS_GITHUB_NAME:
+            reason = f"needs {host} access to {path}: choose a GitHub account for it in RollRook"
+        elif status == cls.ACCESS_NO_CREDENTIALS:
             reason = f"needs {host + ' ' if host else ''}access to {path}: no credentials on this machine"
-            if host == "GitHub":
-                reason += cls._gh_hint()
         elif status == cls.ACCESS_DENIED:
             reason = f"needs {host + ' ' if host else ''}access to {path}: {said}"
         elif status == cls.ACCESS_NOT_FOUND:
@@ -1150,44 +1145,6 @@ class GitAccess:
         else:
             reason = f"cannot read {path}{on_host}: {said}"
         return GitAccessResult(repo=repo, status=status, reason=reason)
-
-    @classmethod
-    def _gh_hint(cls) -> str:
-        """What GitHub's own command line says of the sign-in here, when it is installed."""
-        gh = shutil.which("gh")
-        if gh is None:
-            return ""
-        try:
-            completed = subprocess.run(
-                [gh, "auth", "status", "--hostname", cls.ACCESS_GITHUB_HOST],
-                env=cls.environment(),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=cls.ACCESS_GH_TIMEOUT_SECONDS,
-                start_new_session=True,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return ""
-        if completed.returncode == 0:
-            return " (gh is signed in, but git does not use it: run gh auth setup-git)"
-        return " (gh is not signed in: run gh auth login, then gh auth setup-git)"
-
-    @classmethod
-    def _roost_credential(cls, url: str) -> dict[str, str]:
-        """The token the user's roost holds for an https repository's host, or nothing."""
-        connection = Connection.load()
-        if connection is None:
-            return {}
-        try:
-            map_credential = connection.request("GET", "/v1/credentials/match?" + urllib.parse.urlencode({"repo": url}))
-        except RookClientError:
-            return {}
-        username = map_credential.get("username")
-        token = map_credential.get("token")
-        if not isinstance(username, str) or not isinstance(token, str) or not token:
-            return {}
-        return {"username": username, "token": token}
 
     @classmethod
     def run(cls, args: argparse.Namespace) -> int:

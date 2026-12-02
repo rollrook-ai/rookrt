@@ -40,6 +40,8 @@ ROOK_LOG_MAX_LINES=2000
 ROOK_PICK_WAIT_SECONDS=30
 ROOK_PICK_NONE='-'
 ROOK_SELF="$HOME/.local/bin/rook-cookbook"
+ROOK_FIELD_SEPARATOR="$(printf '\037')"
+ROOK_ACCOUNT_MISSING_ERROR='GitHubAccountMissingError'
 
 # The log is opened by redirection in several places, and a redirection
 # that cannot be opened makes the command it is attached to fail without
@@ -147,7 +149,7 @@ json_rows() {
       jq -r --arg key "$_jr_key" '
         def clean: tostring | gsub("[\t\n\r]"; " ");
         (.[$key] // [])[] as $row
-        | [$ARGS.positional[] | $row[.] // "" | clean]
+        | [$ARGS.positional[] as $field | $row[$field] | if . == null then "" else . end | clean]
         | @tsv
       ' --args "$@" < "$_jr_file" 2>/dev/null
       ;;
@@ -195,6 +197,33 @@ url_encode() {
   esac
 }
 
+is_private() {
+  # is_private <flag> — the server says the skill's repository opens only with a token
+  case "$1" in true|True) return 0 ;; *) return 1 ;; esac
+}
+
+is_public() {
+  # is_public <flag> — the server says the skill's repository opens without a token
+  case "$1" in false|False) return 0 ;; *) return 1 ;; esac
+}
+
+account_missing_reason() {
+  # account_missing_reason <skill-name>
+  printf 'skill %s is in a private repository and you have no GitHub account chosen for it: in RollRook, choose the GitHub account that reads it' "$1"
+}
+
+no_token_reason() {
+  # no_token_reason <reply-file> <skill-name> — why the server gave no token for a private skill, in its own words when it gave any
+  _nt_said="$(json_scalar "$1" message)"
+  if [ -n "$_nt_said" ]; then
+    printf '%s' "$_nt_said"
+  elif [ "$ROOK_STATUS" = 404 ]; then
+    account_missing_reason "$2"
+  else
+    printf 'could not ask the server for the GitHub account that reads skill %s (http %s)' "$2" "$ROOK_STATUS"
+  fi
+}
+
 api_get() {
   # api_get <path> <dest-file>
   set -- -sS -H "Authorization: Bearer $ROOK_TOKEN" \
@@ -215,8 +244,10 @@ api_get() {
 # back to the ref and checking what came back keeps self-hosted remotes
 # working at the cost of a little more download.
 checkout_skill() {
-  # checkout_skill <repo-url> <skill-path> <commit> <ref> <dest>
+  # checkout_skill <repo-url> <skill-path> <commit> <ref> <dest> <skill-id> <skill-name> <private>
   _co_repo="$1"; _co_path="$2"; _co_commit="$3"; _co_ref="$4"; _co_dest="$5"
+  _co_id="$6"; _co_name="$7"; _co_private="$8"
+  ROOK_FETCH_REASON=""
   case "$_co_repo" in
     https://*|http://*|ssh://*|git://*) ;;
     *@*:*) ;;
@@ -227,22 +258,30 @@ checkout_skill() {
   git -C "$_co_work" init -q 2>>"$ROOK_LOG" || { rm -rf "$_co_work"; return 1; }
   git -C "$_co_work" remote add origin "$_co_repo" 2>>"$ROOK_LOG" || { rm -rf "$_co_work"; return 1; }
 
-  # A private repository over https: the token the user registered on roost
-  # for its host, handed to git through its environment for these fetches
-  # alone, never written down here.
+  # A private repository over https: the token of the GitHub account this
+  # rook's user chose for the skill, asked of the server per skill and handed
+  # to git through its environment for these fetches alone; the server's
+  # reply is deleted as soon as it is read. A skill the server knows to be
+  # public is fetched without one.
   ROOK_GIT_USERNAME=""; ROOK_GIT_PASSWORD=""
   case "$_co_repo" in
     https://*|http://*)
-      if api_get "/v1/credentials/match?repo=$(url_encode "$_co_repo")" "$_co_work/credential.json"; then
-        ROOK_GIT_USERNAME="$(json_scalar "$_co_work/credential.json" username)"
-        ROOK_GIT_PASSWORD="$(json_scalar "$_co_work/credential.json" token)"
-      fi
-      rm -f "$_co_work/credential.json" ;;
+      if ! is_public "$_co_private"; then
+        if api_get "/v1/credentials/for-skill?skill=$(url_encode "$_co_id")" "$_co_work/credential.json"; then
+          ROOK_GIT_USERNAME="$(json_scalar "$_co_work/credential.json" username)"
+          ROOK_GIT_PASSWORD="$(json_scalar "$_co_work/credential.json" token)"
+        elif is_private "$_co_private"; then
+          ROOK_FETCH_REASON="$(no_token_reason "$_co_work/credential.json" "$_co_name")"
+          rm -rf "$_co_work"
+          log "no token for $_co_repo: $ROOK_FETCH_REASON"
+          return 1
+        fi
+        rm -f "$_co_work/credential.json"
+      fi ;;
   esac
   export ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
 
   _co_got=0
-  ROOK_FETCH_REASON=""
   for _co_attempt in blobless plain ref; do
     case "$_co_attempt" in
       blobless) set -- fetch -q --depth 1 --filter=blob:none origin "$_co_commit" ;;
@@ -432,12 +471,38 @@ cmd_install() {
     die "server would not resolve cookbook '$_in_id' (http $ROOK_STATUS)"
   fi
   json_rows "$_in_work/resolved.json" skills \
-    repo_url skill_path commit ref name skill_id > "$_in_work/skills.tsv"
+    repo_url skill_path commit ref name skill_id private github_account |
+    tr '\t' "$ROOK_FIELD_SEPARATOR" > "$_in_work/skills.tsv"
+  json_rows "$_in_work/resolved.json" unresolved skill_id error reason |
+    tr '\t' "$ROOK_FIELD_SEPARATOR" > "$_in_work/unresolved.tsv"
 
   # Cached so the hook that injects this cookbook never needs the network.
   mkdir -p "$ROOK_RESOLVED_DIR" "$ROOK_INSTALLED_DIR" "$ROOK_CACHE_DIR"
   cp "$_in_work/resolved.json" "$ROOK_RESOLVED_DIR/$_in_id.json"
   chmod 600 "$ROOK_RESOLVED_DIR/$_in_id.json" 2>/dev/null || true
+
+  # A private skill no GitHub account of this rook's user reads fails the install before anything is fetched.
+  : > "$_in_work/missing.txt"
+  while IFS="$ROOK_FIELD_SEPARATOR" read -r _u_id _u_error _u_reason; do
+    [ "${_u_error:-}" = "$ROOK_ACCOUNT_MISSING_ERROR" ] || continue
+    printf '%s\n' "${_u_reason:-$(account_missing_reason "$_u_id")}" >> "$_in_work/missing.txt"
+  done < "$_in_work/unresolved.tsv"
+  while IFS="$ROOK_FIELD_SEPARATOR" read -r _s_repo _s_path _s_commit _s_ref _s_name _s_id _s_private _s_account; do
+    case "${_s_repo:-}" in https://*|http://*) ;; *) continue ;; esac
+    is_private "${_s_private:-}" && [ -z "${_s_account:-}" ] || continue
+    # A token from before GitHub accounts still reads it, and the server hands that one out alike.
+    if api_get "/v1/credentials/for-skill?skill=$(url_encode "$_s_id")" "$_in_work/credential.json"; then
+      rm -f "$_in_work/credential.json"
+      continue
+    fi
+    no_token_reason "$_in_work/credential.json" "${_s_name:-$_s_id}" >> "$_in_work/missing.txt"
+    printf '\n' >> "$_in_work/missing.txt"
+    rm -f "$_in_work/credential.json"
+  done < "$_in_work/skills.tsv"
+  if [ -s "$_in_work/missing.txt" ]; then
+    log "could not install $_in_id: private skill(s) without a GitHub account"
+    die "could not install cookbook $_in_id: $(awk '!seen[$0]++' "$_in_work/missing.txt" | paste -sd ';' - | sed 's/;/; /g')"
+  fi
 
   # Every skill is fetched before anything in the project changes: one that cannot be fails the install,
   # saying which repository could not be read and why, rather than load the cookbook short of it.
@@ -446,7 +511,7 @@ cmd_install() {
   _in_started_at="$(date +%s)"
   : > "$_in_work/ready.tsv"
   : > "$_in_work/reasons.txt"
-  while IFS='	' read -r _s_repo _s_path _s_commit _s_ref _s_name _s_id; do
+  while IFS="$ROOK_FIELD_SEPARATOR" read -r _s_repo _s_path _s_commit _s_ref _s_name _s_id _s_private _s_account; do
     [ -n "${_s_commit:-}" ] || continue
     _s_cache="$(cache_path_of "$_s_commit" "$_s_id")"
     if [ ! -d "$_s_cache" ]; then
@@ -455,7 +520,8 @@ cmd_install() {
         printf 'fetching its skills took longer than %s seconds\n' "$ROOK_INSTALL_MAX_SECONDS" >> "$_in_work/reasons.txt"
         break
       fi
-      if ! checkout_skill "$_s_repo" "$_s_path" "$_s_commit" "$_s_ref" "$_s_cache" </dev/null; then
+      if ! checkout_skill "$_s_repo" "$_s_path" "$_s_commit" "$_s_ref" "$_s_cache" \
+          "$_s_id" "${_s_name:-$_s_id}" "${_s_private:-}" </dev/null; then
         _in_failed=$((_in_failed + 1))
         printf '%s\n' "$ROOK_FETCH_REASON" >> "$_in_work/reasons.txt"
         printf '  could not fetch %s: %s\n' "${_s_name:-$_s_id}" "$ROOK_FETCH_REASON" >&2

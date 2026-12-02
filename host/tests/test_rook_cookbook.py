@@ -1,4 +1,5 @@
 from __future__ import annotations
+import base64
 import json
 import os
 import shutil
@@ -172,10 +173,22 @@ if __name__ == "__main__":
     unittest.main()
 
 
+GIT_SHIM = """#!/bin/sh
+printf '%s\\n' "$*" >> "$ROOK_TEST_GIT_ARGV"
+exec "$ROOK_TEST_REAL_GIT" "$@"
+"""
+
+
 class CookbookFetchTest(RookHomeTest):
-    """A cookbook whose skill lives in a private repository this machine has no credentials for: the install
-    fails at once, saying which repository and why, on its standard error and in its result file, and leaves
-    the project as it was."""
+    """A cookbook whose skill lives in a private repository, which asks for credentials and refuses any it is
+    given: the token of the GitHub account the rook's user chose for the skill is asked of roost and reaches
+    git through its environment, never its command line; a private skill with no account fails the install
+    at once, naming it, before anything is fetched; a public one is fetched without asking. Every failure
+    says which skill or repository and why, on standard error and in the result file, and leaves the project
+    as it was."""
+
+    REAL_GIT = shutil.which("git")
+    TOKEN = "ghp_chosen_account_token"
 
     def setUp(self) -> None:
         super().setUp()
@@ -185,27 +198,93 @@ class CookbookFetchTest(RookHomeTest):
         bin_dir = self.home / ".local" / "bin"
         bin_dir.mkdir(parents=True)
         (bin_dir / "rook-client").symlink_to(HOST_ROOT / "bin" / "rook-client")
-        self.project = self.home / "project"
-        self.project.mkdir()
-
-    def test_a_private_repository_without_credentials_fails_the_install_at_once_with_its_name(self) -> None:
-        result = self.home / "result.json"
-        map_environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
-        map_environment.update({
+        shim_dir = self.home / "shim"
+        shim_dir.mkdir()
+        (shim_dir / "git").write_text(GIT_SHIM)
+        (shim_dir / "git").chmod(0o755)
+        self.git_argv = self.home / "git-argv.txt"
+        self.map_environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
+        self.map_environment.update({
             "XDG_DATA_HOME": str(self.home / "data"),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
+            "PATH": f"{shim_dir}:{os.environ['PATH']}",
+            "ROOK_TEST_REAL_GIT": str(self.REAL_GIT),
+            "ROOK_TEST_GIT_ARGV": str(self.git_argv),
         })
+        self.project = self.home / "project"
+        self.project.mkdir()
+        self.result = self.home / "result.json"
+
+    def install_fails(self, reason: str) -> subprocess.CompletedProcess[str]:
         installed = subprocess.run(
-            ["sh", str(COOKBOOK_TOOL), "install", "private", "--agent", "claude", "--project", str(self.project), "--quiet", "--result", str(result)],
-            env=map_environment,
+            ["sh", str(COOKBOOK_TOOL), "install", "private", "--agent", "claude", "--project", str(self.project), "--quiet", "--result", str(self.result)],
+            env=self.map_environment,
             capture_output=True,
             text=True,
             timeout=60,
             check=False,
         )
-        reason = "could not install cookbook private: needs 127.0.0.1 access to owner/secret: no credentials on this machine"
-        self.assertEqual(installed.returncode, 1)
+        self.assertEqual(installed.returncode, 1, installed.stderr)
         self.assertIn(reason, installed.stderr)
-        self.assertEqual(json.loads(result.read_text()), {"status": "failed", "reason": reason})
+        self.assertEqual(json.loads(self.result.read_text()), {"status": "failed", "reason": reason})
         self.assertFalse((self.project / ".claude").exists())
+        return installed
+
+    def git_fetched(self) -> bool:
+        """Whether git fetched anything, from what it was run with."""
+        return self.git_argv.exists() and " fetch " in self.git_argv.read_text()
+
+    def test_a_skill_of_unknown_privacy_with_no_token_is_fetched_anonymously(self) -> None:
+        self.install_fails("could not install cookbook private: needs 127.0.0.1 access to owner/secret: no credentials on this machine")
+        self.assertIn(f"/v1/credentials/for-skill?skill={self.git_host.SKILL_ID}", self.git_host.list_requests)
+        self.assertEqual(set(self.git_host.list_git_authorizations), {""})
+
+    def test_a_private_skill_is_fetched_with_the_token_of_the_account_chosen_for_it(self) -> None:
+        self.git_host.private = True
+        self.git_host.github_account = "octo"
+        self.git_host.token = self.TOKEN
+        self.install_fails("could not install cookbook private: needs 127.0.0.1 access to owner/secret: the token of the GitHub account chosen for it was refused")
+        self.assertIn(f"/v1/credentials/for-skill?skill={self.git_host.SKILL_ID}", self.git_host.list_requests)
+        basic = "Basic " + base64.b64encode(f"x-access-token:{self.TOKEN}".encode()).decode()
+        self.assertIn(basic, self.git_host.list_git_authorizations)
+        self.assertTrue(self.git_fetched())
+        self.assertNotIn(self.TOKEN, self.git_argv.read_text())
+
+    def test_a_private_skill_with_no_account_chosen_fails_at_once_naming_it(self) -> None:
+        self.git_host.private = True
+        self.install_fails(f"could not install cookbook private: {self.git_host.missing_message}")
+        self.assertEqual(self.git_host.list_git_authorizations, [])
+        self.assertFalse(self.git_fetched())
+
+    def test_a_private_skill_whose_account_gives_no_token_fails_without_fetching(self) -> None:
+        self.git_host.private = True
+        self.git_host.github_account = "octo"
+        self.install_fails(f"could not install cookbook private: {self.git_host.missing_message}")
+        self.assertEqual(self.git_host.list_git_authorizations, [])
+        self.assertFalse(self.git_fetched())
+
+    def test_a_private_skill_read_with_a_token_from_before_accounts_is_still_fetched(self) -> None:
+        self.git_host.private = True
+        self.git_host.token = self.TOKEN
+        self.install_fails("could not install cookbook private: needs 127.0.0.1 access to owner/secret: the token of the GitHub account chosen for it was refused")
+        basic = "Basic " + base64.b64encode(f"x-access-token:{self.TOKEN}".encode()).decode()
+        self.assertIn(basic, self.git_host.list_git_authorizations)
+
+    def test_a_skill_unresolved_for_want_of_an_account_fails_the_install_at_once(self) -> None:
+        self.git_host.private = False
+        reason = (
+            "skill b is in a private repository (https://github.com/o/b) and you have no GitHub account chosen"
+            " for it: in RollRook, choose the GitHub account that reads it"
+        )
+        self.git_host.list_unresolved = [{"skill_id": "s-b", "pin": "latest", "reason": reason, "error": "GitHubAccountMissingError"}]
+        self.install_fails(f"could not install cookbook private: {reason}")
+        self.assertEqual(self.git_host.list_git_authorizations, [])
+        self.assertFalse(self.git_fetched())
+
+    def test_a_public_skill_is_fetched_without_asking_for_a_token(self) -> None:
+        self.git_host.private = False
+        self.git_host.token = self.TOKEN
+        self.install_fails("could not install cookbook private: needs 127.0.0.1 access to owner/secret: no credentials on this machine")
+        self.assertFalse(self.git_host.asked_for_token())
+        self.assertEqual(set(self.git_host.list_git_authorizations), {""})
