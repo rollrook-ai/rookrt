@@ -1463,6 +1463,15 @@ class CodeAgentAccountsTest(RookHomeTest):
         self.assertEqual(list_accounts[-1], {
             "harness": "agy", "account": "", "email": "", "installed": True, "logged_in": False, "default": True, "primary": True,
         })
+        log = home / ".gemini" / "antigravity-cli" / "cli.log"
+        log.parent.mkdir(parents=True)
+        log.write_text(
+            "I1201 OAuth: authenticated successfully as old@example.com\n"
+            "I1202 OAuth: authenticated successfully as new@example.com\nI1202 later\n"
+        )
+        with mock.patch.object(rook_link.shutil, "which", return_value=None), \
+                mock.patch.object(rook_link.CodeAgentAccounts, "_is_agy_signed_in", return_value=True):
+            self.assertEqual(rook_link.CodeAgentAccounts.discover(home)[-1]["email"], "new@example.com")
         with self.assertRaises(rook_link.RookLinkError):
             rook_link.CodeAgentAccounts.make_default("agy", "~/.gemini-work")
         with self.assertRaisesRegex(rook_link.RookLinkError, "/logout"):

@@ -401,6 +401,9 @@ class CodeAgentAccounts:
     """Where macOS keeps Antigravity's sign-in: the keychain item's service and account."""
     ACCOUNTS_AGY_KEYCHAIN = ("gemini", "antigravity")
     ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS = 5
+    """The log Antigravity writes as it runs, whose latest sign-in line names the account it signed in as."""
+    ACCOUNTS_AGY_LOG = ".gemini/antigravity-cli/cli.log"
+    ACCOUNTS_AGY_SIGNED_IN = re.compile(r"authenticated successfully as (\S+@[^\s,]+)")
     ACCOUNTS_AGY_SIGNIN = "sign in to Antigravity by running agy in a terminal on this machine"
     ACCOUNTS_AGY_SIGNOUT = "Antigravity signs out only from inside agy, with /logout"
     ACCOUNTS_CLAUDE_STATE = ".claude.json"
@@ -452,7 +455,7 @@ class CodeAgentAccounts:
             list_accounts.append({
                 "harness": cls.ACCOUNTS_AGY,
                 "account": "",
-                "email": "",
+                "email": cls._agy_email(home),
                 "installed": True,
                 "logged_in": cls._is_agy_signed_in(),
             })
@@ -543,6 +546,23 @@ class CodeAgentAccounts:
         if pattern is None or not pattern.fullmatch(account):
             raise RookLinkError(f"not an account of {harness}: {account!r}")
         return {cls.ACCOUNTS_FOLDER_ENV[harness]: os.path.expanduser(account)}
+
+    @classmethod
+    def _agy_email(cls, home: Path) -> str:
+        """The account the latest sign-in in Antigravity's log names, empty when it names none.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            the email address, or empty
+        """
+        try:
+            text = (home / cls.ACCOUNTS_AGY_LOG).read_text(errors="replace")
+        except OSError:
+            return ""
+        list_found = cls.ACCOUNTS_AGY_SIGNED_IN.findall(text)
+        return list_found[-1] if list_found else ""
 
     @classmethod
     def _codex_account(cls, folder: Path, account: str, is_installed: bool) -> dict[str, object]:
