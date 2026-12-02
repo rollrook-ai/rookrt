@@ -488,6 +488,73 @@ class SessionUploadTest(QueueAndSendTest):
         self.assertEqual(chunk.data, path_transcript.read_bytes())
 
 
+"""A stand-in for curl that logs each request rook-session makes, with its body, and answers it as a roost
+holding nothing yet."""
+FAKE_CURL = r"""#!/usr/bin/env python3
+import json, os, sys
+list_args = sys.argv[1:]
+body = None
+if "--data-binary" in list_args:
+    with open(list_args[list_args.index("--data-binary") + 1][1:], encoding="utf-8") as handle:
+        body = handle.read()
+with open(os.environ["FAKE_CURL_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"method": list_args[list_args.index("-X") + 1], "url": list_args[-1], "body": body}) + "\n")
+with open(list_args[list_args.index("-o") + 1], "w", encoding="utf-8") as response:
+    response.write(json.dumps({"cursor": 0}))
+sys.stdout.write("200")
+"""
+
+
+class AgySessionUploadTest(RookHomeTest):
+    """`rook-session` sending an Antigravity conversation's transcript, found where Antigravity keeps it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.home / "stubs" / "curl").write_text(FAKE_CURL)
+        (self.home / "stubs" / "curl").chmod(0o755)
+        self.requests = self.home / "curl-requests.jsonl"
+        (self.home / "config" / "rook" / "connect.json").write_text(json.dumps({"base_url": "http://roost", "token": "t"}))
+        self.transcript = self.home / ".gemini" / "antigravity-cli" / "brain" / SESSION / ".system_generated" / "logs" / "transcript_full.jsonl"
+        self.transcript.parent.mkdir(parents=True)
+        self.transcript.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>hi</USER_REQUEST>"}) + "\n")
+
+    def rook_session(self, *list_args: str) -> None:
+        map_env = {**os.environ, "FAKE_CURL_LOG": str(self.requests)}
+        subprocess.run(["sh", str(HOST_ROOT / "bin" / "rook-session"), *list_args], env=map_env, check=True, timeout=60)
+
+    def sent(self) -> list[dict[str, object]]:
+        return [json.loads(line) for line in self.requests.read_text().splitlines()]
+
+    def test_a_stop_sends_the_conversations_transcript_as_agys(self) -> None:
+        payload = self.home / "payload.json"
+        payload.write_text(json.dumps({
+            "conversationId": SESSION,
+            "hookEventName": "Stop",
+            "cwd": str(self.home),
+            "transcriptPath": str(self.transcript),
+        }))
+        self.rook_session("run-upload", "agy", str(payload))
+        [begin, data] = self.sent()
+        self.assertEqual(begin["url"], f"http://roost/v1/sessions/{SESSION}/begin")
+        map_begin = json.loads(begin["body"])
+        self.assertEqual(map_begin["agent"], "agy")
+        self.assertEqual(map_begin["transcript_path"], str(self.transcript))
+        self.assertEqual(map_begin["account"], {"uuid": None, "email": None, "label": None})
+        self.assertEqual(data["url"], f"http://roost/v1/sessions/{SESSION}/data?offset=0")
+        self.assertEqual(data["body"], self.transcript.read_text())
+
+    def test_a_payload_without_its_transcript_finds_it_by_the_conversation(self) -> None:
+        payload = self.home / "payload.json"
+        payload.write_text(json.dumps({"conversationId": SESSION, "hookEventName": "SessionStart"}))
+        self.rook_session("run-upload", "agy", str(payload))
+        self.assertEqual(json.loads(self.sent()[0]["body"])["transcript_path"], str(self.transcript))
+
+    def test_adopting_pushes_conversations_under_way(self) -> None:
+        self.rook_session("adopt", "--quiet")
+        self.assertEqual([request["url"] for request in self.sent()][:1], [f"http://roost/v1/sessions/{SESSION}/begin"])
+        self.assertEqual(json.loads(self.sent()[0]["body"])["agent"], "agy")
+
+
 class AgentCommandsTest(QueueAndSendTest):
     """`rook agent` against a roost of the test's own."""
 
