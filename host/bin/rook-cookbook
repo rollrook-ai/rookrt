@@ -29,7 +29,7 @@ ROOK_LOG="$ROOK_STATE_DIR/cookbook.log"
 ROOK_PANE_OPT='@rook-cookbook-pane'
 ROOK_INJECTED_OPT='@rook-cookbook-injected'
 ROOK_ARGS_OPT='@rook-cookbook-args'
-ROOK_AGENTS='claude codex gemini'
+ROOK_AGENTS='claude codex agy'
 ROOK_HTTP_TIMEOUT=60
 ROOK_GIT_TIMEOUT=120
 ROOK_LOG_MAX_LINES=2000
@@ -67,14 +67,14 @@ EOF
 # ─── where each agent reads project skills from ───────────────────────
 # claude code scans .claude/skills. codex scans .agents/skills, from the
 # working directory up to the repository root — .codex/skills is its old
-# path and is no longer read. gemini-cli scans .gemini/skills and also
-# honours .agents/skills as an alias of the same standard, so it shares
-# codex's directory rather than getting a second copy.
+# path and is no longer read. Antigravity (agy) reads a workspace's skills
+# from .agents/skills too, so it shares codex's directory rather than
+# getting a second copy.
 agent_skills_dir() {
   case "$1" in
     claude) printf '.claude/skills' ;;
     codex)  printf '.agents/skills' ;;
-    gemini) printf '.agents/skills' ;;
+    agy)    printf '.agents/skills' ;;
     *)      return 1 ;;
   esac
 }
@@ -642,6 +642,11 @@ $_ec_prompt"
 Its skills are installed under $_ec_project/$_ec_rel and are available now:
 $_ec_roster"
   fi
+  # Antigravity takes it as a system message added to the conversation.
+  if [ "$_ec_agent" = agy ]; then
+    printf '{"injectSteps":[{"systemMessage":{"systemMessage":"%s"}}]}\n' "$(json_escape_multiline "$_ec_text")"
+    return 0
+  fi
   printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"%s"}}\n' \
     "$_ec_event" "$(json_escape_multiline "$_ec_text")"
   return 0
@@ -779,6 +784,7 @@ pick_pause() {
 report_cookbook() {
   # report_cookbook <payload-file> <cookbook-id>
   _rp_session="$(json_scalar "$1" session_id)"
+  [ -n "$_rp_session" ] || _rp_session="$(json_scalar "$1" conversationId)"
   [ -n "$_rp_session" ] || return 0
   "$HOME/.local/bin/rook-client" event cookbook "$_rp_session" "$ROOK_RESOLVED_DIR/$2.json" \
     >/dev/null 2>&1 || true

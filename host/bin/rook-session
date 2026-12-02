@@ -5,7 +5,7 @@
 #   rook-session connect <host> <port> --token <t> [--tls] [--insecure] [--no-email]
 #   rook-session disconnect
 #   rook-session status
-#   rook-session upload <claude|codex>    hook entry point; payload on stdin
+#   rook-session upload <claude|codex|agy>  hook entry point; payload on stdin
 #   rook-session flush                    retry whatever is behind
 #
 # The server, not this script, is the authority on how much of a
@@ -36,6 +36,10 @@ ROOK_HTTP_TIMEOUT=60
 ROOK_LOCK_STALE_MINUTES=10
 ROOK_ADOPT_WINDOW_MINUTES=240
 ROOK_ADOPT_MAX=50
+# Antigravity keeps each conversation's transcript in a folder of its own,
+# named for the conversation.
+ROOK_AGY_BRAIN="$HOME/.gemini/antigravity-cli/brain"
+ROOK_AGY_TRANSCRIPT=".system_generated/logs/transcript_full.jsonl"
 
 # The log is opened by redirection in several places, and a redirection
 # that cannot be opened makes the command it is attached to fail without
@@ -56,7 +60,7 @@ Usage:
   rook-session status
   rook-session flush
   rook-session adopt [--all | --since-minutes <n>]
-  rook-session upload <claude|codex>     hook entry point; payload on stdin
+  rook-session upload <claude|codex|agy> hook entry point; payload on stdin
 EOF
   exit 1
 }
@@ -185,7 +189,9 @@ api() {
 # ─── the agent's logged-in account ────────────────────────────────────
 # Only codex records the account in the transcript itself; Claude Code's
 # transcript carries no identity at all, so its account is read out of
-# the CLI's own config next to it.
+# the CLI's own config next to it. Antigravity keeps its one account in
+# the system keyring and says nothing of it in its files, so its sessions
+# go up with no account.
 account_json() {
   # account_json <agent> <transcript>
   _acct_uuid=""
@@ -239,6 +245,10 @@ find_transcript() {
       find "${CODEX_HOME:-$HOME/.codex}/sessions" -type f -name "*$2.jsonl" 2>/dev/null |
         head -1
       ;;
+    agy)
+      _ft_path="$ROOK_AGY_BRAIN/$2/$ROOK_AGY_TRANSCRIPT"
+      [ -f "$_ft_path" ] && printf '%s\n' "$_ft_path"
+      ;;
   esac
 }
 
@@ -267,6 +277,10 @@ adopt_scan() {
       _as_root="${CODEX_HOME:-$HOME/.codex}/sessions"
       _as_name='rollout-*.jsonl'
       ;;
+    agy)
+      _as_root="$ROOK_AGY_BRAIN"
+      _as_name="${ROOK_AGY_TRANSCRIPT##*/}"
+      ;;
     *) return 0 ;;
   esac
   [ -d "$_as_root" ] || return 0
@@ -293,6 +307,10 @@ adopt_session_id() {
       printf '%s' "$_ai_base" |
         sed -n 's/^rollout-.*-\([0-9a-fA-F]\{8\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{12\}\)$/\1/p'
       ;;
+    agy)
+      _ai_rel="${2#"$ROOK_AGY_BRAIN"/}"
+      printf '%s' "${_ai_rel%%/*}"
+      ;;
   esac
 }
 
@@ -311,7 +329,7 @@ ledger_size_of() {
 
 adopt_backlog() {
   ROOK_ADOPT_UPLOADED=0
-  for _ab_agent in claude codex; do
+  for _ab_agent in claude codex agy; do
     adopt_scan "$_ab_agent" > "$ROOK_WORK/adopt-$_ab_agent"
     while IFS= read -r _ab_file; do
       [ -n "$_ab_file" ] && [ -f "$_ab_file" ] || continue
@@ -591,7 +609,7 @@ cmd_upload() {
   # fail the agent, so stdin is drained to a file and the real work is
   # handed to a detached copy of this script.
   _agent="${1:-}"
-  case "$_agent" in claude|codex) ;; *) exit 0 ;; esac
+  case "$_agent" in claude|codex|agy) ;; *) exit 0 ;; esac
   # A copy of an agent made to answer a debugger's question is not a session of its own.
   [ -z "${ROOK_AGENT_COPY:-}" ] || exit 0
   [ -f "$ROOK_CONNECT_FILE" ] || exit 0
@@ -617,11 +635,15 @@ cmd_run_upload() {
   trap 'rm -rf "$ROOK_WORK"; rm -f "$_payload"' EXIT HUP INT TERM
   load_connection || exit 0
 
+  # Antigravity names the same fields its own way.
   _session_id="$(json_get "$_payload" session_id)"
+  [ -n "$_session_id" ] || _session_id="$(json_get "$_payload" conversationId)"
   [ -n "$_session_id" ] || exit 0
   _event="$(json_get "$_payload" hook_event_name)"
+  [ -n "$_event" ] || _event="$(json_get "$_payload" hookEventName)"
   _cwd="$(json_get "$_payload" cwd)"
   _transcript="$(json_get "$_payload" transcript_path)"
+  [ -n "$_transcript" ] || _transcript="$(json_get "$_payload" transcriptPath)"
   if [ -z "$_transcript" ] || [ ! -f "$_transcript" ]; then
     _transcript="$(find_transcript "$_agent" "$_session_id")"
   fi

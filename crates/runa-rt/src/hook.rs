@@ -33,15 +33,63 @@ impl Hook {
     pub const HOOK_WAIT_ENV: &'static str = "RUNA_RT_HOOK_WAIT";
     /// How much of a subagent's transcript is read for the job its prompt names.
     pub const HOOK_TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
+    /// The event Antigravity fires before each model call; its first of a turn carries the prompt.
+    pub const HOOK_AGY_INVOCATION: &'static str = "PreInvocation";
+    /// Antigravity's payload fields, by the names Claude Code gives them.
+    pub const HOOK_AGY_FIELDS: [(&'static str, &'static str); 5] = [
+        ("session_id", "conversationId"),
+        ("hook_event_name", "hookEventName"),
+        ("transcript_path", "transcriptPath"),
+        ("model", "modelName"),
+        ("prompt", "lastUserInput"),
+    ];
 
-    /// A hook from its payload, the event given or else the payload's own.
+    /// A hook from its payload, the event given or else the payload's own. Antigravity's payload
+    /// is read as Claude Code's: its fields by their names (`conversationId` as `session_id`), its
+    /// tool call as `tool_name` and `tool_input`, and the first model call of a turn
+    /// (`PreInvocation` with `invocationNum` 0) as the prompt arriving.
     pub fn new(harness: Harness, event: Option<String>, payload: Json) -> Hook {
-        let event = event.unwrap_or_else(|| Hook::text(&payload, "hook_event_name"));
+        let payload = if harness == Harness::Agy {
+            Hook::agy_shaped(payload)
+        } else {
+            payload
+        };
+        let mut event = event.unwrap_or_else(|| Hook::text(&payload, "hook_event_name"));
+        if harness == Harness::Agy
+            && event == Hook::HOOK_AGY_INVOCATION
+            && payload["invocationNum"].as_u64() == Some(0)
+        {
+            event = Hook::HOOK_PROMPT.to_string();
+        }
         Hook {
             harness,
             event,
             payload,
         }
+    }
+
+    /// An Antigravity payload with Claude Code's names added for what it says; a field already
+    /// named so is kept.
+    fn agy_shaped(payload: Json) -> Json {
+        let Json::Object(mut map_payload) = payload else {
+            return payload;
+        };
+        for (name, agy_name) in Hook::HOOK_AGY_FIELDS {
+            if !map_payload.contains_key(name)
+                && let Some(value) = map_payload.get(agy_name).cloned()
+            {
+                map_payload.insert(name.to_string(), value);
+            }
+        }
+        if let Some(call) = map_payload.get("toolCall").cloned() {
+            map_payload
+                .entry("tool_name")
+                .or_insert_with(|| call["name"].clone());
+            map_payload
+                .entry("tool_input")
+                .or_insert_with(|| call["args"].clone());
+        }
+        Json::Object(map_payload)
     }
 
     /// Read a payload from stdin; anything that is not a JSON object reads as an empty one.
@@ -223,6 +271,9 @@ impl Hook {
             self.event.as_str(),
             Hook::HOOK_SESSION_START | Hook::HOOK_PROMPT
         );
+        if self.harness == Harness::Agy {
+            return Hook::agy_output(is_turn_start, reply);
+        }
         if is_turn_start {
             return match &reply.context {
                 Some(context) => json!({
@@ -254,6 +305,35 @@ impl Hook {
         } else {
             Json::Object(map_output).to_string()
         }
+    }
+
+    /// What Antigravity is told: context as a system message added as the turn starts, and the
+    /// next step as the reason to go on as the turn ends. Antigravity shows the user nothing a hook
+    /// prints, so the program's warnings go with the step, and are not shown without one.
+    fn agy_output(is_turn_start: bool, reply: &Reply) -> String {
+        if is_turn_start {
+            return match &reply.context {
+                Some(context) => json!({
+                    "injectSteps": [{"systemMessage": {"systemMessage": context}}]
+                })
+                .to_string(),
+                None => String::new(),
+            };
+        }
+        let Some(text) = &reply.text else {
+            return String::new();
+        };
+        let list_warnings: Vec<String> = reply
+            .list_warnings
+            .iter()
+            .map(|warning| format!("cookbook warning: {warning}"))
+            .collect();
+        let reason = if list_warnings.is_empty() {
+            text.clone()
+        } else {
+            format!("{}\n\n{text}", list_warnings.join("\n"))
+        };
+        json!({"decision": "continue", "reason": reason}).to_string()
     }
 
     /// The tokens the agent's turn used, read from its transcript past where the run's last `Stop`
@@ -290,6 +370,7 @@ impl Hook {
         let harness = match self.harness {
             Harness::Claude => AgentHarness::Claude,
             Harness::Codex => AgentHarness::Codex,
+            Harness::Agy => AgentHarness::Agy,
         };
         let mut record = AgentRecord {
             harness: Some(self.harness.name().to_string()),

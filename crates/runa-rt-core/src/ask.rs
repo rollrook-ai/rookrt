@@ -47,6 +47,9 @@ pub enum AskError {
     /// The agent runs in Codex.
     #[error("asking a copy of a Codex agent is not supported yet; tell the agent instead")]
     Codex,
+    /// The agent runs in Antigravity.
+    #[error("asking a copy of an Antigravity agent is not supported yet; tell the agent instead")]
+    Agy,
     /// The agent runs in a harness runa-rt does not know, or none it has been told of.
     #[error("asking a copy of the agent needs Claude Code, and the run's agent runs in {harness}")]
     UnknownHarness {
@@ -143,6 +146,7 @@ impl AgentAsk {
         match harness_name.as_deref().and_then(AgentHarness::named) {
             Some(AgentHarness::Claude) => {}
             Some(AgentHarness::Codex) => return Err(AskError::Codex),
+            Some(AgentHarness::Agy) => return Err(AskError::Agy),
             None => {
                 return Err(AskError::UnknownHarness {
                     harness: harness_name.unwrap_or_else(|| "no harness it has named".to_string()),

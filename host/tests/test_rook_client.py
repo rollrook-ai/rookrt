@@ -36,6 +36,16 @@ LOADER.exec_module(rook_client)
 
 SESSION = "a07f54b5-e80e-467c-a551-073b8b330911"
 
+"""A stand-in for Antigravity's `agy`, first on PATH in every test, so no test runs the real one: it logs how it
+was called, and installs and uninstalls a plugin as agy does, under the fake home."""
+FAKE_AGY = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/agy-calls"
+case "$1 $2" in
+  "plugin install") mkdir -p "$HOME/.gemini/config/plugins/rook" && cp "$3"/*.json "$HOME/.gemini/config/plugins/rook/" ;;
+  "plugin uninstall") rm -rf "$HOME/.gemini/config/plugins/$3" ;;
+esac
+"""
+
 
 class RookHomeTest(unittest.TestCase):
     """A fake home for rook's configuration and state, outside tmux."""
@@ -55,6 +65,11 @@ class RookHomeTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("TMUX_PANE", None)
+        stubs = self.home / "stubs"
+        stubs.mkdir()
+        (stubs / "agy").write_text(FAKE_AGY)
+        (stubs / "agy").chmod(0o755)
+        os.environ["PATH"] = f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}"
         (self.home / "config" / "rook").mkdir(parents=True)
         (self.home / "config" / "rook" / "config.json").write_text(json.dumps({"name": "studio"}))
 
@@ -149,6 +164,77 @@ class HookEventMapperTest(RookHomeTest):
         self.assertEqual(rook_client.HookEventMapper("claude", {"hook_event_name": "Stop"}).events(), [])
 
 
+class AgyHookTest(RookHomeTest):
+    """Antigravity's hooks read as Claude Code's: its names, its prompt as the first model call of a turn, and
+    a failed turn by how it stopped."""
+
+    def agy_events(self, event: str, **map_fields: object) -> list[dict[str, object]]:
+        map_payload = rook_client.AgyHook.claude_shaped({"conversationId": SESSION, "hookEventName": event, **map_fields})
+        return rook_client.HookEventMapper("agy", map_payload).events()
+
+    def states(self, event: str, **map_fields: object) -> list[object]:
+        return [item["detail"]["state"] for item in self.agy_events(event, **map_fields) if item["verb"] == "state"]
+
+    def test_a_session_start_names_its_conversation_harness_and_transcript(self) -> None:
+        transcript = "/home/u/.gemini/antigravity-cli/brain/x/.system_generated/logs/transcript_full.jsonl"
+        [event] = self.agy_events("SessionStart", cwd=str(self.home), transcriptPath=transcript, modelName="gemini-4")
+        self.assertEqual(event["verb"], "started")
+        self.assertEqual(event["actor"], {"kind": "agent", "id": SESSION})
+        self.assertEqual(event["detail"]["harness"], "agy")
+        self.assertEqual(event["detail"]["transcript_path"], transcript)
+        self.assertEqual(event["detail"]["model"], "gemini-4")
+
+    def test_the_first_model_call_of_a_turn_is_the_prompt_and_the_later_ones_work(self) -> None:
+        self.assertEqual(self.states("PreInvocation", invocationNum=0, lastUserInput="go"), ["thinking"])
+        self.assertEqual(self.states("PreInvocation", invocationNum=3), ["working"])
+        self.assertEqual(self.states("PostToolUse", toolCall={"name": "run_command", "args": {}}), ["working"])
+        self.assertEqual(self.states("PostInvocation", invocationNum=3), [])
+
+    def test_a_turn_ends_done_or_on_a_failure_by_how_it_stopped(self) -> None:
+        self.assertEqual(self.states("Stop", terminationReason="NO_TOOL_CALL", error=""), ["done"])
+        self.assertEqual(self.states("Stop", terminationReason="USER_CANCELED", error=""), ["done"])
+        self.assertEqual(self.states("Stop", terminationReason="ERROR", error="model unreachable"), ["error"])
+        self.assertEqual(self.states("Stop", terminationReason="ERROR", error="quota exhausted"), ["rate_limited"])
+
+    def test_writing_a_skill_updates_it_whatever_the_tool_calls_the_file(self) -> None:
+        path = f"{self.home}/repo/.agents/skills/release/SKILL.md"
+        list_events = self.agy_events("PostToolUse", toolCall={"name": "write_to_file", "args": {"TargetFile": path}})
+        [event] = [item for item in list_events if item["verb"] == "updated"]
+        self.assertEqual(event["object"], {"kind": "skill", "name": "release"})
+        self.assertEqual(event["detail"]["path"], path)
+
+    def test_the_payload_keeps_antigravitys_fields_beside(self) -> None:
+        map_shaped = rook_client.AgyHook.claude_shaped(
+            {"conversationId": SESSION, "hookEventName": "PreInvocation", "invocationNum": 0, "lastUserInput": "go"}
+        )
+        self.assertEqual(map_shaped["hook_event_name"], "UserPromptSubmit")
+        self.assertEqual(map_shaped["prompt"], "go")
+        self.assertEqual(map_shaped["invocationNum"], 0)
+
+    def run_hook(self, map_payload: dict[str, object]) -> str:
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"conversationId": SESSION, **map_payload}))), \
+                mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(rook_client.RookClient, "start_sender"):
+            self.assertEqual(rook_client.RookClient.hook("agy"), 0)
+        return stdout.getvalue()
+
+    def test_the_messages_held_for_a_session_keep_it_going_as_its_turn_ends(self) -> None:
+        self.assertEqual(self.run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}), "")
+        rook_client.Mailbox.put(SESSION, "d-1", "the api is up")
+        rook_client.Mailbox.put(SESSION, "d-2", "ship it")
+        output = json.loads(self.run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}))
+        self.assertEqual(output, {"decision": "continue", "reason": "the api is up\n\n---\n\nship it"})
+        self.assertEqual(self.run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}), "")
+
+    def test_a_session_rook_did_not_start_is_answered_with_nothing(self) -> None:
+        rook_client.Mailbox.put(SESSION, "d-1", "the api is up")
+        with mock.patch.dict(os.environ, {"ROOK_SESSION": ""}):
+            os.environ.pop("TMUX", None)
+            self.assertEqual(self.run_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}), "")
+        self.assertFalse(rook_client.RookPaths.queue_file().exists())
+
+
 class EntrypointTest(RookHomeTest):
     """Which Claude Code sessions rook reports, by how they were started."""
 
@@ -187,6 +273,10 @@ class EntrypointTest(RookHomeTest):
         self.assertFalse(rook_client.RookClient.reports_session("claude", str(transcript)))
         rook_client.RookConfig.update({"entrypoints": ["cli", "raft"]})
         self.assertTrue(rook_client.RookClient.reports_session("claude", str(transcript)))
+
+    def test_an_antigravity_transcript_is_of_the_conversation_its_folder_names(self) -> None:
+        transcript = self.home / ".gemini" / "antigravity-cli" / "brain" / SESSION / ".system_generated" / "logs" / "transcript_full.jsonl"
+        self.assertEqual(rook_client.RookClient.session_id_of_transcript(transcript), SESSION)
 
     def test_a_transcript_of_a_session_rook_never_noted_is_left_out(self) -> None:
         transcript = self.home / f"rollout-2026-11-17T10-00-00-{SESSION}.jsonl"
@@ -229,6 +319,21 @@ class TranscriptLinesTest(unittest.TestCase):
         self.assertEqual(
             rook_client.TranscriptLines.readable(raw),
             ["[user] fix the login test", "[assistant] Looking.", "[tool Bash] npm test", "[tool shell] rg x"],
+        )
+
+    def test_antigravitys_steps_read_as_turns_and_tool_calls(self) -> None:
+        raw = "\n".join(json.dumps(line) for line in [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nfix the login test\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "hmm", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "npm test", "WaitMsBeforeAsync": 5000}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "content": "Created At: now"},
+            {"step_index": 3, "type": "SYSTEM_MESSAGE", "content": "The following is a <SYSTEM_MESSAGE>"},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "Fixed."},
+        ]).encode()
+        self.assertEqual(
+            rook_client.TranscriptLines.readable(raw),
+            ["[user] fix the login test", "[tool run_command] npm test", "[assistant] Fixed."],
         )
 
 
@@ -381,6 +486,73 @@ class SessionUploadTest(QueueAndSendTest):
         self.upload(path_transcript)
         chunk = server.default_space().store.read_transcript(session_id=SESSION, offset=0, limit=None)
         self.assertEqual(chunk.data, path_transcript.read_bytes())
+
+
+"""A stand-in for curl that logs each request rook-session makes, with its body, and answers it as a roost
+holding nothing yet."""
+FAKE_CURL = r"""#!/usr/bin/env python3
+import json, os, sys
+list_args = sys.argv[1:]
+body = None
+if "--data-binary" in list_args:
+    with open(list_args[list_args.index("--data-binary") + 1][1:], encoding="utf-8") as handle:
+        body = handle.read()
+with open(os.environ["FAKE_CURL_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"method": list_args[list_args.index("-X") + 1], "url": list_args[-1], "body": body}) + "\n")
+with open(list_args[list_args.index("-o") + 1], "w", encoding="utf-8") as response:
+    response.write(json.dumps({"cursor": 0}))
+sys.stdout.write("200")
+"""
+
+
+class AgySessionUploadTest(RookHomeTest):
+    """`rook-session` sending an Antigravity conversation's transcript, found where Antigravity keeps it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.home / "stubs" / "curl").write_text(FAKE_CURL)
+        (self.home / "stubs" / "curl").chmod(0o755)
+        self.requests = self.home / "curl-requests.jsonl"
+        (self.home / "config" / "rook" / "connect.json").write_text(json.dumps({"base_url": "http://roost", "token": "t"}))
+        self.transcript = self.home / ".gemini" / "antigravity-cli" / "brain" / SESSION / ".system_generated" / "logs" / "transcript_full.jsonl"
+        self.transcript.parent.mkdir(parents=True)
+        self.transcript.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>hi</USER_REQUEST>"}) + "\n")
+
+    def rook_session(self, *list_args: str) -> None:
+        map_env = {**os.environ, "FAKE_CURL_LOG": str(self.requests)}
+        subprocess.run(["sh", str(HOST_ROOT / "bin" / "rook-session"), *list_args], env=map_env, check=True, timeout=60)
+
+    def sent(self) -> list[dict[str, object]]:
+        return [json.loads(line) for line in self.requests.read_text().splitlines()]
+
+    def test_a_stop_sends_the_conversations_transcript_as_agys(self) -> None:
+        payload = self.home / "payload.json"
+        payload.write_text(json.dumps({
+            "conversationId": SESSION,
+            "hookEventName": "Stop",
+            "cwd": str(self.home),
+            "transcriptPath": str(self.transcript),
+        }))
+        self.rook_session("run-upload", "agy", str(payload))
+        [begin, data] = self.sent()
+        self.assertEqual(begin["url"], f"http://roost/v1/sessions/{SESSION}/begin")
+        map_begin = json.loads(begin["body"])
+        self.assertEqual(map_begin["agent"], "agy")
+        self.assertEqual(map_begin["transcript_path"], str(self.transcript))
+        self.assertEqual(map_begin["account"], {"uuid": None, "email": None, "label": None})
+        self.assertEqual(data["url"], f"http://roost/v1/sessions/{SESSION}/data?offset=0")
+        self.assertEqual(data["body"], self.transcript.read_text())
+
+    def test_a_payload_without_its_transcript_finds_it_by_the_conversation(self) -> None:
+        payload = self.home / "payload.json"
+        payload.write_text(json.dumps({"conversationId": SESSION, "hookEventName": "SessionStart"}))
+        self.rook_session("run-upload", "agy", str(payload))
+        self.assertEqual(json.loads(self.sent()[0]["body"])["transcript_path"], str(self.transcript))
+
+    def test_adopting_pushes_conversations_under_way(self) -> None:
+        self.rook_session("adopt", "--quiet")
+        self.assertEqual([request["url"] for request in self.sent()][:1], [f"http://roost/v1/sessions/{SESSION}/begin"])
+        self.assertEqual(json.loads(self.sent()[0]["body"])["agent"], "agy")
 
 
 class AgentCommandsTest(QueueAndSendTest):
@@ -633,6 +805,10 @@ elif sys.argv[1:3] == ["run", "params"]:
     print(json.dumps({"task": "release", "params": ["version", "notes", "count"], "parameters": [
         {"name": "version", "type": "str", "default": None}, {"name": "notes", "type": None, "default": None},
         {"name": "count", "type": "int", "default": "1"}]}))
+elif sys.argv[1:4] == ["hook", "agy", "Stop"]:
+    print(json.dumps({"decision": "continue", "reason": "[cookbook pb, line 2] Step one."}))
+elif sys.argv[1:4] == ["hook", "agy", "UserPromptSubmit"]:
+    print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "Standing rules of cookbook pb:\n- be brief"}}]}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "Stop":
     print(json.dumps({"decision": "block", "reason": "[cookbook pb, line 2] Step one.", "systemMessage": "cookbook warning: w"}))
 elif sys.argv[1] == "hook" and sys.argv[3] == "UserPromptSubmit":
@@ -738,6 +914,28 @@ class CookbookRunTest(FakeRunaRtTest):
         program = Path(start[start.index("--program") + 1])
         self.assertEqual(json.loads(program.read_text()), {"format": "runa-bin", "id": "pb"})
         self.assertEqual(json.loads(list_calls[2]["stdin"])["hook_event_name"], "Stop")
+
+    def test_an_agy_session_takes_the_runs_rules_and_steps_as_antigravity_does(self) -> None:
+        def agy_hook(map_payload: dict[str, object]) -> str:
+            stdout = io.StringIO()
+            payload = {"conversationId": SESSION, "cwd": str(self.home), **map_payload}
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                    mock.patch.object(sys, "stdout", stdout), \
+                    mock.patch.object(rook_client.RookClient, "start_sender"):
+                self.assertEqual(rook_client.RookClient.hook("agy"), 0)
+            return stdout.getvalue()
+        output = json.loads(agy_hook({"hookEventName": "PreInvocation", "invocationNum": 0, "lastUserInput": "go"}))
+        self.assertIn("- be brief", output["injectSteps"][0]["systemMessage"]["systemMessage"])
+        rook_client.Mailbox.put(SESSION, "d-1", "the api is up")
+        output = json.loads(agy_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}))
+        self.assertEqual(output["decision"], "continue")
+        self.assertIn("the api is up", output["reason"])
+        self.assertIn("Step one.", output["reason"])
+        list_calls = self.list_calls()
+        self.assertEqual([call["argv"][:3] for call in list_calls], [["run", "start", "--program"], ["hook", "agy", "UserPromptSubmit"], ["hook", "agy", "Stop"]])
+        start = list_calls[0]["argv"]
+        self.assertEqual(start[start.index("--harness") + 1], "agy")
+        self.assertEqual(json.loads(list_calls[1]["stdin"])["prompt"], "go")
 
     def test_the_held_messages_and_the_step_go_in_one_reason(self) -> None:
         rook_client.Mailbox.put(SESSION, "d-1", "the api is up")
@@ -863,6 +1061,12 @@ class TeamCommandsTest(QueueAndSendTest):
                 mock.patch.object(rook_client.RookClient, "start_sender"):
             self.assertEqual(rook_client.RookClient.hook(harness), 0)
         return json.loads(stdout.getvalue()) if stdout.getvalue() else None
+
+    def test_a_starting_agy_session_is_told_its_teams_as_a_system_message(self) -> None:
+        output = self.hook_output({"conversationId": "a", "hookEventName": "SessionStart"}, harness="agy")
+        [step] = output["injectSteps"]
+        self.assertIn("Team API (id api), goal: ship v2", step["systemMessage"]["systemMessage"])
+        self.assertIsNone(self.hook_output({"conversationId": "a", "hookEventName": "PreInvocation", "invocationNum": 0}, harness="agy"))
 
     def test_a_starting_codex_session_is_told_its_teams_too(self) -> None:
         output = self.hook_output({"session_id": "a", "hook_event_name": "SessionStart"}, harness="codex")

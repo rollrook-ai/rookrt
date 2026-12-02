@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import platform
 import pwd
 import re
 import shlex
@@ -180,7 +181,7 @@ class PaneTyper:
 
         Args:
             root_pid: the process at the top
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
 
         Returns:
             True when one of them runs it, and when the processes cannot be read
@@ -195,7 +196,7 @@ class PaneTyper:
 
         Args:
             root_pid: the process at the top
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
 
         Returns:
             its words, the program first; empty when none runs it; None when the processes cannot be read
@@ -297,10 +298,17 @@ class CodeAgentAccounts:
     `~/.claude-<name>` that holds a sign-in of its own, and Codex's own and each `~/.codex-<name>` likewise;
     each with who it is signed in as, as the account's own files say, and whether its harness is installed.
     An account's folder is the harness's configuration folder, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names
-    it."""
+    it. Antigravity has one account a machine, as nothing moves its configuration: signed in when the
+    system keyring holds its sign-in, which says nothing of whom; it signs in and out only inside `agy`."""
 
     ACCOUNTS_CLAUDE = "claude"
     ACCOUNTS_CODEX = "codex"
+    ACCOUNTS_AGY = "agy"
+    """Where macOS keeps Antigravity's sign-in: the keychain item's service and account."""
+    ACCOUNTS_AGY_KEYCHAIN = ("gemini", "antigravity")
+    ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS = 5
+    ACCOUNTS_AGY_SIGNIN = "sign in to Antigravity by running agy in a terminal on this machine"
+    ACCOUNTS_AGY_SIGNOUT = "Antigravity signs out only from inside agy, with /logout"
     ACCOUNTS_CLAUDE_STATE = ".claude.json"
     ACCOUNTS_CLAUDE_FOLDERS = ".claude-*"
     ACCOUNTS_CODEX_HOME = ".codex"
@@ -315,7 +323,7 @@ class CodeAgentAccounts:
         ACCOUNTS_CODEX: re.compile(r"~/\.codex-[A-Za-z0-9._-]+"),
     }
     """The harness's own account as a delivery names it explicitly, which is no folder of its own."""
-    ACCOUNTS_OWN = {ACCOUNTS_CLAUDE: "~/.claude", ACCOUNTS_CODEX: "~/.codex"}
+    ACCOUNTS_OWN = {ACCOUNTS_CLAUDE: "~/.claude", ACCOUNTS_CODEX: "~/.codex", ACCOUNTS_AGY: "~/.gemini"}
     """What signs an account out, for each harness."""
     ACCOUNTS_SIGNOUT_COMMANDS = {ACCOUNTS_CLAUDE: ["auth", "logout"], ACCOUNTS_CODEX: ["logout"]}
     ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS = 60
@@ -346,8 +354,16 @@ class CodeAgentAccounts:
         for folder in sorted(home.glob(cls.ACCOUNTS_CODEX_FOLDERS)):
             if folder.is_dir() and ((folder / cls.ACCOUNTS_CODEX_AUTH).exists() or (folder / cls.ACCOUNTS_CODEX_CONFIG).exists()):
                 list_accounts.append(cls._codex_account(folder, f"~/{folder.name}", is_codex_installed))
+        if cls._is_installed(cls.ACCOUNTS_AGY, home):
+            list_accounts.append({
+                "harness": cls.ACCOUNTS_AGY,
+                "account": "",
+                "email": "",
+                "installed": True,
+                "logged_in": cls._is_agy_signed_in(),
+            })
         primary = rook_client.RookConfig.default_harness()
-        for harness in (cls.ACCOUNTS_CLAUDE, cls.ACCOUNTS_CODEX):
+        for harness in (cls.ACCOUNTS_CLAUDE, cls.ACCOUNTS_CODEX, cls.ACCOUNTS_AGY):
             list_own = [map_account for map_account in list_accounts if map_account["harness"] == harness]
             default = cls.own_or_folder(harness, rook_client.RookConfig.default_account(harness))
             if not any(map_account["account"] == default for map_account in list_own):
@@ -368,7 +384,7 @@ class CodeAgentAccounts:
         starts.
 
         Args:
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
             account: the account's folder as a delivery names it; empty or the harness's own folder for its own
 
         Raises:
@@ -385,12 +401,14 @@ class CodeAgentAccounts:
         """Sign an account out with its harness's own command.
 
         Args:
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
             account: the account's folder as a delivery names it; empty or the harness's own folder for its own
 
         Raises:
             RookLinkError: if the folder is not one of the harness's accounts, or signing out failed
         """
+        if harness == cls.ACCOUNTS_AGY:
+            raise RookLinkError(cls.ACCOUNTS_AGY_SIGNOUT)
         map_folder = cls.folder_env(harness, account)
         binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
         if not Path(binary).exists():
@@ -416,7 +434,7 @@ class CodeAgentAccounts:
         """The variable that starts a harness as an account, by its folder.
 
         Args:
-            harness: `claude` or `codex`
+            harness: `claude`, `codex` or `agy`
             account: the account's folder as a delivery names it; empty or the harness's own folder for its own
 
         Returns:
@@ -481,6 +499,26 @@ class CodeAgentAccounts:
     @staticmethod
     def _is_installed(harness: str, home: Path) -> bool:
         return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
+
+    @classmethod
+    def _is_agy_signed_in(cls) -> bool:
+        """Whether Antigravity is signed in: on macOS, whether the keychain holds its sign-in, looked up
+        without reading it; elsewhere, where it may keep it in a keyring or a file of its own, taken as so."""
+        security = shutil.which("security")
+        if platform.system() != "Darwin" or security is None:
+            return True
+        service, account = cls.ACCOUNTS_AGY_KEYCHAIN
+        try:
+            completed = subprocess.run(
+                [security, "find-generic-password", "-s", service, "-a", account],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=cls.ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return completed.returncode == 0
 
 
 class ClaudePrompts:
@@ -638,7 +676,7 @@ class SessionResume:
     """Starts a session again, as the same session, in a new window of the tmux session it ran in, in its
     directory and as its account: when the user asks, or for every session the machine's restart stopped."""
 
-    RESUME_COMMANDS = {"claude": ["claude", "--resume"], "codex": ["codex", "resume"]}
+    RESUME_COMMANDS = {"claude": ["claude", "--resume"], "codex": ["codex", "resume"], "agy": ["agy", "--conversation"]}
     """What a session that was working when the machine restarted is told as it starts again."""
     RESUME_AFTER_RESTART_PROMPT = (
         "The machine restarted while you were working, and rook started this session again. Everything you "
@@ -671,7 +709,7 @@ class SessionResume:
         list_hooks = rook_client.RookHooks.arguments(agent_pane.harness, agent_pane.map_account_env)
         list_parts += [list_words[0], *map(shlex.quote, list_hooks), *list_words[1:], shlex.quote(agent_pane.session_id)]
         if prompt:
-            list_parts += [DeliveryDesk.DESK_END_OF_OPTIONS, shlex.quote(prompt)]
+            list_parts += [DeliveryDesk.first_prompt_flag(agent_pane.harness), shlex.quote(prompt)]
         return " ".join(list_parts)
 
     @classmethod
@@ -880,6 +918,8 @@ class RookSignIn:
     SIGNIN_COMMANDS = {"claude": ["auth", "login"], "codex": ["login", "--device-auth"]}
 
     def __init__(self, harness: str, account: str) -> None:
+        if harness == CodeAgentAccounts.ACCOUNTS_AGY:
+            raise RookLinkError(CodeAgentAccounts.ACCOUNTS_AGY_SIGNIN)
         binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
         if not Path(binary).exists():
             raise RookLinkError(f"{harness} is not installed on this machine")
@@ -1052,13 +1092,15 @@ class FolderTrust:
     TRUST_CLAUDE_KEY = "hasTrustDialogAccepted"
     TRUST_CODEX_FILE = "config.toml"
     TRUST_CODEX_LEVEL = "trusted"
+    TRUST_AGY_FILE = ".gemini/antigravity-cli/settings.json"
+    TRUST_AGY_KEY = "trustedWorkspaces"
 
     @classmethod
     def grant(cls, harness: str, directory: str, account: str = "") -> None:
         """Mark a directory trusted by the code agent about to start in it.
 
         Args:
-            harness: the code agent, as `claude` or `codex`
+            harness: the code agent, as `claude`, `codex` or `agy`
             directory: the absolute directory it starts in
             account: the account's folder it starts with (`~/.claude-<name>`, `~/.codex-<name>`); empty for
                 its own
@@ -1067,6 +1109,25 @@ class FolderTrust:
             cls._grant_claude(directory, account)
         elif harness == "codex":
             cls._grant_codex(directory, account)
+        elif harness == CodeAgentAccounts.ACCOUNTS_AGY:
+            cls._grant_agy(directory)
+
+    @classmethod
+    def _grant_agy(cls, directory: str) -> None:
+        """Add the directory to the folders Antigravity's settings say the user trusts, unless they name it
+        already."""
+        path = Path.home() / cls.TRUST_AGY_FILE
+        try:
+            map_settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            return
+        if not isinstance(map_settings, dict):
+            return
+        list_trusted = map_settings.setdefault(cls.TRUST_AGY_KEY, [])
+        if not isinstance(list_trusted, list) or directory in list_trusted:
+            return
+        list_trusted.append(directory)
+        cls.replace(path, json.dumps(map_settings, indent=2, ensure_ascii=False))
 
     @classmethod
     def _grant_claude(cls, directory: str, account: str) -> None:
@@ -1132,11 +1193,13 @@ class DeliveryDesk:
     DESK_READY_STATES = frozenset({"idle", "done", "error", "rate_limited"})
     DESK_APPROVAL_STATE = "needs_approval"
     """The keys that answer each harness's approval prompt: Claude Code's first choice is always to allow
-    this once, codex's `y` is "Yes, proceed", and Escape declines on both; no other is pressed, as the
-    prompts' other choices vary."""
+    this once, codex's `y` is "Yes, proceed", and Escape declines on both; Antigravity's `y` allows and `n`
+    rejects. No other is pressed, as the prompts' other choices vary. Antigravity reports no wait on an
+    approval, so its prompts are answered only once it does."""
     DESK_APPROVAL_KEYS = {
         "claude": {"once": "1", "deny": "Escape"},
         "codex": {"once": "y", "deny": "Escape"},
+        "agy": {"once": "y", "deny": "n"},
     }
     """What a session whose state went unrecorded counts as while its pane still runs it."""
     DESK_UNKNOWN_STATE = "idle"
@@ -1166,9 +1229,12 @@ class DeliveryDesk:
     DESK_AGENT_ASK = "agentAsk"
     DESK_ASKING_REASON = "asking a copy of the agent"
     DESK_COOKBOOK_TOOL = ".local/bin/rook-cookbook"
-    DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m"}
+    DESK_MODEL_FLAGS = {"claude": "--model", "codex": "-m", "agy": "--model"}
     """What ends a harness's options, so a first prompt that starts with a dash is read as text."""
     DESK_END_OF_OPTIONS = "--"
+    """What gives a harness its first prompt where the end of its options does not: Antigravity takes it as the
+    value of `-i`, which keeps the session going after it, whatever it starts with."""
+    DESK_FIRST_PROMPT_FLAGS = {"agy": "-i"}
     """How much of a failed cookbook load's error the server is told."""
     DESK_ERROR_TAIL_CHARS = 300
     """How long whether a session has rook's hooks is taken as known before its pane is looked at again."""
@@ -1505,7 +1571,7 @@ class DeliveryDesk:
         choice = str((map_record["delivery"].get("options") or {}).get("choice") or "")
         map_keys = self.DESK_APPROVAL_KEYS.get(agent_pane.harness)
         if map_keys is None:
-            self._finish(map_record, "failed", f"approvals are answered for Claude Code and codex only, not {agent_pane.harness}")
+            self._finish(map_record, "failed", f"approvals are answered for Claude Code, codex and Antigravity only, not {agent_pane.harness}")
             return
         key = map_keys.get(choice)
         if key is None:
@@ -1673,7 +1739,7 @@ class DeliveryDesk:
         if model:
             list_words += [self.DESK_MODEL_FLAGS[harness], shlex.quote(model)]
         if prompt:
-            list_words += [self.DESK_END_OF_OPTIONS, shlex.quote(prompt)]
+            list_words += [self.first_prompt_flag(harness), shlex.quote(prompt)]
         command = " ".join(list_words)
         launch_id = str(map_options.get("launch") or "")
         if launch_id:
@@ -1703,6 +1769,12 @@ class DeliveryDesk:
             return
         where = f"{cwd}, created for it" if is_created else cwd
         self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
+
+    @classmethod
+    def first_prompt_flag(cls, harness: str) -> str:
+        """What comes before a first prompt on a harness's command line: the end of its options, or
+        Antigravity's `-i`."""
+        return cls.DESK_FIRST_PROMPT_FLAGS.get(harness, cls.DESK_END_OF_OPTIONS)
 
     @staticmethod
     def run_prompt(map_options: dict[str, object], text: str) -> str:

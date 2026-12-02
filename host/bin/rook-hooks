@@ -12,9 +12,17 @@
 # starts as `codex -c hooks.<event>=...` (rook-client's RookHooks). A Claude
 # Code or Codex the user starts by hand reads neither.
 #
+# Antigravity (agy) reads hooks from no command line, only from a project's
+# .agents/hooks.json, ~/.gemini/config/hooks.json and its plugins, so rook's
+# go in a plugin named `rook`, written to ~/.config/rook/agy-plugin and
+# installed with `agy plugin install` when agy is installed. Every agy runs
+# them; each command ends at once in an agy started outside tmux and not by
+# rook, and rook's tools do nothing in a pane rook did not open.
+#
 # One line per file is printed to stdout so a caller can report what
 # happened: "written <file>", "removed <file>", "cleaned <file> <backup>",
-# "failed <file>".
+# "failed <file>", and for the plugin "installed <dir>" or "unplugged <dir>"
+# when agy would not install or uninstall it.
 #
 # Older installs merged the hooks into ~/.claude/settings.json, each
 # ~/.claude-<name>/settings.json and Codex's hooks.json. Every entry there
@@ -30,12 +38,19 @@ ROOK_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rook"
 ROOK_CONNECT_FILE="$ROOK_CONFIG_DIR/connect.json"
 ROOK_CLAUDE_FILE="$ROOK_CONFIG_DIR/claude-settings.json"
 ROOK_CODEX_FILE="$ROOK_CONFIG_DIR/codex-hooks.json"
+ROOK_AGY_PLUGIN_DIR="$ROOK_CONFIG_DIR/agy-plugin"
+ROOK_AGY_PLUGIN_NAME=rook
+ROOK_AGY_INSTALLED_DIR="$HOME/.gemini/config/plugins/$ROOK_AGY_PLUGIN_NAME"
+# What each agy hook command starts with: an agy neither started by rook nor
+# in a tmux pane is none of rook's, and gets no output, which agy reads as
+# nothing to add.
+ROOK_AGY_GUARD='[ "${ROOK_SESSION:-}" = 1 ] || [ -n "${TMUX_PANE:-}" ] || exit 0; '
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  rook-hooks install    write rook's code-agent hook files, and clean the agents' own config
-  rook-hooks remove     clean the agents' own config, and delete rook's hook files
+  rook-hooks install    write rook's code-agent hook files and agy plugin, and clean the agents' own config
+  rook-hooks remove     clean the agents' own config, and delete rook's hook files and agy plugin
 EOF
   exit 1
 }
@@ -99,6 +114,58 @@ rook_codex_hooks() {
   "PermissionRequest": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-agent set \"$TMUX_PANE\" wait" } ] } ],
   "Stop":              [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-agent set \"$TMUX_PANE\" idle" } ] } ],
   "SessionEnd":        [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-agent set \"$TMUX_PANE\" none" } ] } ]
+}
+JSON
+}
+
+# ─── Antigravity ──────────────────────────────────────────────────────
+# agy's events differ again, and its hooks.json takes them differently
+# (rook_write_agy_plugin turns these sets into it):
+#   * PreInvocation fires before every model call; the first of a turn
+#     (invocationNum 0) stands for the prompt, the others for working.
+#   * There is no event for an approval or a question it waits on, so a
+#     tab never shows `wait`; nor a SessionEnd, so rook-link's watch of the
+#     pane is what tells a session ended.
+#   * No PreToolUse at all: agy reads a PreToolUse hook's empty answer as a
+#     denial of the tool call.
+#   * Timeouts are agy's, in seconds, 30 when none is named: the cookbook
+#     picker waits up to 30 seconds for the user, and a cookbook's program
+#     runs its commands under rook-client's event hook.
+rook_agy_hooks() {
+  cat <<'JSON'
+{
+  "SessionStart":  [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-agent set \"$TMUX_PANE\" idle" } ] } ],
+  "PreInvocation": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-agent set \"$TMUX_PANE\" busy" } ] } ],
+  "Stop":          [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-agent set \"$TMUX_PANE\" idle" } ] } ]
+}
+JSON
+}
+
+rook_agy_upload_hooks() {
+  cat <<'JSON'
+{
+  "SessionStart": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-session upload agy" } ] } ],
+  "Stop":         [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-session upload agy" } ] } ]
+}
+JSON
+}
+
+rook_agy_event_hooks() {
+  cat <<'JSON'
+{
+  "SessionStart":  [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook agy", "timeout": 600 } ] } ],
+  "PreInvocation": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook agy", "timeout": 600 } ] } ],
+  "PostToolUse":   [ { "matcher": "*", "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook agy", "timeout": 600 } ] } ],
+  "Stop":          [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-client event hook agy", "timeout": 600 } ] } ]
+}
+JSON
+}
+
+rook_agy_cookbook_hooks() {
+  cat <<'JSON'
+{
+  "SessionStart":  [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-cookbook session-start agy", "timeout": 60 } ] } ],
+  "PreInvocation": [ { "hooks": [ { "type": "command", "command": "$HOME/.local/bin/rook-cookbook context agy" } ] } ]
 }
 JSON
 }
@@ -218,7 +285,7 @@ sys.stdout.write(json.dumps({"hooks": map_merged}, indent=2))
 }
 
 rook_hook_set() {
-  # rook_hook_set <claude|codex> — the hook file rook gives that agent right now
+  # rook_hook_set <claude|codex|agy> — the hook file rook gives that agent right now
   if [ -f "$ROOK_CONNECT_FILE" ]; then
     rook_hook_file "$("rook_$1_hooks")" "$("rook_$1_upload_hooks")" "$("rook_$1_cookbook_hooks")" "$("rook_$1_event_hooks")"
   else
@@ -240,6 +307,80 @@ rook_write_set() {
     rm -f "$_tmp"
   fi
   printf 'failed %s\n' "$2"
+}
+
+# ─── the Antigravity plugin ───────────────────────────────────────────
+# The plugin is a folder holding plugin.json and hooks.json, the latter
+# keyed by a hook name, then by event: the tool events take matcher groups
+# as Claude Code's do, the others a list of handlers. agy copies it into
+# ~/.gemini/config/plugins/rook as it installs it; one whose hooks are
+# already there as written is not installed again, and installing again
+# keeps it turned off if the user turned it off.
+rook_agy() {
+  command -v agy 2>/dev/null || { [ -x "$HOME/.local/bin/agy" ] && printf '%s\n' "$HOME/.local/bin/agy"; }
+}
+
+rook_write_agy_plugin() {
+  if ! _ap_set="$(rook_hook_set agy)" || ! mkdir -p "$ROOK_AGY_PLUGIN_DIR"; then
+    printf 'failed %s\n' "$ROOK_AGY_PLUGIN_DIR"
+    return
+  fi
+  if ! ROOK_AGY_GUARD="$ROOK_AGY_GUARD" ROOK_AGY_PLUGIN_NAME="$ROOK_AGY_PLUGIN_NAME" python3 -I - "$ROOK_AGY_PLUGIN_DIR" "$_ap_set" <<'PY'
+import json, os, sys
+folder, text = sys.argv[1], sys.argv[2]
+name = os.environ["ROOK_AGY_PLUGIN_NAME"]
+guard = os.environ["ROOK_AGY_GUARD"]
+set_tool_events = {"PreToolUse", "PostToolUse"}
+map_events = {}
+for event, list_groups in json.loads(text)["hooks"].items():
+    for group in list_groups:
+        list_handlers = [dict(handler, command=guard + handler["command"]) for handler in group["hooks"]]
+        if event in set_tool_events:
+            map_events.setdefault(event, []).append({"matcher": group.get("matcher", "*"), "hooks": list_handlers})
+        else:
+            map_events.setdefault(event, []).extend(list_handlers)
+map_manifest = {
+    "name": name,
+    "version": "1.0.0",
+    "description": "rook's hooks: what each session rook started does, for rook's status bar, RollRook and cookbooks",
+}
+for file_name, doc in (("plugin.json", map_manifest), ("hooks.json", {name: map_events})):
+    path = os.path.join(folder, file_name)
+    with open(path + ".rook", "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(doc, indent=2) + "\n")
+    os.chmod(path + ".rook", 0o644)
+    os.replace(path + ".rook", path)
+PY
+  then
+    printf 'failed %s\n' "$ROOK_AGY_PLUGIN_DIR"
+    return
+  fi
+  printf 'written %s\n' "$ROOK_AGY_PLUGIN_DIR"
+  _ap_agy="$(rook_agy)" || return 0
+  [ -n "$_ap_agy" ] || return 0
+  if cmp -s "$ROOK_AGY_PLUGIN_DIR/hooks.json" "$ROOK_AGY_INSTALLED_DIR/hooks.json" &&
+     cmp -s "$ROOK_AGY_PLUGIN_DIR/plugin.json" "$ROOK_AGY_INSTALLED_DIR/plugin.json"; then
+    return
+  fi
+  if "$_ap_agy" plugin install "$ROOK_AGY_PLUGIN_DIR" </dev/null >/dev/null 2>&1; then
+    printf 'installed %s\n' "$ROOK_AGY_INSTALLED_DIR"
+  else
+    printf 'unplugged %s\n' "$ROOK_AGY_PLUGIN_DIR"
+  fi
+}
+
+rook_remove_agy_plugin() {
+  _rp_agy="$(rook_agy)" || _rp_agy=""
+  if [ -n "$_rp_agy" ] && [ -d "$ROOK_AGY_INSTALLED_DIR" ]; then
+    if "$_rp_agy" plugin uninstall "$ROOK_AGY_PLUGIN_NAME" </dev/null >/dev/null 2>&1; then
+      printf 'removed %s\n' "$ROOK_AGY_INSTALLED_DIR"
+    else
+      printf 'unplugged %s\n' "$ROOK_AGY_INSTALLED_DIR"
+    fi
+  fi
+  if [ -d "$ROOK_AGY_PLUGIN_DIR" ] && rm -rf "$ROOK_AGY_PLUGIN_DIR"; then
+    printf 'removed %s\n' "$ROOK_AGY_PLUGIN_DIR"
+  fi
 }
 
 # ─── clean the agents' own config ─────────────────────────────────────
@@ -330,6 +471,7 @@ PY
 cmd_install() {
   rook_write_set claude "$ROOK_CLAUDE_FILE"
   rook_write_set codex "$ROOK_CODEX_FILE"
+  rook_write_agy_plugin
   rook_clean
 }
 
@@ -340,6 +482,7 @@ cmd_remove() {
       printf 'removed %s\n' "$_file"
     fi
   done
+  rook_remove_agy_plugin
 }
 
 [ $# -ge 1 ] || usage

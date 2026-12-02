@@ -87,6 +87,7 @@ impl TokenMeter {
                 self.codex_total = Some(total);
                 Some(used)
             }
+            Harness::Agy => TokenMeter::agy_tokens_in(&text),
         }
     }
 
@@ -132,6 +133,27 @@ impl TokenMeter {
             None
         } else {
             Some(map_by_message.values().sum())
+        }
+    }
+
+    /// The tokens Antigravity's model calls in a stretch of transcript used: each answer step's
+    /// input, cache reads and output.
+    fn agy_tokens_in(text: &str) -> Option<u64> {
+        let list_used: Vec<u64> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Json>(line).ok())
+            .filter(|step| step["type"].as_str() == Some("PLANNER_RESPONSE"))
+            .map(|step| {
+                ["input_tokens", "cache_read_tokens", "output_tokens"]
+                    .iter()
+                    .filter_map(|field| step[*field].as_u64())
+                    .sum()
+            })
+            .collect();
+        if list_used.is_empty() {
+            None
+        } else {
+            Some(list_used.iter().sum())
         }
     }
 

@@ -42,7 +42,7 @@ pub struct AgentMemory {
     /// The directory the agent works in.
     pub cwd: PathBuf,
     /// The harness's config folder: `CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or
-    /// `~/.codex`.
+    /// `~/.codex`, `~/.gemini/antigravity-cli`.
     pub config_dir: PathBuf,
 }
 
@@ -61,8 +61,12 @@ impl AgentMemory {
     pub const MEMORY_AGENTS_FILE: &'static str = "AGENTS.md";
     /// Codex's instruction file that stands in for `AGENTS.md` in its directory.
     pub const MEMORY_AGENTS_OVERRIDE_FILE: &'static str = "AGENTS.override.md";
-    /// The folder of the agent skills standard, which Codex reads skills from.
+    /// Antigravity's instruction file, read beside `AGENTS.md`.
+    pub const MEMORY_GEMINI_FILE: &'static str = "GEMINI.md";
+    /// The folder of the agent skills standard, which Codex and Antigravity read skills from.
     pub const MEMORY_SHARED_SKILLS_DIR: &'static str = ".agents";
+    /// The folder of Antigravity's rules and skills for every project, beside its config folder.
+    pub const MEMORY_AGY_CUSTOMIZATIONS_DIR: &'static str = "config";
     /// A skill's file, in its directory.
     pub const MEMORY_SKILL_FILE: &'static str = "SKILL.md";
 
@@ -75,6 +79,7 @@ impl AgentMemory {
         let list_paths: Vec<(&str, PathBuf)> = match self.harness {
             AgentHarness::Claude => self.claude_paths(),
             AgentHarness::Codex => self.codex_paths(),
+            AgentHarness::Agy => self.agy_paths(),
         };
         list_paths
             .into_iter()
@@ -83,12 +88,14 @@ impl AgentMemory {
     }
 
     /// The skills installed for the project and for the user, by name within each: Claude Code's in
-    /// the working directory's `.claude/skills`, Codex's in the `.agents/skills` of each directory from
-    /// the git root down to the working directory, where rook installs a cookbook's skills for it.
+    /// the working directory's `.claude/skills`, Codex's and Antigravity's in the `.agents/skills` of
+    /// each directory from the git root down to the working directory, where rook installs a
+    /// cookbook's skills for them; the user's in the config folder's `skills`, Antigravity's in
+    /// `~/.gemini/config/skills`.
     pub fn skills(&self) -> Vec<SkillInfo> {
         let mut list_dirs = match self.harness {
             AgentHarness::Claude => vec![self.cwd.join(".claude").join("skills")],
-            AgentHarness::Codex => {
+            AgentHarness::Codex | AgentHarness::Agy => {
                 AgentMemory::dirs_down_to(&self.cwd, Some(&self.git_root_or_cwd()))
                     .into_iter()
                     .map(|dir| {
@@ -98,7 +105,11 @@ impl AgentMemory {
                     .collect()
             }
         };
-        list_dirs.push(self.config_dir.join("skills"));
+        let user_dir = match self.harness {
+            AgentHarness::Agy => self.agy_customizations_dir(),
+            AgentHarness::Claude | AgentHarness::Codex => self.config_dir.clone(),
+        };
+        list_dirs.push(user_dir.join("skills"));
         list_dirs
             .iter()
             .flat_map(|dir| AgentMemory::skills_in(dir))
@@ -176,6 +187,34 @@ impl AgentMemory {
             list_paths.push(("project", pick(&dir)));
         }
         list_paths
+    }
+
+    /// Antigravity's rules: `GEMINI.md`, then `AGENTS.md`, in its folder for every project and in
+    /// each directory from the git root down to the working directory.
+    fn agy_paths(&self) -> Vec<(&'static str, PathBuf)> {
+        let pair = |dir: &Path| {
+            [
+                dir.join(AgentMemory::MEMORY_GEMINI_FILE),
+                dir.join(AgentMemory::MEMORY_AGENTS_FILE),
+            ]
+        };
+        let mut list_paths: Vec<(&'static str, PathBuf)> = pair(&self.agy_customizations_dir())
+            .into_iter()
+            .map(|path| ("user", path))
+            .collect();
+        let top = self.git_root_or_cwd();
+        for dir in AgentMemory::dirs_down_to(&self.cwd, Some(&top)) {
+            list_paths.extend(pair(&dir).into_iter().map(|path| ("project", path)));
+        }
+        list_paths
+    }
+
+    /// `~/.gemini/config`, beside Antigravity's config folder `~/.gemini/antigravity-cli`.
+    fn agy_customizations_dir(&self) -> PathBuf {
+        self.config_dir
+            .parent()
+            .unwrap_or(&self.config_dir)
+            .join(AgentMemory::MEMORY_AGY_CUSTOMIZATIONS_DIR)
     }
 
     /// The directories from `top` (else the filesystem's root) down to `cwd`, `cwd` last.

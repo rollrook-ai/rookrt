@@ -499,6 +499,128 @@ fn codexs_skills_are_found_in_agents_skills_from_the_git_root_down() {
 }
 
 #[test]
+fn an_agy_transcript_reads_its_prompts_answers_calls_and_results() {
+    let dir = TempDir::new("agy-transcript");
+    let path = dir.path.join("transcript_full.jsonl");
+    let step = |ms: u64, fields: Json| {
+        let mut step = json!({"step_index": 0, "status": "DONE", "created_at": at(ms)});
+        step.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        step
+    };
+    write_lines(
+        &path,
+        &[
+            step(
+                1000,
+                json!({"source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\nCut the release.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"}),
+            ),
+            step(
+                1100,
+                json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-high",
+                "input_tokens": 900, "cache_read_tokens": 100, "output_tokens": 50, "thinking": "Plan the cut",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "make release", "WaitMsBeforeAsync": 5000}}]}),
+            ),
+            step(
+                1200,
+                json!({"source": "MODEL", "type": "RUN_COMMAND", "content": "built"}),
+            ),
+            step(
+                1300,
+                json!({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "A message from your teammate"}),
+            ),
+            step(
+                1400,
+                json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-high",
+                "input_tokens": 20, "cache_read_tokens": 1000, "output_tokens": 5, "content": "Done."}),
+            ),
+            step(
+                5000,
+                json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Later."}),
+            ),
+        ],
+    );
+    let read = Transcript::read(
+        AgentHarness::Agy,
+        &path,
+        Some(2000),
+        &["Cut the release.".to_string()],
+        100,
+    )
+    .unwrap();
+    assert_eq!(read.total, 6);
+    assert_eq!(read.model.as_deref(), Some("gemini-4-hydrogen-high"));
+    assert_eq!(read.context_tokens, Some(1025));
+    assert_eq!(
+        roles(&read.list_entries),
+        [
+            EntryRole::User,
+            EntryRole::Thinking,
+            EntryRole::ToolCall,
+            EntryRole::ToolResult,
+            EntryRole::System,
+            EntryRole::Assistant,
+        ]
+    );
+    assert_eq!(read.list_entries[0].text, "Cut the release.");
+    assert!(read.list_entries[0].from_program);
+    assert_eq!(read.list_entries[2].text, "make release");
+    assert_eq!(read.list_entries[2].tool.as_deref(), Some("run_command"));
+}
+
+#[test]
+fn agys_rules_and_skills_are_found_from_the_git_root_and_its_config() {
+    let dir = TempDir::new("agy-memory");
+    let config = dir.path.join(".gemini/antigravity-cli");
+    let customizations = dir.path.join(".gemini/config");
+    let root = dir.path.join("repo");
+    let cwd = root.join("sub");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&customizations).unwrap();
+    std::fs::write(dir.path.join("GEMINI.md"), "above the repo").unwrap();
+    std::fs::write(customizations.join("GEMINI.md"), "user").unwrap();
+    std::fs::write(root.join("AGENTS.md"), "repo agents").unwrap();
+    std::fs::write(cwd.join("GEMINI.md"), "sub gemini").unwrap();
+    std::fs::write(cwd.join("AGENTS.md"), "sub agents").unwrap();
+    let skill = |path: PathBuf| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "no front matter").unwrap();
+    };
+    skill(root.join(".agents/skills/cookbook/SKILL.md"));
+    skill(customizations.join("skills/mine/SKILL.md"));
+    skill(config.join("skills/not-read/SKILL.md"));
+    let memory = AgentMemory {
+        harness: AgentHarness::Agy,
+        cwd,
+        config_dir: config,
+    };
+    let list_files: Vec<(String, String)> = memory
+        .files(None)
+        .into_iter()
+        .map(|file| (file.scope, file.text))
+        .collect();
+    assert_eq!(
+        list_files,
+        [
+            ("user".to_string(), "user".to_string()),
+            ("project".to_string(), "repo agents".to_string()),
+            ("project".to_string(), "sub gemini".to_string()),
+            ("project".to_string(), "sub agents".to_string()),
+        ]
+    );
+    let list_names: Vec<String> = memory
+        .skills()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    assert_eq!(list_names, ["cookbook", "mine"]);
+}
+
+#[test]
 fn with_no_record_or_transcript_the_body_says_why_and_still_gives_memory() {
     let dir = TempDir::new("no-record");
     let run = Driver::on("claude", STEPS);

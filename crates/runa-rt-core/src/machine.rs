@@ -67,15 +67,35 @@ impl Machine {
     pub const MACHINE_REMINDERS_MAX: usize = 3;
     /// The harness whose agents start subagents the runtime can drive.
     pub const MACHINE_SUBAGENT_HARNESS: &'static str = "claude";
-    /// The tools that edit a file, by the names the harnesses give them.
-    pub const MACHINE_EDIT_TOOLS: [&'static str; 5] =
-        ["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"];
+    /// The tools that edit a file, by the names the harnesses give them: Claude Code's, Codex's and
+    /// Antigravity's.
+    pub const MACHINE_EDIT_TOOLS: [&'static str; 11] = [
+        "Edit",
+        "Write",
+        "MultiEdit",
+        "NotebookEdit",
+        "apply_patch",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_file",
+        "edit_file",
+        "notebook_edit",
+    ];
     /// The tools that run a command.
-    pub const MACHINE_COMMAND_TOOLS: [&'static str; 3] = ["Bash", "shell", "exec_command"];
+    pub const MACHINE_COMMAND_TOOLS: [&'static str; 4] =
+        ["Bash", "shell", "exec_command", "run_command"];
     /// The keys a tool's input names an edited file under.
-    pub const MACHINE_PATH_KEYS: [&'static str; 3] = ["file_path", "notebook_path", "path"];
+    pub const MACHINE_PATH_KEYS: [&'static str; 6] = [
+        "file_path",
+        "notebook_path",
+        "path",
+        "TargetFile",
+        "Path",
+        "AbsolutePath",
+    ];
     /// The keys a tool's input names a command under.
-    pub const MACHINE_COMMAND_KEYS: [&'static str; 2] = ["command", "cmd"];
+    pub const MACHINE_COMMAND_KEYS: [&'static str; 3] = ["command", "cmd", "CommandLine"];
     /// The lines of an `apply_patch` patch that name a file it touches.
     pub const MACHINE_PATCH_FILE_MARKS: [&'static str; 3] =
         ["*** Add File: ", "*** Update File: ", "*** Delete File: "];

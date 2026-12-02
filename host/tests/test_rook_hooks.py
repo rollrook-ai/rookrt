@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-from host.tests.test_rook_client import HOST_ROOT, RookHomeTest, rook_client
+from host.tests.test_rook_client import FAKE_AGY, HOST_ROOT, RookHomeTest, rook_client
 
 HOOKS_TOOL = HOST_ROOT / "bin" / "rook-hooks"
 AGENT_HOOK = '$HOME/.local/bin/rook-agent set "$TMUX_PANE" idle'
@@ -145,6 +145,55 @@ class RookHooksToolTest(RookHomeTest):
         self.assertIn('$HOME/.local/bin/rook-agent set "$TMUX_PANE" wait', self.event_commands(map_codex, "PermissionRequest"))
         self.assertNotIn("StopFailure", map_codex["hooks"])
 
+    def test_agy_gets_rooks_hooks_as_a_plugin_installed_once_until_they_change(self) -> None:
+        plugin = self.home / "config" / "rook" / "agy-plugin"
+        installed = self.home / ".gemini" / "config" / "plugins" / "rook"
+        list_lines = self.run_tool("install")
+        self.assertIn(f"written {plugin}", list_lines)
+        self.assertIn(f"installed {installed}", list_lines)
+        self.assertEqual(json.loads((plugin / "plugin.json").read_text())["name"], "rook")
+        map_hooks = json.loads((installed / "hooks.json").read_text())
+        self.assertEqual(list(map_hooks), ["rook"])
+        self.assertEqual(set(map_hooks["rook"]), {"SessionStart", "PreInvocation", "Stop"})
+        self.assertEqual(self.agy_calls(), [f"plugin install {plugin}"])
+        self.assertNotIn("installed", " ".join(self.run_tool("install")))
+        self.assertEqual(len(self.agy_calls()), 1)
+        self.connect()
+        self.run_tool("install")
+        self.assertEqual(len(self.agy_calls()), 2)
+        map_events = json.loads((installed / "hooks.json").read_text())["rook"]
+        self.assertNotIn("PreToolUse", map_events)
+        self.assertEqual(set(map_events), {"SessionStart", "PreInvocation", "PostToolUse", "Stop"})
+        [group] = map_events["PostToolUse"]
+        self.assertEqual(group["matcher"], "*")
+        self.assertEqual([handler["command"].split("/.local/bin/")[1] for handler in group["hooks"]], ["rook-client event hook agy"])
+        self.assertEqual([handler["command"].split("/.local/bin/")[1] for handler in map_events["Stop"]], [
+            'rook-agent set "$TMUX_PANE" idle',
+            "rook-session upload agy",
+            "rook-client event hook agy",
+        ])
+        self.assertTrue(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+
+    def test_agys_hook_commands_end_at_once_outside_rooks_sessions(self) -> None:
+        self.connect()
+        self.run_tool("install")
+        map_events = json.loads((self.home / "config" / "rook" / "agy-plugin" / "hooks.json").read_text())["rook"]
+        tools = self.home / ".local" / "bin"
+        tools.mkdir(parents=True)
+        ran = self.home / "ran"
+        for name in ("rook-agent", "rook-session", "rook-cookbook", "rook-client"):
+            (tools / name).write_text(f"#!/bin/sh\necho {name} >> {ran}\n")
+            (tools / name).chmod(0o755)
+        environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "ROOK_SESSION")}
+        for handler in map_events["Stop"]:
+            completed = subprocess.run(["sh", "-c", handler["command"]], env=environment, input="{}", capture_output=True, text=True)
+            self.assertEqual((completed.returncode, completed.stdout), (0, ""))
+        self.assertFalse(ran.exists())
+        environment["ROOK_SESSION"] = "1"
+        for handler in map_events["Stop"]:
+            subprocess.run(["sh", "-c", handler["command"]], env=environment, input="{}", text=True, check=True)
+        self.assertEqual(ran.read_text().split(), ["rook-agent", "rook-session", "rook-client"])
+
     def test_remove_cleans_the_agents_config_and_deletes_rooks_files(self) -> None:
         self.run_tool("install")
         path = self.home / "claude" / "settings.json"
@@ -153,6 +202,13 @@ class RookHooksToolTest(RookHomeTest):
         self.assertEqual(json.loads(path.read_text()), CLEANED_SETTINGS)
         self.assertFalse((self.home / "config" / "rook" / "claude-settings.json").exists())
         self.assertFalse((self.home / "config" / "rook" / "codex-hooks.json").exists())
+        self.assertFalse((self.home / "config" / "rook" / "agy-plugin").exists())
+        self.assertFalse((self.home / ".gemini" / "config" / "plugins" / "rook").exists())
+        self.assertEqual(self.agy_calls()[-1], "plugin uninstall rook")
+
+    def agy_calls(self) -> list[str]:
+        calls = self.home / "agy-calls"
+        return calls.read_text().splitlines() if calls.exists() else []
 
     @staticmethod
     def commands(map_file: dict[str, object]) -> set[str]:
@@ -184,6 +240,17 @@ class RookHooksTest(RookHomeTest):
         self.assertEqual(rook_client.RookHooks.arguments("claude"), ["--settings", str(settings)])
         self.assertTrue(settings.is_file())
         self.assertEqual(rook_client.RookHooks.arguments("gemini"), [])
+
+    def test_agy_has_rooks_hooks_while_rooks_plugin_is_installed_and_on(self) -> None:
+        config = self.home / ".gemini" / "config"
+        self.assertFalse(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+        self.assertEqual(rook_client.RookHooks.arguments("agy"), [])
+        self.assertTrue((config / "plugins" / "rook" / "hooks.json").is_file())
+        self.assertTrue(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+        (config / "config.json").write_text(json.dumps({"plugins": {"rook": {"enabled": False}, "other": {"enabled": True}}}))
+        self.assertFalse(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+        (config / "config.json").write_text(json.dumps({"plugins": {"rook": {"enabled": True}}}))
+        self.assertTrue(rook_client.RookHooks.is_hooked("agy", ["agy"]))
 
     def test_codex_hashes_a_hook_as_codex_does(self) -> None:
         self.assertEqual(
@@ -274,8 +341,13 @@ class SetupHooksTest(unittest.TestCase):
             for path in (settings, account):
                 path.parent.mkdir(parents=True)
                 path.write_text(json.dumps(LEGACY_SETTINGS, indent=2) + "\n")
+            stubs = home / "stubs"
+            stubs.mkdir()
+            (stubs / "agy").write_text(FAKE_AGY)
+            (stubs / "agy").chmod(0o755)
             environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "GITHUB_TOKEN", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
             environment.update({
+                "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
                 "HOME": str(home),
                 "XDG_CONFIG_HOME": str(home / "config"),
                 "XDG_STATE_HOME": str(home / "state"),
@@ -301,6 +373,7 @@ class SetupHooksTest(unittest.TestCase):
             self.assertNotIn("Removed rook's hooks", completed.stdout)
             self.assertTrue((home / "config" / "rook" / "claude-settings.json").is_file())
             self.assertTrue((home / "config" / "rook" / "codex-hooks.json").is_file())
+            self.assertTrue((home / ".gemini" / "config" / "plugins" / "rook" / "hooks.json").is_file())
 
 
 if __name__ == "__main__":

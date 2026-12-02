@@ -469,8 +469,13 @@ if _rook_install_or_fail bin/rook-cookbook "$HOME/.local/bin/rook-cookbook" "roo
 fi
 
 # The skill that tells a code agent how to work with its teammates, which rook names to it as a session
-# starts: in Claude Code's skills, and in the shared ~/.agents/skills that Codex reads.
-for ROOK_TEAM_SKILL_DIR in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/rook-team" "$HOME/.agents/skills/rook-team"; do
+# starts: in Claude Code's skills, in the shared ~/.agents/skills that Codex reads, and in Antigravity's
+# ~/.gemini/config/skills where agy is installed.
+ROOK_TEAM_SKILL_DIRS=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/rook-team" "$HOME/.agents/skills/rook-team")
+if command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ]; then
+  ROOK_TEAM_SKILL_DIRS+=("$HOME/.gemini/config/skills/rook-team")
+fi
+for ROOK_TEAM_SKILL_DIR in "${ROOK_TEAM_SKILL_DIRS[@]}"; do
   if mkdir -p "$ROOK_TEAM_SKILL_DIR" \
     && _rook_install_or_fail skills/rook-team/SKILL.md "$ROOK_TEAM_SKILL_DIR/SKILL.md" "the rook-team skill"; then
     info "Installed the rook-team skill into $ROOK_TEAM_SKILL_DIR"
@@ -676,10 +681,13 @@ echo "── code-agent hooks ────────────────�
 # handed to each agent as rook starts it; an agent started by hand gets
 # none. An older rook merged them into the agents' own config, so every
 # agent the user started anywhere ran them: rook-hooks takes them back out,
-# keeping a copy of each file it changes.
+# keeping a copy of each file it changes. Antigravity takes them as a
+# plugin, which rook-hooks installs when agy is here.
 while read -r ROOK_HOOK_RESULT ROOK_HOOK_FILE ROOK_HOOK_BACKUP; do
   case "$ROOK_HOOK_RESULT" in
     written) info "Wrote rook's code-agent hooks to $ROOK_HOOK_FILE" ;;
+    installed) info "Installed rook's hooks into Antigravity as its plugin rook, at $ROOK_HOOK_FILE" ;;
+    unplugged) warn "agy would not install rook's plugin from $ROOK_HOOK_FILE; Antigravity sessions will not report to rook" ;;
     cleaned) info "Removed rook's hooks from $ROOK_HOOK_FILE (the old file is at $ROOK_HOOK_BACKUP)" ;;
     failed)  err "Could not update $ROOK_HOOK_FILE — it is not valid JSON, or not writable. Left it untouched." ;;
   esac
@@ -926,7 +934,7 @@ echo "    rook attach <name>       Attach to existing session"
 echo "    rook ls                  List all sessions"
 echo "    rook kill <name>         Kill a session"
 echo "    rook exit                Kill current session"
-echo "    rook claude / rook codex Start an agent with rook's hooks"
+echo "    rook claude|codex|agy    Start an agent with rook's hooks"
 echo "    rook login               Sign this machine in to roost"
 echo ""
 echo "  Tabs (Ctrl+t):          Panes (Ctrl+p):"

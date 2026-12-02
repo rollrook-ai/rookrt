@@ -639,6 +639,25 @@ fn a_copy_of_a_codex_agent_is_not_asked() {
 }
 
 #[test]
+fn a_copy_of_an_agy_agent_is_not_asked() {
+    let mut rt = Rt::new("dap-ask-agy");
+    let notes = fake_claude(&mut rt);
+    rt.start(RELEASE, "s32", &[]);
+    rt.hook(
+        "agy",
+        "s32",
+        json!({"hook_event_name": "SessionStart", "transcriptPath": rt.path("transcript_full.jsonl").to_string_lossy()}),
+    );
+    let refused = request(&rt, "s32", "agentAsk", json!({"question": "why?"}));
+    assert_eq!(refused["response"]["success"], false);
+    assert_eq!(
+        refused["response"]["message"],
+        "asking a copy of an Antigravity agent is not supported yet; tell the agent instead"
+    );
+    assert!(!notes.join("count").exists());
+}
+
+#[test]
 fn the_prompt_is_set_before_the_run_begins_and_shown_in_the_run_scope() {
     let rt = Rt::new("dap-prompt");
     rt.start(
