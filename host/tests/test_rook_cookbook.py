@@ -147,6 +147,16 @@ class CookbookPaneTest(RookHomeTest):
         self.assertEqual(installed.returncode, 0, installed.stderr)
         self.assertEqual(self.tmux(["show-options", "-p", "-v", "-t", self.pane, "@rook-cookbook-args"]).strip(), "")
 
+    def test_agy_is_told_the_cookbook_as_a_system_message_once(self) -> None:
+        installed = self.cookbook(["install", "review", "--agent", "agy", "--project", str(self.project), "--pane", self.pane, "--quiet"])
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        payload = json.dumps({"conversationId": "s-1", "hookEventName": "PreInvocation", "invocationNum": 0, "cwd": str(self.project)})
+        told = self.cookbook(["context", "agy"], stdin=payload, pane=self.pane)
+        [step] = json.loads(told.stdout)["injectSteps"]
+        text = step["systemMessage"]["systemMessage"]
+        self.assertIn("Check every diff twice.", text)
+        self.assertEqual(self.cookbook(["context", "agy"], stdin=payload, pane=self.pane).stdout, "")
+
     def test_an_install_the_pane_cannot_keep_fails_rather_than_pass_for_loaded(self) -> None:
         self.map_environment["ROOK_TEST_OLD_TMUX"] = "1"
         (self.home / "state" / "rook").mkdir(parents=True, exist_ok=True)
