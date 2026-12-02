@@ -950,6 +950,243 @@ class Connection:
         return raw
 
 
+@dataclass(frozen=True)
+class GitAccessResult:
+    """Whether one git repository can be read from this machine, and why not, in words to show the user."""
+
+    repo: str
+    status: str
+    reason: str
+
+
+class GitAccess:
+    """Reads git repositories as rook does when it installs a cookbook's skills, with no one at the keyboard:
+    git never asks for a username, a password or a passphrase, ssh never asks to trust a host or for a key,
+    and each read is bounded in time. Says whether a repository can be read and, when it cannot, which one
+    and why, in words to show the user. A repository over https is read with the token the user's roost holds
+    for its host, as `rook-cookbook` reads it, else with this machine's own git credentials."""
+
+    ACCESS_OK = "ok"
+    ACCESS_NO_CREDENTIALS = "no-credentials"
+    ACCESS_DENIED = "denied"
+    ACCESS_NOT_FOUND = "not-found"
+    ACCESS_UNREACHABLE = "unreachable"
+    ACCESS_ERROR = "error"
+    ACCESS_TIMEOUT_SECONDS = 30
+    ACCESS_GH_TIMEOUT_SECONDS = 10
+    ACCESS_GITHUB_HOST = "github.com"
+    ACCESS_GIT_SUFFIX = ".git"
+    """The word git and its remote helpers put before what they say, which tells the user nothing."""
+    ACCESS_LEVEL_PATTERN = re.compile(r"^(fatal|error|remote|ERROR):\s*")
+    ACCESS_URL_PATTERN = re.compile(r"^[a-z+]+://(?:[^@/]+@)?(?P<host>[^/:]+)(?::\d+)?/(?P<path>.*)$")
+    ACCESS_SCP_PATTERN = re.compile(r"^[^@/\s]+@(?P<host>[^:/\s]+):(?P<path>.*)$")
+    ACCESS_SSH_OPTIONS = "-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new"
+    """The variables `rook-cookbook` hands git a roost-held token in, which a check run from it reads too."""
+    ACCESS_USERNAME_ENV = "ROOK_GIT_USERNAME"
+    ACCESS_PASSWORD_ENV = "ROOK_GIT_PASSWORD"
+    ACCESS_CREDENTIAL_HELPER = '!f() { echo "username=$ROOK_GIT_USERNAME"; echo "password=$ROOK_GIT_PASSWORD"; }; f'
+    """What git and ssh print for each way a read fails, looked for in this order in what they print."""
+    LIST_ACCESS_PATTERNS = [
+        (ACCESS_NO_CREDENTIALS, re.compile(
+            r"terminal prompts disabled|could not read (username|password)|permission denied \(publickey"
+            r"|no more authentication methods"
+        )),
+        (ACCESS_NOT_FOUND, re.compile(
+            r"repository not found|repository '.*' not found|does not appear to be a git repository"
+            r"|requested url returned error: 404|project you were looking for could not be found"
+        )),
+        (ACCESS_DENIED, re.compile(
+            r"authentication failed|invalid username or password|permission to .* denied|access denied"
+            r"|requested url returned error: 40[13]|host key verification failed"
+        )),
+        (ACCESS_UNREACHABLE, re.compile(
+            r"could not resolve host|could not resolve hostname|connection timed out|operation timed out"
+            r"|failed to connect|connection refused|network is unreachable|connection reset|timed out after"
+        )),
+    ]
+
+    @classmethod
+    def environment(cls, map_base: dict[str, str] | None = None) -> dict[str, str]:
+        """The environment git runs in so that nothing it starts asks anyone anything.
+
+        Args:
+            map_base: the environment to start from; this process's when None
+
+        Returns:
+            the environment, with git's prompts off, no askpass program, Git Credential Manager kept from
+            asking, and ssh in batch mode with a short connect timeout, trusting a host it never saw
+        """
+        map_environment = dict(os.environ if map_base is None else map_base)
+        ssh_command = map_environment.get("GIT_SSH_COMMAND") or "ssh"
+        map_environment.update({
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "",
+            "SSH_ASKPASS": "",
+            "GCM_INTERACTIVE": "never",
+            "GIT_SSH_COMMAND": f"{ssh_command} {cls.ACCESS_SSH_OPTIONS}",
+        })
+        return map_environment
+
+    @classmethod
+    def url_of(cls, repo: str) -> str:
+        """A repository's git URL: `owner/repo` and `github.com/owner/repo` are GitHub's over https, a URL
+        stays as it is."""
+        if "://" in repo or cls.ACCESS_SCP_PATTERN.match(repo):
+            return repo
+        path = repo.strip("/")
+        if path.startswith(cls.ACCESS_GITHUB_HOST + "/"):
+            path = path[len(cls.ACCESS_GITHUB_HOST) + 1:]
+        return f"https://{cls.ACCESS_GITHUB_HOST}/{path}" + ("" if path.endswith(cls.ACCESS_GIT_SUFFIX) else cls.ACCESS_GIT_SUFFIX)
+
+    @classmethod
+    def host_of(cls, url: str) -> str:
+        """The host a repository lives on, as the user knows it: `GitHub` for github.com; empty when the URL
+        names none."""
+        match = cls.ACCESS_URL_PATTERN.match(url) or cls.ACCESS_SCP_PATTERN.match(url)
+        if match is None:
+            return ""
+        return "GitHub" if match.group("host") == cls.ACCESS_GITHUB_HOST else match.group("host")
+
+    @classmethod
+    def path_of(cls, url: str) -> str:
+        """A repository's path on its host, as `owner/repo`."""
+        match = cls.ACCESS_URL_PATTERN.match(url) or cls.ACCESS_SCP_PATTERN.match(url)
+        path = (match.group("path") if match else url).strip("/")
+        return path[: -len(cls.ACCESS_GIT_SUFFIX)] if path.endswith(cls.ACCESS_GIT_SUFFIX) else path
+
+    @classmethod
+    def check(cls, repo: str) -> GitAccessResult:
+        """Read a repository's head, as an install would fetch it, and say whether that worked.
+
+        Args:
+            repo: `owner/repo` on GitHub, or a git URL
+
+        Returns:
+            the outcome: `ok`, `no-credentials`, `denied`, `not-found`, `unreachable` or `error`, with the
+            reason in words to show the user
+        """
+        url = cls.url_of(repo)
+        map_environment = cls.environment()
+        list_config: list[str] = []
+        has_token = bool(map_environment.get(cls.ACCESS_PASSWORD_ENV))
+        if not has_token and url.startswith(("https://", "http://")):
+            map_credential = cls._roost_credential(url)
+            if map_credential:
+                map_environment[cls.ACCESS_USERNAME_ENV] = map_credential["username"]
+                map_environment[cls.ACCESS_PASSWORD_ENV] = map_credential["token"]
+                has_token = True
+        if has_token:
+            list_config = ["-c", "credential.helper=", "-c", f"credential.helper={cls.ACCESS_CREDENTIAL_HELPER}"]
+        try:
+            completed = subprocess.run(
+                ["git", *list_config, "ls-remote", url, "HEAD"],
+                env=map_environment,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.ACCESS_TIMEOUT_SECONDS,
+                start_new_session=True,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return cls._result(repo, url, cls.ACCESS_UNREACHABLE, f"no answer in {cls.ACCESS_TIMEOUT_SECONDS}s")
+        except OSError as err:
+            return GitAccessResult(repo=repo, status=cls.ACCESS_ERROR, reason=f"git does not run here: {err.strerror or err}")
+        if completed.returncode == 0:
+            return GitAccessResult(repo=repo, status=cls.ACCESS_OK, reason="")
+        said = completed.stderr.strip()
+        status = cls.status_of(said)
+        if status == cls.ACCESS_DENIED and has_token:
+            return cls._result(repo, url, status, "the token your server holds for it was refused")
+        list_lines = [line.strip() for line in said.splitlines() if line.strip()]
+        last_line = cls.ACCESS_LEVEL_PATTERN.sub("", list_lines[-1]) if list_lines else ""
+        return cls._result(repo, url, status, last_line or f"git exited with status {completed.returncode}")
+
+    @classmethod
+    def status_of(cls, said: str) -> str:
+        """How a read failed, from what git and ssh printed."""
+        lowered = said.lower()
+        for status, pattern in cls.LIST_ACCESS_PATTERNS:
+            if pattern.search(lowered):
+                return status
+        return cls.ACCESS_ERROR
+
+    @classmethod
+    def _result(cls, repo: str, url: str, status: str, said: str) -> GitAccessResult:
+        host = cls.host_of(url)
+        path = cls.path_of(url)
+        on_host = f" on {host}" if host else ""
+        if status == cls.ACCESS_NO_CREDENTIALS:
+            reason = f"needs {host + ' ' if host else ''}access to {path}: no credentials on this machine"
+            if host == "GitHub":
+                reason += cls._gh_hint()
+        elif status == cls.ACCESS_DENIED:
+            reason = f"needs {host + ' ' if host else ''}access to {path}: {said}"
+        elif status == cls.ACCESS_NOT_FOUND:
+            reason = f"cannot read {path}{on_host}: not found, or the credentials here cannot see it"
+        elif status == cls.ACCESS_UNREACHABLE:
+            reason = f"cannot reach {host or path}: {said}"
+        else:
+            reason = f"cannot read {path}{on_host}: {said}"
+        return GitAccessResult(repo=repo, status=status, reason=reason)
+
+    @classmethod
+    def _gh_hint(cls) -> str:
+        """What GitHub's own command line says of the sign-in here, when it is installed."""
+        gh = shutil.which("gh")
+        if gh is None:
+            return ""
+        try:
+            completed = subprocess.run(
+                [gh, "auth", "status", "--hostname", cls.ACCESS_GITHUB_HOST],
+                env=cls.environment(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=cls.ACCESS_GH_TIMEOUT_SECONDS,
+                start_new_session=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if completed.returncode == 0:
+            return " (gh is signed in, but git does not use it: run gh auth setup-git)"
+        return " (gh is not signed in: run gh auth login, then gh auth setup-git)"
+
+    @classmethod
+    def _roost_credential(cls, url: str) -> dict[str, str]:
+        """The token the user's roost holds for an https repository's host, or nothing."""
+        connection = Connection.load()
+        if connection is None:
+            return {}
+        try:
+            map_credential = connection.request("GET", "/v1/credentials/match?" + urllib.parse.urlencode({"repo": url}))
+        except RookClientError:
+            return {}
+        username = map_credential.get("username")
+        token = map_credential.get("token")
+        if not isinstance(username, str) or not isinstance(token, str) or not token:
+            return {}
+        return {"username": username, "token": token}
+
+    @classmethod
+    def run(cls, args: argparse.Namespace) -> int:
+        """`rook-client github-access <repo>...`: print, as one JSON object, each repository's status by the
+        name it was given; with `--explain`, print the one repository's reason alone, or `ok`.
+
+        Returns:
+            0 when every repository can be read, 1 otherwise
+        """
+        list_results = [cls.check(repo) for repo in args.repos]
+        if args.explain:
+            print(list_results[0].reason or cls.ACCESS_OK)
+        else:
+            print(json.dumps({result.repo: result.status for result in list_results}))
+            for result in list_results:
+                if result.reason:
+                    sys.stderr.write(f"{result.repo}: {result.reason}\n")
+        return 0 if all(result.status == cls.ACCESS_OK for result in list_results) else 1
+
+
 class AgyHook:
     """Antigravity's hooks, read as Claude Code's and answered as Antigravity takes it. Its payload names
     things its own way (`conversationId`, `transcriptPath`, a `toolCall`), has no event for a prompt but
@@ -5075,6 +5312,12 @@ def main(list_argv: list[str] | None = None) -> int:
     GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's cookbook runs"))
     UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook when it is newer"))
     LoginCommands.build_parser(commands.add_parser("login", help="sign this machine in to roost"))
+    access_parser = commands.add_parser(
+        "github-access",
+        help="whether this machine can read git repositories, without asking anyone anything, as JSON",
+    )
+    access_parser.add_argument("repos", nargs="+", metavar="repo", help="owner/repo on GitHub, or a git URL")
+    access_parser.add_argument("--explain", action="store_true", help="print the first repository's reason alone, or ok")
     launch_parser = commands.add_parser("launch", help="start Claude Code, Codex or Antigravity here with rook's hooks")
     launch_parser.add_argument("harness", choices=RookHooks.HOOKS_HARNESSES)
     launch_parser.add_argument("harness_args", nargs=argparse.REMAINDER)
@@ -5100,6 +5343,8 @@ def main(list_argv: list[str] | None = None) -> int:
         return LoginCommands.run(args)
     if args.command == "launch":
         return RookHooks.launch(args.harness, args.harness_args)
+    if args.command == "github-access":
+        return GitAccess.run(args)
     if args.command == "host":
         try:
             return HostCommands.run(args)
