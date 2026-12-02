@@ -5,7 +5,7 @@ use runa_rt_core::{
     AgentAsk, AgentHarness, AgentRecord, Input, OpenRun, Reply, RunState, SubagentTurn,
 };
 use serde_json::{Value as Json, json};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
 /// One hook firing: the harness, its event and its payload, mapped onto the run its session drives.
@@ -39,6 +39,18 @@ impl Hook {
         "[rook] Nothing of the cookbook is for you now. End your turn.";
     /// How much of a subagent's transcript is read for the job its prompt names.
     pub const HOOK_TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
+    /// How much of the end of an Antigravity transcript is read for its last steps.
+    pub const HOOK_TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
+    /// What an Antigravity conversation another agent started begins with, before that agent's id.
+    pub const HOOK_AGY_SENDER_MARK: &'static str = " sender=";
+    /// What marks a message from another agent in an Antigravity conversation.
+    pub const HOOK_AGY_MESSAGE_MARK: &'static str = "[Message] ";
+    /// The Antigravity transcript step the user's prompt is.
+    pub const HOOK_AGY_USER_STEP: &'static str = "USER_INPUT";
+    /// The Antigravity transcript step a model call answers with.
+    pub const HOOK_AGY_MODEL_STEP: &'static str = "PLANNER_RESPONSE";
+    /// The length of a conversation's id, a UUID as text.
+    pub const HOOK_AGY_ID_CHARS: usize = 36;
     /// The event Antigravity fires before each model call; its first of a turn carries the prompt.
     pub const HOOK_AGY_INVOCATION: &'static str = "PreInvocation";
     /// Antigravity's payload fields, by the names Claude Code gives them.
@@ -128,6 +140,9 @@ impl Hook {
             return Ok(String::new());
         }
         let Some(run_id) = app.store().run_of_session(&session_id)? else {
+            if let Some(subagent) = self.agy_subagent() {
+                return subagent.handle(app);
+            }
             return Ok(self.woken(Reply::default()));
         };
         app.note_pane(&session_id);
@@ -263,6 +278,7 @@ impl Hook {
                 prompt: None,
             },
             Hook::HOOK_PROMPT if self.is_wake() => Input::Tick { job: None },
+            Hook::HOOK_PROMPT if self.is_agy_notice() => return None,
             Hook::HOOK_PROMPT => Input::Context {
                 is_session_start: false,
                 prompt: Some(Hook::text(&self.payload, "prompt")),
@@ -279,7 +295,7 @@ impl Hook {
             Hook::HOOK_STOP => Input::TurnEnded {
                 tokens: Hook::tokens(&self.payload).or(tokens),
             },
-            Hook::HOOK_SUBAGENT_STOP if self.harness == Harness::Claude => {
+            Hook::HOOK_SUBAGENT_STOP => {
                 let agent_id = Hook::text(&self.payload, "agent_id");
                 if agent_id.is_empty() {
                     return None;
@@ -431,16 +447,139 @@ impl Hook {
         }
     }
 
+    /// The job a subagent runs, from the head of its transcript: for Codex, the name its task was
+    /// given, the last part of the rollout's `agent_path`, as the subagent's message itself is kept
+    /// encrypted; for the others, the job its prompt marks.
     fn job_in_transcript(&self) -> Option<String> {
         let path = Some(Hook::text(&self.payload, "agent_transcript_path"))
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| Hook::text(&self.payload, "transcript_path"));
+        let head = Hook::head_of(&path)?;
+        if self.harness == Harness::Codex {
+            return Hook::codex_task_job(&head);
+        }
+        runa_rt_core::Machine::job_in_prompt(&head)
+    }
+
+    /// The job a Codex rollout's subagent was named for: the last part of the `agent_path` its
+    /// first line, the session's meta, gives (`/root/j2`).
+    fn codex_task_job(head: &str) -> Option<String> {
+        let meta: Json = serde_json::from_str(head.lines().next()?).ok()?;
+        let agent_path = meta["payload"]["agent_path"].as_str()?;
+        let task = agent_path.rsplit('/').next()?;
+        runa_rt_core::Machine::is_job_id(task).then(|| task.to_string())
+    }
+
+    /// An Antigravity hook from a subagent's own conversation, which drives no run, as a hook of
+    /// the session that started it: Antigravity gives a subagent a conversation of its own and fires
+    /// its hooks there, naming no parent, but the conversation's first step is the message the
+    /// parent started it with (`[Message] … sender=<parent> …`). Its `Stop` reads as the parent's
+    /// `SubagentStop` and its `PostToolUse` as a call from the subagent, both carrying the
+    /// conversation as `agent_id`, its transcript as `agent_transcript_path` and, for `Stop`, its
+    /// last answer as `last_assistant_message`; any other event is nothing to the run.
+    ///
+    /// # Returns
+    ///
+    /// The hook as the parent's, or `None` for one that is not a subagent's.
+    fn agy_subagent(&self) -> Option<Hook> {
+        if self.harness != Harness::Agy || self.payload.get("agent_id").is_some() {
+            return None;
+        }
+        let event = match self.event.as_str() {
+            Hook::HOOK_STOP => Hook::HOOK_SUBAGENT_STOP,
+            Hook::HOOK_TOOL_DONE => Hook::HOOK_TOOL_DONE,
+            _ => return None,
+        };
+        let transcript = Hook::text(&self.payload, "transcript_path");
+        let parent = Hook::agy_sender(&Hook::head_of(&transcript)?)?;
+        let Json::Object(mut map_payload) = self.payload.clone() else {
+            return None;
+        };
+        let conversation = Hook::text(&self.payload, "session_id");
+        map_payload.insert("session_id".to_string(), json!(parent));
+        map_payload.insert("agent_id".to_string(), json!(conversation));
+        map_payload.insert("agent_transcript_path".to_string(), json!(transcript));
+        map_payload.remove("transcript_path");
+        if event == Hook::HOOK_SUBAGENT_STOP {
+            let answer = Hook::agy_steps(&transcript)
+                .iter()
+                .rev()
+                .find(|step| step["type"] == Hook::HOOK_AGY_MODEL_STEP)
+                .and_then(|step| step["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            map_payload.insert("last_assistant_message".to_string(), json!(answer));
+        }
+        Some(Hook {
+            harness: Harness::Agy,
+            event: event.to_string(),
+            payload: Json::Object(map_payload),
+        })
+    }
+
+    /// The agent that started an Antigravity conversation, from its transcript's first step: the
+    /// `sender` of the message it begins with, when that is a conversation's id.
+    fn agy_sender(head: &str) -> Option<String> {
+        let step: Json = serde_json::from_str(head.lines().next()?).ok()?;
+        let content = step["content"].as_str()?;
+        let message = &content[content.find(Hook::HOOK_AGY_MESSAGE_MARK)?..];
+        let after = &message
+            [message.find(Hook::HOOK_AGY_SENDER_MARK)? + Hook::HOOK_AGY_SENDER_MARK.len()..];
+        let sender: String = after
+            .chars()
+            .take_while(|character| character.is_ascii_hexdigit() || *character == '-')
+            .collect();
+        (sender.len() == Hook::HOOK_AGY_ID_CHARS).then_some(sender)
+    }
+
+    /// Whether an Antigravity turn starts with no prompt of the user's: a turn the conversation
+    /// begins on its own, as when a subagent it started finishes, has no `USER_INPUT` step after
+    /// its model's last answer. A transcript that cannot be read takes the turn for a prompt.
+    fn is_agy_notice(&self) -> bool {
+        if self.harness != Harness::Agy {
+            return false;
+        }
+        let list_steps = Hook::agy_steps(&Hook::text(&self.payload, "transcript_path"));
+        let last_of = |kind: &str| list_steps.iter().rposition(|step| step["type"] == kind);
+        match (
+            last_of(Hook::HOOK_AGY_USER_STEP),
+            last_of(Hook::HOOK_AGY_MODEL_STEP),
+        ) {
+            (Some(prompt), Some(answer)) => answer > prompt,
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// The steps at the end of an Antigravity transcript, oldest first; none when it cannot be read.
+    fn agy_steps(path: &str) -> Vec<Json> {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return Vec::new();
+        };
+        let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let start = length.saturating_sub(Hook::HOOK_TRANSCRIPT_TAIL_BYTES);
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut bytes).is_err() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .skip(usize::from(start > 0))
+            .filter_map(|line| serde_json::from_str::<Json>(line).ok())
+            .collect()
+    }
+
+    /// The head of a transcript, as text; `None` when it cannot be read.
+    fn head_of(path: &str) -> Option<String> {
+        if path.is_empty() {
+            return None;
+        }
         let file = std::fs::File::open(path).ok()?;
         let mut bytes = Vec::new();
         file.take(Hook::HOOK_TRANSCRIPT_HEAD_BYTES)
             .read_to_end(&mut bytes)
             .ok()?;
-        runa_rt_core::Machine::job_in_prompt(&String::from_utf8_lossy(&bytes))
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn tokens(payload: &Json) -> Option<u64> {

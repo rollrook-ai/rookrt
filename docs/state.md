@@ -55,7 +55,7 @@
 | `project` | where `Sh` runs, and what edited paths are made relative to |
 | `program_hash` | the `hash` of the runa-bin's one source, or of each of its `sources` in order, joined by `+`; a state is never resumed against another program |
 | `mode` | `use`, or `debug`: only a run in debug mode stops at breakpoints or takes debugger changes |
-| `harness`, `model` | what the hooks said; `agent.harness` and `agent.model` read them, and `Async` runs a job in turn on any harness but `claude` |
+| `harness`, `model` | what the hooks said; `agent.harness` and `agent.model` read them, and `Async` runs a job in turn on any harness but `claude`, `codex` and `agy` |
 | `status` | `running`, `waiting` (on the session's own agent), `sleeping` with `until_ms` (on the clock, with nothing for the agent until then: a task of the session's agent sleeps, or the start task has returned and a timer has not come due), `paused` (by the debugger or a fork), `done` (nothing left until a handler fires, and no timer to come due), `stopped` (by `runa-rt run stop`; it takes inputs but runs nothing), or `failed` with `error`: the start task or a handler ended with a failure no `try` caught, or the run went past what it may compute without a step ([event-log.md](event-log.md#effects)); a failed run takes inputs but runs nothing |
 | `seq` | the last event written; the log past it is what a resume replays |
 | `jobs` | each job by id (`j1`, `j2`, …): `function`, `name`, `status` (`starting`, `running`, `in_turn`, `done`), `agent_id`, `thread`, `result` (what its task returned, a constant, or the subagent's last reply as a `str` when it returned nothing), `error` (the message of the failure it ended with, else empty) and `failure` (that failure, left out when it did not fail), which reading `job.result` raises |
@@ -70,7 +70,7 @@
 
 ## Threads
 
-A thread is one agent running the program. Thread 0 is the session's own agent; `Async` on Claude Code adds a thread for the subagent that runs the job, and the job's frame is pushed there. A job run in turn (Codex, or a subagent's own `Async`) is a frame on the spawning thread.
+A thread is one agent running the program. Thread 0 is the session's own agent; `Async` on Claude Code, Codex or Antigravity adds a thread for the subagent that runs the job, and the job's frame is pushed there ([hooks.md](hooks.md#jobs-in-subagents)). A job run in turn (a harness runa-rt does not know, or a subagent's own `Async`) is a frame on the spawning thread.
 
 | Field | Is |
 |---|---|

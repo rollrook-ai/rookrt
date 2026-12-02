@@ -65,8 +65,10 @@ impl Machine {
     pub const MACHINE_PRINT_SEPARATOR: &'static str = " ";
     /// How many times an unanswered question is asked again before its frame ends on an error.
     pub const MACHINE_REMINDERS_MAX: usize = 3;
-    /// The harness whose agents start subagents the runtime can drive.
-    pub const MACHINE_SUBAGENT_HARNESS: &'static str = "claude";
+    /// The harnesses whose agents start subagents the runtime can drive: Claude Code's and Codex's
+    /// end their turns through `SubagentStop`, Antigravity's through their own conversation's
+    /// `Stop`.
+    pub const MACHINE_SUBAGENT_HARNESSES: [&'static str; 3] = ["claude", "codex", "agy"];
     /// The tools that edit a file, by the names the harnesses give them: Claude Code's, Codex's and
     /// Antigravity's.
     pub const MACHINE_EDIT_TOOLS: [&'static str; 11] = [

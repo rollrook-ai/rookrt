@@ -1167,7 +1167,7 @@ impl Machine {
         let is_subagent_thread = self.thread(thread).is_some_and(|entry| entry.job.is_some());
         let is_in_turn = is_subagent_thread
             || self.state.harness.as_deref().is_some_and(|harness| {
-                !harness.is_empty() && harness != Machine::MACHINE_SUBAGENT_HARNESS
+                !harness.is_empty() && !Machine::MACHINE_SUBAGENT_HARNESSES.contains(&harness)
             });
         self.state.map_jobs.insert(
             job_id.clone(),

@@ -178,7 +178,7 @@ fn a_subagent_running_a_job_is_kept_going_with_its_steps() {
 }
 
 #[test]
-fn codex_runs_a_job_in_turn_and_has_no_subagent_hook() {
+fn a_codex_subagent_takes_the_job_its_task_is_named_for() {
     let rt = Rt::new("codex");
     rt.start(SHIP, "s3", &[]);
     let output = rt
@@ -194,17 +194,67 @@ fn codex_runs_a_job_in_turn_and_has_no_subagent_hook() {
             .unwrap()
             .contains("- be brief")
     );
-    assert_has(&rt.stop("codex", "s3"), "Is the build clean?");
-    rt.ok(&["answer", "--session", "s3", "no", "--why", "warnings"]);
-    assert_has(&rt.stop("codex", "s3"), "Write the changelog.");
-    assert_eq!(
+    let step = rt.stop("codex", "s3");
+    assert_has(&step, "spawn_agent tool, with task_name \"j1\"");
+    assert_has(&step, "[rook job j1 of cookbook pb]");
+    let rollout = |name: &str, agent_path: &str| {
+        let path = rt.path(name);
+        write(
+            &path,
+            &format!(
+                "{}\n{}\n",
+                json!({"type": "session_meta", "payload": {"id": "01a2354a", "agent_path": agent_path,
+                       "base_instructions": {"text": "[rook job j9 of cookbook pb] from the parent's history"}}}),
+                json!({"type": "response_item", "payload": {"type": "agent_message", "content": [
+                    {"type": "input_text", "text": "Message Type: NEW_TASK"},
+                    {"type": "encrypted_content", "encrypted_content": "gAAAA"}]}})
+            ),
+        );
+        path
+    };
+    let helper = rollout("rollout-helper.jsonl", "/root/helper");
+    let job = rollout("rollout-j1.jsonl", "/root/j1");
+    let subagent_stop = |agent_id: &str, transcript: &std::path::Path, message: &str| {
         rt.hook(
             "codex",
             "s3",
-            json!({"hook_event_name": "SubagentStop", "agent_id": "x"})
-        ),
-        None
+            json!({
+                "hook_event_name": "SubagentStop",
+                "agent_id": agent_id,
+                "agent_type": "default",
+                "agent_transcript_path": transcript.to_string_lossy(),
+                "last_assistant_message": message,
+                "stop_hook_active": false,
+            }),
+        )
+    };
+    assert_eq!(subagent_stop("helper-1", &helper, "done"), None);
+    let output = subagent_stop("agent-1", &job, "ready").unwrap();
+    assert_eq!(output["decision"], "block");
+    assert_has(
+        &output["reason"].as_str().map(str::to_string),
+        "Is the build clean?",
     );
+    assert_has(
+        &output["reason"].as_str().map(str::to_string),
+        "runa-rt answer --job j1",
+    );
+    assert_has(&rt.stop("codex", "s3"), "Write the changelog.");
+    assert_has(
+        &rt.stop("codex", "s3"),
+        "Wait for the subagents running ship.check",
+    );
+    rt.ok(&[
+        "answer",
+        "--session",
+        "s3",
+        "--job",
+        "j1",
+        "no",
+        "--why",
+        "warnings",
+    ]);
+    assert_eq!(subagent_stop("agent-1", &job, "warnings"), None);
     assert_has(&rt.stop("codex", "s3"), "Check said: all pass []");
     let printed = rt.json(&["debug", "--session", "s3", "print", "agent.model"]);
     assert_eq!(printed["value"]["value"], "gpt-5-codex");
@@ -699,10 +749,136 @@ fn agy_stop(rt: &Rt, session: &str) -> Option<String> {
     Some(output["reason"].as_str().unwrap().to_string())
 }
 
+/// SHIP with its check called rather than run as a job.
+const SHIP_IN_TURN: &str = r#"from runa import Ask, Do, Rule, Start
+
+Rule("be brief")
+
+def ship():
+    def check():
+        Rule("run the slow tests too")
+        if Ask("Is the build clean?"):
+            Do("Run the tests.")
+        return "all pass"
+    result = check()
+    Do("Write the changelog.")
+    Do(f"Check said: {result}")
+
+Start(ship)
+"#;
+
+/// An Antigravity transcript of the given steps, one JSON object per line.
+fn agy_transcript(rt: &Rt, name: &str, list_steps: &[serde_json::Value]) -> std::path::PathBuf {
+    let path = rt.path(name);
+    let lines: Vec<String> = list_steps.iter().map(|step| step.to_string()).collect();
+    write(&path, &format!("{}\n", lines.join("\n")));
+    path
+}
+
+#[test]
+fn an_agy_subagent_runs_its_job_through_its_own_conversations_hooks() {
+    let rt = Rt::new("agy-subagent");
+    let parent = "5fb8232b-1c06-4686-916e-5e0cb8f8a612";
+    let subagent = "67537f5e-2e4e-4468-b150-f1035a115d36";
+    let run = rt.start(SHIP, parent, &[]);
+    let step = agy_stop(&rt, parent);
+    assert_has(&step, "the invoke_subagent tool");
+    assert_has(&step, "[rook job j1 of cookbook pb]");
+    let message = format!(
+        "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T05:48:56Z sender={parent} \
+         priority=MESSAGE_PRIORITY_HIGH content=[rook job j1 of cookbook pb] You carry out task ship.check\n</SYSTEM_MESSAGE>"
+    );
+    let first =
+        json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": message});
+    let answer =
+        |text: &str| json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": text});
+    let transcript = agy_transcript(&rt, "sub.jsonl", &[first.clone(), answer("ready")]);
+    let sub_hook = |event: &str, payload: serde_json::Value| {
+        let mut payload = payload;
+        payload["transcriptPath"] = json!(transcript.to_string_lossy());
+        agy_hook(&rt, subagent, event, payload)
+    };
+    assert_eq!(sub_hook("SessionStart", json!({})), None);
+    assert_eq!(
+        sub_hook(
+            "PreInvocation",
+            json!({"invocationNum": 0, "lastUserInput": ""})
+        ),
+        None
+    );
+    let output = sub_hook("Stop", json!({"terminationReason": "NO_TOOL_CALL"})).unwrap();
+    assert_eq!(output["decision"], "continue");
+    assert_has(
+        &output["reason"].as_str().map(str::to_string),
+        "Is the build clean?",
+    );
+    assert_has(
+        &output["reason"].as_str().map(str::to_string),
+        "runa-rt answer --job j1",
+    );
+    let kept: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(rt.state.path.join("runs").join(&run).join("agent.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        kept["subagents"],
+        json!({subagent: transcript.to_string_lossy()})
+    );
+    assert_eq!(kept["transcript"], json!(null));
+    assert_has(&agy_stop(&rt, parent), "Write the changelog.");
+    assert_has(
+        &agy_stop(&rt, parent),
+        "Wait for the subagents running ship.check",
+    );
+    rt.ok(&[
+        "answer",
+        "--session",
+        parent,
+        "--job",
+        "j1",
+        "no",
+        "--why",
+        "warnings",
+    ]);
+    agy_transcript(
+        &rt,
+        "sub.jsonl",
+        &[first, answer("ready"), answer("not clean")],
+    );
+    assert_eq!(
+        sub_hook("Stop", json!({"terminationReason": "NO_TOOL_CALL"})),
+        None
+    );
+    let woken = agy_transcript(
+        &rt,
+        "parent.jsonl",
+        &[
+            json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nship it\n</USER_REQUEST>"}),
+            answer("Waiting."),
+            json!({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "Subagent finished"}),
+        ],
+    );
+    assert_eq!(
+        agy_hook(
+            &rt,
+            parent,
+            "PreInvocation",
+            json!({"invocationNum": 0, "lastUserInput": "ship it", "transcriptPath": woken.to_string_lossy()}),
+        ),
+        None
+    );
+    assert_has(&agy_stop(&rt, parent), "Check said: all pass []");
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(rt.state.path.join("runs").join(&run).join("state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["jobs"]["j1"]["agent_id"], subagent);
+}
+
 #[test]
 fn agy_is_told_the_rules_as_a_turn_starts_and_each_step_as_a_reason_to_go_on() {
     let rt = Rt::new("agy");
-    rt.start(SHIP, "s20", &[]);
+    rt.start(SHIP_IN_TURN, "s20", &[]);
     let output = agy_hook(
         &rt,
         "s20",
@@ -734,7 +910,7 @@ fn agy_is_told_the_rules_as_a_turn_starts_and_each_step_as_a_reason_to_go_on() {
     assert_has(&agy_stop(&rt, "s20"), "Is the build clean?");
     rt.ok(&["answer", "--session", "s20", "no", "--why", "warnings"]);
     assert_has(&agy_stop(&rt, "s20"), "Write the changelog.");
-    assert_has(&agy_stop(&rt, "s20"), "Check said: all pass []");
+    assert_has(&agy_stop(&rt, "s20"), "Check said: all pass");
     assert_eq!(agy_stop(&rt, "s20"), None);
     let printed = rt.json(&["debug", "--session", "s20", "print", "agent.harness"]);
     assert_eq!(printed["value"]["value"], "agy");

@@ -999,8 +999,47 @@ fn an_async_task_runs_in_a_subagent_and_wait_takes_its_return() {
 }
 
 #[test]
-fn without_subagents_an_async_task_runs_in_turn() {
+fn codex_and_antigravity_start_a_subagent_with_their_own_tool() {
     let mut run = Driver::on("codex", SHIP);
+    let step = assert_step(run.stop(), "Start a subagent in the background");
+    assert!(
+        step.contains("(the spawn_agent tool, with task_name \"j1\" and fork_turns \"none\")"),
+        "{step}"
+    );
+    assert!(step.contains("[rook job j1 of cookbook pb]"));
+    assert_eq!(
+        run.machine.state().map_jobs["j1"].status,
+        JobStatus::Starting
+    );
+    assert_step(run.stop(), "Write the changelog.");
+    let wait = assert_step(
+        run.stop(),
+        "Wait for the subagents running ship.check to finish.",
+    );
+    assert!(
+        wait.contains("Wait for them with the wait_agent tool"),
+        "{wait}"
+    );
+    let mut run = Driver::on("agy", SHIP);
+    let step = assert_step(run.stop(), "Start a subagent in the background");
+    assert!(step.contains("(the invoke_subagent tool)"), "{step}");
+    assert_eq!(
+        runa_rt_core::Machine::job_in_prompt(&step),
+        Some("j1".to_string())
+    );
+    assert_step(run.stop(), "Write the changelog.");
+    let wait = assert_step(
+        run.stop(),
+        "Wait for the subagents running ship.check to finish.",
+    );
+    assert!(wait.contains("end your turn now"), "{wait}");
+    let first = run.subagent("sub-1", Some("j1"), "ready").text.unwrap();
+    assert!(first.contains("runa-rt answer --job j1 yes"));
+}
+
+#[test]
+fn without_subagents_an_async_task_runs_in_turn() {
+    let mut run = Driver::on("other", SHIP);
     assert_step(run.stop(), "Is the build clean?");
     run.yes(false);
     assert_step(run.stop(), "Write the changelog.");
@@ -1133,7 +1172,7 @@ Start(t)
 #[test]
 fn a_failed_job_does_not_fail_its_starter_and_reading_its_result_raises_its_failure() {
     let mut run = Driver::on(
-        "codex",
+        "other",
         r#"from runa import Async, Do, Fail, Start, Wait
 
 def t():

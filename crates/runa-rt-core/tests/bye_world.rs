@@ -112,7 +112,7 @@ fn warnings(run: &Driver) -> Vec<String> {
 #[test]
 fn bye_world_runs_to_its_end_with_its_jobs_skills_and_defers_last_first() {
     let shell = shell_failing(&["import playwright"]);
-    let mut run = Driver::of_program(bye_world(), Some("codex"), Mode::Use, shell, false);
+    let mut run = Driver::of_program(bye_world(), Some("other"), Mode::Use, shell, false);
     let list_prompts = drive(&mut run, willing_agent);
     assert_eq!(run.machine.state().status, RunStatus::Done);
     assert_eq!(
@@ -123,7 +123,7 @@ fn bye_world_runs_to_its_end_with_its_jobs_skills_and_defers_last_first() {
     let read_design = steps_with(&list_prompts, "then write site/index.html");
     assert!(
         read_design[0]
-            .contains("Read the skill frontend-design, at .agents/skills/frontend-design/SKILL.md"),
+            .contains("Read the skill frontend-design, at .claude/skills/frontend-design/SKILL.md"),
         "{read_design:?}"
     );
     assert_eq!(
@@ -171,7 +171,7 @@ fn bye_world_runs_to_its_end_with_its_jobs_skills_and_defers_last_first() {
 #[test]
 fn a_failure_propagates_out_of_main_through_its_defers_and_fails_the_run() {
     let shell = shell_failing(&["import playwright", "test -s site/index.html"]);
-    let mut run = Driver::of_program(bye_world(), Some("codex"), Mode::Use, shell, false);
+    let mut run = Driver::of_program(bye_world(), Some("other"), Mode::Use, shell, false);
     let list_prompts = drive(&mut run, |prompt| {
         if prompt.contains("List the id of every event") {
             return Some(AnswerValue::List(Vec::new()));
@@ -200,7 +200,7 @@ fn a_failure_propagates_out_of_main_through_its_defers_and_fails_the_run() {
 #[test]
 fn a_failure_in_a_called_module_fails_its_caller_unless_caught() {
     let shell = shell_failing(&["mkdir -p research", "test -s site/index.html"]);
-    let mut run = Driver::of_program(bye_world(), Some("codex"), Mode::Use, shell, false);
+    let mut run = Driver::of_program(bye_world(), Some("other"), Mode::Use, shell, false);
     let list_prompts = drive(&mut run, willing_agent);
     assert_eq!(
         run.machine.state().status,
@@ -217,7 +217,7 @@ fn a_failure_in_a_called_module_fails_its_caller_unless_caught() {
 #[test]
 fn a_question_left_unanswered_fails_verify_and_verify_all_catches_it() {
     let shell = shell_failing(&["import playwright"]);
-    let mut run = Driver::of_program(bye_world(), Some("codex"), Mode::Use, shell, false);
+    let mut run = Driver::of_program(bye_world(), Some("other"), Mode::Use, shell, false);
     let list_prompts = drive(&mut run, |prompt| {
         if prompt.contains("Is the lead alpha in data/leads.json still without") {
             return None;

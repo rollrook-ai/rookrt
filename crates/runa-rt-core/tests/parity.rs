@@ -276,7 +276,7 @@ fn test_an_async_task_runs_in_a_subagent_rook_drives_and_wait_takes_its_return()
 
 #[test]
 fn test_without_subagents_an_async_task_runs_in_turn() {
-    let mut run = Driver::on("codex", SHIP);
+    let mut run = Driver::on("other", SHIP);
     assert_step(run.stop(), "Is the build clean?");
     run.yes(false);
     assert_step(run.stop(), "Write the changelog.");

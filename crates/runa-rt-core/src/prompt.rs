@@ -13,6 +13,11 @@ impl Machine {
     pub const MACHINE_JOB_MARK: &'static str = "[rook job ";
     /// What follows a job's id in its mark.
     pub const MACHINE_JOB_MARK_END: &'static str = " of cookbook ";
+    /// Codex's harness name, whose subagents are told their job by their task's name, and whose
+    /// agent is not woken when a subagent finishes, so it waits for its subagents in its turn.
+    const MACHINE_HARNESS_CODEX: &'static str = "codex";
+    /// Antigravity's harness name, whose subagents are started with `invoke_subagent`.
+    const MACHINE_HARNESS_AGY: &'static str = "agy";
 
     /// What to hand a thread's agent for what the thread waits on, the notices it has not heard
     /// first; empty when it waits on nothing.
@@ -68,8 +73,9 @@ impl Machine {
                     Machine::MACHINE_JOB_MARK_END
                 );
                 format!(
-                    "{lead}{} Start a subagent in the background (the Agent tool, run_in_background) for task {name}, with exactly this prompt:\n\n{prompt}\n\nDo not wait for it or do its work; once it is started, end your turn.",
-                    mark(&file, line)
+                    "{lead}{} Start a subagent in the background ({}) for task {name}, with exactly this prompt:\n\n{prompt}\n\nDo not wait for it or do its work; once it is started, end your turn.",
+                    mark(&file, line),
+                    self.spawn_tool(&job_id)
                 )
             }
             Pending::Ask {
@@ -142,11 +148,30 @@ impl Machine {
                     .map(|entry| entry.name.clone())
                     .collect::<Vec<String>>()
                     .join(", ");
+                let how = if self.state.harness.as_deref() == Some(Machine::MACHINE_HARNESS_CODEX) {
+                    "Wait for them with the wait_agent tool and do nothing else meanwhile; once they have finished, end your turn, and rook goes on."
+                } else {
+                    "Do nothing else meanwhile; end your turn now, and rook goes on as they finish."
+                };
                 format!(
-                    "{lead}{} Wait for the subagents running {names} to finish. Do nothing else meanwhile; end your turn now, and rook goes on as they finish.",
+                    "{lead}{} Wait for the subagents running {names} to finish. {how}",
                     mark(&file, line)
                 )
             }
+        }
+    }
+
+    /// How the session's agent starts a subagent for a job, in its harness's words: Codex is told
+    /// to name the subagent's task for the job, which its rollout keeps as the subagent's
+    /// `agent_path`, and to start it without the conversation so far; the others find the job in
+    /// the prompt.
+    fn spawn_tool(&self, job_id: &str) -> String {
+        match self.state.harness.as_deref() {
+            Some(Machine::MACHINE_HARNESS_CODEX) => {
+                format!("the spawn_agent tool, with task_name \"{job_id}\" and fork_turns \"none\"")
+            }
+            Some(Machine::MACHINE_HARNESS_AGY) => "the invoke_subagent tool".to_string(),
+            _ => "the Agent tool, run_in_background".to_string(),
         }
     }
 
@@ -271,14 +296,22 @@ impl Machine {
                 .chars()
                 .take_while(|character| character.is_ascii_alphanumeric())
                 .collect();
-            let is_job = id.len() > 1
-                && id.starts_with('j')
-                && id[1..].chars().all(|character| character.is_ascii_digit());
-            if is_job && after[id.len()..].starts_with(Machine::MACHINE_JOB_MARK_END) {
+            if Machine::is_job_id(&id)
+                && after[id.len()..].starts_with(Machine::MACHINE_JOB_MARK_END)
+            {
                 return Some(id);
             }
             rest = after;
         }
         None
+    }
+
+    /// Whether a text is a job's id as the run gives them: `j` and a number.
+    pub fn is_job_id(text: &str) -> bool {
+        text.len() > 1
+            && text.starts_with('j')
+            && text[1..]
+                .chars()
+                .all(|character| character.is_ascii_digit())
     }
 }

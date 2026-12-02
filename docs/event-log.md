@@ -33,7 +33,7 @@ Values are runa-bin's constants, tagged by `type` ([runa-bin's constants](https:
 | `context` | `is_session_start`, `prompt` | `SessionStart` (`prompt` null) and `UserPromptSubmit` |
 | `tool` | `tool_name`, `tool_input`, `agent_id` | `PostToolUse` |
 | `turn_ended` | `tokens` (null unless the payload says) | `Stop` |
-| `subagent_turn_ended` | `agent_id`, `job` (the job its transcript names, the first time), `last_message` | Claude Code's `SubagentStop` |
+| `subagent_turn_ended` | `agent_id`, `job` (the job its transcript names, the first time), `last_message` | Claude Code's or Codex's `SubagentStop`, or the `Stop` of an Antigravity subagent's conversation |
 | `answer` | `job`, `answer`: `value`, `why`, `by` (`agent`, `debugger`, `fork`). `value` is `true` or `false` for a yes-or-no question, an array of strings for a list, a string for text or a choice (checked against the choice's options as the turn ends), or `{"windows": [...]}` for a window or windows question, each pick `{"index": n}` (its number in the list asked among, from 1) or `{"app": "…", "title": "…"}`, and `{"windows": []}` for none | `runa-rt answer` |
 | `debug` | `command`, tagged by `command`: `break` (`target`; a line's is `{"type": "line", "line", "file"}`, `file` the entry's when left out), `delete` (`id`), `clear` (`line`, and `file` when not the entry's), `step`, `next`, `finish`, `continue`, `pause`, `assign` (`name`, `value`: a Python literal as text, `"'2.4.1'"`, `"[1, 2]"`; `job`), `answer` (`value`, as JSON, `why`, `job`), `prompt` (`prompt`) | `runa-rt debug …` |
 | `resume` | | going on from where a fork stopped its run |
