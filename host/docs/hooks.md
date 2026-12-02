@@ -38,6 +38,22 @@ Every `agy` runs the plugin, wherever it was started, so each command first ends
 
 Raven needs neither file: RollRook starts it with `--setting-sources project` and the runa-rt hooks in its own workspace's `.claude/settings.json`, and Codex with `--ignore-user-config`. The agents Raven asks roost to start come through `spawn` like the others.
 
+## Skills and memory
+
+`rook-client event hook` reports what an agent does to skills and memory as the same events for every harness (`uses` and `updated` of a skill by its name, `wrote` of a memory with its `text`, `path` and `project`; see roost's resources), so roost and RollRook tell no harness from another. Each harness shows it differently:
+
+| | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| A skill is used | `PreToolUse` of `Skill`; a `Bash` command naming its `SKILL.md` | the prompt names it as `$name`; a `Bash` command (also `shell`, `exec_command`) names its `SKILL.md`, as `cat` or `sed -n` read it | the prompt starts `/name`; `read_file` or `view_file` of its `SKILL.md`, or `run_command` naming it |
+| A skill is updated | `Write`, `Edit`, `MultiEdit` or `NotebookEdit` of a file in its folder; a `Bash` command redirecting into one | `apply_patch` adding, updating or deleting a file in its folder, also a patch applied through the shell; a command redirecting (`>`, `>>`) or `tee`ing into one | `write_file`, `edit_file` (and the older `write_to_file`, `replace_file_content`, `multi_replace_file_content`) of a file in its folder; `run_command` redirecting into one |
+| Memory is written | a write into `~/.claude/projects/<project>/memory/` | a write, as above, of an `AGENTS.md` or `AGENTS.override.md` | a write, as above, of a `GEMINI.md` or `AGENTS.md` |
+
+A skill's folder is `<name>/` under a project's `.claude/skills` or `.agents/skills`, an account's (`~/.claude-<name>/skills`, `~/.agents/skills`, `$CODEX_HOME/skills` and its `.system`), `~/.gemini/config/skills` or `/etc/codex/skills`. A skill named in a prompt counts only when its `SKILL.md` is in one of the folders the harness finds skills in for the session: `.agents/skills` in the session's folder and each above it, then the account's. A path given relative is taken in the command's `workdir`, else the session's folder.
+
+An instructions file is a memory named `<folder>/<file>` (`api/AGENTS.md`), its `project` the folder holding it as Claude Code names a project (`-srv-api`), and empty for one every project loads (`$CODEX_HOME/AGENTS.md`, `~/.gemini/GEMINI.md`). Deleting one reports nothing.
+
+What the hooks cannot see goes unreported: a file a command writes some other way than a redirection or `tee` (`sed -i`, `cp`, a script; a `sed -i` of a `SKILL.md` counts as a use), a `SKILL.md` a command reads without naming it, the skills Codex's own tools list and read (`skills.read`), the memories Codex consolidates by itself under `$CODEX_HOME/memories`, and what Antigravity keeps in its knowledge base.
+
 ## Older installs
 
 Until now rook merged its hooks into `~/.claude/settings.json`, each account folder's `~/.claude-<name>/settings.json`, and Codex's `~/.codex/hooks.json`, so every agent you started anywhere ran them, and a hook naming a tool rook had since renamed (`rook-playbook`) broke every prompt. `rook-hooks install` takes them back out of all of those, and of `$CLAUDE_CONFIG_DIR` and `$CODEX_HOME`'s: every hook whose command runs `~/.local/bin/rook-agent`, `rook-session`, `rook-cookbook`, `rook-playbook`, `rook-client` or `rook-music`, vibebox's `~/.local/bin/vbox-*`, or `rookrt hook` / `runa-rt hook`. Your own hooks, the groups and matchers they sit in, and every other key stay as they were; an event left with no hooks goes, and so does a `hooks` key left empty, and a Codex `hooks.json` left holding nothing. A file it changes is copied first to `<file>.rook-backup-<YYYYmmdd-HHMMSS>` beside it; a file holding nothing of rook's is not touched, so running it again changes nothing.
