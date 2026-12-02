@@ -71,6 +71,10 @@ runa-rt agent tail <agent>
 # send another agent a message, and check the live link
 runa-rt message <agent> "the api is up"
 runa-rt link
+
+# whether this machine is ready to run agents, and can read the repositories its cookbooks need
+rook-client doctor
+rook-client github-access mars-compute-ai/MarsRover
 ```
 
 Only agents rook starts run its hooks: those `runa-rt claude`, `runa-rt codex` and `runa-rt agy` start, and those roost starts through

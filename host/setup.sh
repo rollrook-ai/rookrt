@@ -469,18 +469,15 @@ if _rook_install_or_fail bin/rook-cookbook "$HOME/.local/bin/rook-cookbook" "roo
 fi
 
 # The skill that tells a code agent how to work with its teammates, which rook names to it as a session
-# starts: in Claude Code's skills, in the shared ~/.agents/skills that Codex reads, and in Antigravity's
-# ~/.gemini/config/skills where agy is installed.
-ROOK_TEAM_SKILL_DIRS=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/rook-team" "$HOME/.agents/skills/rook-team")
-if command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ]; then
-  ROOK_TEAM_SKILL_DIRS+=("$HOME/.gemini/config/skills/rook-team")
+# starts. Kept here as it came; rook-client setup-agents (below, and rook-link whenever an agent is installed
+# or signed in later) copies it into each harness's skills: Claude Code's, for its own account and each
+# ~/.claude-<name>, the shared ~/.agents/skills that Codex reads, and Antigravity's ~/.gemini/config/skills
+# where agy is installed.
+ROOK_TEAM_SKILL_SOURCE="$HOME/.local/share/rook/skills/rook-team"
+if mkdir -p "$ROOK_TEAM_SKILL_SOURCE" \
+  && _rook_install_or_fail skills/rook-team/SKILL.md "$ROOK_TEAM_SKILL_SOURCE/SKILL.md" "the rook-team skill"; then
+  info "Installed the rook-team skill to $ROOK_TEAM_SKILL_SOURCE"
 fi
-for ROOK_TEAM_SKILL_DIR in "${ROOK_TEAM_SKILL_DIRS[@]}"; do
-  if mkdir -p "$ROOK_TEAM_SKILL_DIR" \
-    && _rook_install_or_fail skills/rook-team/SKILL.md "$ROOK_TEAM_SKILL_DIR/SKILL.md" "the rook-team skill"; then
-    info "Installed the rook-team skill into $ROOK_TEAM_SKILL_DIR"
-  fi
-done
 
 # ─── 4. install the runa-rt command ─────────────────────────────────
 echo ""
@@ -531,7 +528,9 @@ rook_binary_install() {
       warn "cargo could not build $name in $(cd "$checkout" && pwd)"
     fi
   elif command -v cargo >/dev/null 2>&1 \
-    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --quiet --locked --git "https://github.com/$repo" "$name" --root "$work/cargo" >/dev/null 2>&1 \
+    && CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= GCM_INTERACTIVE=never \
+      GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15" \
+      cargo install --quiet --locked --git "https://github.com/$repo" "$name" --root "$work/cargo" </dev/null >/dev/null 2>&1 \
     && cp "$work/cargo/bin/$name" "$work/$name"; then
     ROOK_BINARY_FROM="cargo install --git https://github.com/$repo"
   fi
@@ -682,17 +681,21 @@ echo "── code-agent hooks ────────────────�
 # none. An older rook merged them into the agents' own config, so every
 # agent the user started anywhere ran them: rook-hooks takes them back out,
 # keeping a copy of each file it changes. Antigravity takes them as a
-# plugin, which rook-hooks installs when agy is here.
+# plugin, which rook-hooks installs when agy is here. rook-client
+# setup-agents runs rook-hooks and puts the rook-team skill in each
+# harness's skills, and rook-link does both again for an agent installed or
+# signed in after this.
 while read -r ROOK_HOOK_RESULT ROOK_HOOK_FILE ROOK_HOOK_BACKUP; do
   case "$ROOK_HOOK_RESULT" in
     written) info "Wrote rook's code-agent hooks to $ROOK_HOOK_FILE" ;;
+    skill) info "Installed the rook-team skill into $ROOK_HOOK_FILE" ;;
     installed) info "Installed rook's hooks into Antigravity as its plugin rook, at $ROOK_HOOK_FILE" ;;
     unplugged) warn "agy would not install rook's plugin from $ROOK_HOOK_FILE; Antigravity sessions will not report to rook" ;;
     cleaned) info "Removed rook's hooks from $ROOK_HOOK_FILE (the old file is at $ROOK_HOOK_BACKUP)" ;;
     failed)  err "Could not update $ROOK_HOOK_FILE — it is not valid JSON, or not writable. Left it untouched." ;;
   esac
 done <<EOF
-$("$HOME/.local/bin/rook-hooks" install)
+$("$HOME/.local/bin/rook-client" setup-agents --force 2>/dev/null || "$HOME/.local/bin/rook-hooks" install)
 EOF
 
 # ─── live link ───────────────────────────────────────────────────────

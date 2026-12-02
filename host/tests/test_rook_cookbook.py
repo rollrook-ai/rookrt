@@ -106,8 +106,10 @@ class CookbookPaneTest(RookHomeTest):
         )
 
     def install_and_tell(self) -> None:
-        installed = self.cookbook(["install", "review", "--agent", "claude", "--project", str(self.project), "--pane", self.pane, "--quiet"])
+        result = self.home / "result.json"
+        installed = self.cookbook(["install", "review", "--agent", "claude", "--project", str(self.project), "--pane", self.pane, "--quiet", "--result", str(result)])
         self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(json.loads(result.read_text())["status"], "installed")
         self.assertEqual(self.cookbook(["current", "--pane", self.pane]).stdout.strip(), "review")
         payload = json.dumps({"session_id": "s-1", "cwd": str(self.project)})
         told = self.cookbook(["context", "claude"], stdin=payload, pane=self.pane)
@@ -168,3 +170,42 @@ class CookbookPaneTest(RookHomeTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CookbookFetchTest(RookHomeTest):
+    """A cookbook whose skill lives in a private repository this machine has no credentials for: the install
+    fails at once, saying which repository and why, on its standard error and in its result file, and leaves
+    the project as it was."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.git_host = test_rook_client.FakeGitHost()
+        self.addCleanup(self.git_host.close)
+        self.git_host.connect(self.home)
+        bin_dir = self.home / ".local" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "rook-client").symlink_to(HOST_ROOT / "bin" / "rook-client")
+        self.project = self.home / "project"
+        self.project.mkdir()
+
+    def test_a_private_repository_without_credentials_fails_the_install_at_once_with_its_name(self) -> None:
+        result = self.home / "result.json"
+        map_environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
+        map_environment.update({
+            "XDG_DATA_HOME": str(self.home / "data"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        })
+        installed = subprocess.run(
+            ["sh", str(COOKBOOK_TOOL), "install", "private", "--agent", "claude", "--project", str(self.project), "--quiet", "--result", str(result)],
+            env=map_environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        reason = "could not install cookbook private: needs 127.0.0.1 access to owner/secret: no credentials on this machine"
+        self.assertEqual(installed.returncode, 1)
+        self.assertIn(reason, installed.stderr)
+        self.assertEqual(json.loads(result.read_text()), {"status": "failed", "reason": reason})
+        self.assertFalse((self.project / ".claude").exists())

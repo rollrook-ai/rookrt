@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import argparse
+import base64
 import fcntl
 import hashlib
 import importlib.machinery
@@ -569,6 +570,255 @@ class RookHooks:
         return 1
 
 
+class CodeAgentAccounts:
+    """The code agent accounts on this machine, as roost shows them: Claude Code's own and each folder
+    `~/.claude-<name>` that holds a sign-in of its own, and Codex's own and each `~/.codex-<name>` likewise;
+    each with who it is signed in as, as the account's own files say, and whether its harness is installed.
+    An account's folder is the harness's configuration folder, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names
+    it. Antigravity has one account a machine, as nothing moves its configuration: signed in when the
+    system keyring holds its sign-in, which says nothing of whom; it signs in and out only inside `agy`."""
+
+    ACCOUNTS_CLAUDE = "claude"
+    ACCOUNTS_CODEX = "codex"
+    ACCOUNTS_AGY = "agy"
+    """Where macOS keeps Antigravity's sign-in: the keychain item's service and account."""
+    ACCOUNTS_AGY_KEYCHAIN = ("gemini", "antigravity")
+    ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS = 5
+    """The log Antigravity writes as it runs, whose latest sign-in line names the account it signed in as."""
+    ACCOUNTS_AGY_LOG = ".gemini/antigravity-cli/cli.log"
+    ACCOUNTS_AGY_SIGNED_IN = re.compile(r"authenticated successfully as (\S+@[^\s,]+)")
+    ACCOUNTS_AGY_SIGNIN = "sign in to Antigravity by running agy in a terminal on this machine"
+    ACCOUNTS_AGY_SIGNOUT = "Antigravity signs out only from inside agy, with /logout"
+    ACCOUNTS_CLAUDE_STATE = ".claude.json"
+    ACCOUNTS_CLAUDE_FOLDERS = ".claude-*"
+    ACCOUNTS_CODEX_HOME = ".codex"
+    ACCOUNTS_CODEX_FOLDERS = ".codex-*"
+    ACCOUNTS_CODEX_AUTH = "auth.json"
+    ACCOUNTS_CODEX_CONFIG = "config.toml"
+    """The variable naming an account's folder to its harness."""
+    ACCOUNTS_FOLDER_ENV = {ACCOUNTS_CLAUDE: "CLAUDE_CONFIG_DIR", ACCOUNTS_CODEX: "CODEX_HOME"}
+    """An account's folder as a delivery names it, for each harness."""
+    ACCOUNTS_FOLDER_PATTERN = {
+        ACCOUNTS_CLAUDE: re.compile(r"~/\.claude-[A-Za-z0-9._-]+"),
+        ACCOUNTS_CODEX: re.compile(r"~/\.codex-[A-Za-z0-9._-]+"),
+    }
+    """The harness's own account as a delivery names it explicitly, which is no folder of its own."""
+    ACCOUNTS_OWN = {ACCOUNTS_CLAUDE: "~/.claude", ACCOUNTS_CODEX: "~/.codex", ACCOUNTS_AGY: "~/.gemini"}
+    """What signs an account out, for each harness."""
+    ACCOUNTS_SIGNOUT_COMMANDS = {ACCOUNTS_CLAUDE: ["auth", "logout"], ACCOUNTS_CODEX: ["logout"]}
+    ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS = 60
+
+    @classmethod
+    def discover(cls, home: Path) -> list[dict[str, object]]:
+        """Every code agent account under a home folder.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            each account's `harness`, its `account` folder (`~/...`, empty for the harness's own), the
+            `email` it is signed in as, whether its harness is `installed` and it is `logged_in`, whether
+            it is the account its harness starts as (`default`), and whether that harness is the one a
+            spawn naming none starts (`primary`)
+        """
+        is_claude_installed = cls.is_installed(cls.ACCOUNTS_CLAUDE, home)
+        list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed)]
+        for folder in sorted(home.glob(cls.ACCOUNTS_CLAUDE_FOLDERS)):
+            state = folder / cls.ACCOUNTS_CLAUDE_STATE
+            if folder.is_dir() and state.exists():
+                list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed))
+        is_codex_installed = cls.is_installed(cls.ACCOUNTS_CODEX, home)
+        codex_own = cls._codex_account(home / cls.ACCOUNTS_CODEX_HOME, "", is_codex_installed)
+        if is_codex_installed or codex_own["logged_in"]:
+            list_accounts.append(codex_own)
+        for folder in sorted(home.glob(cls.ACCOUNTS_CODEX_FOLDERS)):
+            if folder.is_dir() and ((folder / cls.ACCOUNTS_CODEX_AUTH).exists() or (folder / cls.ACCOUNTS_CODEX_CONFIG).exists()):
+                list_accounts.append(cls._codex_account(folder, f"~/{folder.name}", is_codex_installed))
+        if cls.is_installed(cls.ACCOUNTS_AGY, home):
+            list_accounts.append({
+                "harness": cls.ACCOUNTS_AGY,
+                "account": "",
+                "email": cls._agy_email(home),
+                "installed": True,
+                "logged_in": cls._is_agy_signed_in(),
+            })
+        primary = RookConfig.default_harness()
+        for harness in (cls.ACCOUNTS_CLAUDE, cls.ACCOUNTS_CODEX, cls.ACCOUNTS_AGY):
+            list_own = [map_account for map_account in list_accounts if map_account["harness"] == harness]
+            default = cls.own_or_folder(harness, RookConfig.default_account(harness))
+            if not any(map_account["account"] == default for map_account in list_own):
+                default = ""
+            for map_account in list_own:
+                map_account["default"] = map_account["account"] == default
+                map_account["primary"] = map_account["default"] and harness == primary
+        return list_accounts
+
+    @classmethod
+    def own_or_folder(cls, harness: str, account: str) -> str:
+        """An account as discovery names it: empty for the harness's own, however a delivery named it."""
+        return "" if account == cls.ACCOUNTS_OWN.get(harness) else account
+
+    @classmethod
+    def make_default(cls, harness: str, account: str) -> None:
+        """Make an account the one its harness starts as, and that harness the one a spawn naming none
+        starts.
+
+        Args:
+            harness: `claude`, `codex` or `agy`
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
+
+        Raises:
+            RookClientError: if the folder is not one of the harness's accounts
+        """
+        cls.folder_env(harness, account)
+        map_defaults = RookConfig._read().get("default_accounts")
+        map_defaults = dict(map_defaults) if isinstance(map_defaults, dict) else {}
+        map_defaults[harness] = cls.own_or_folder(harness, account)
+        RookConfig.update({"default_harness": harness, "default_accounts": map_defaults})
+
+    @classmethod
+    def sign_out(cls, harness: str, account: str) -> None:
+        """Sign an account out with its harness's own command.
+
+        Args:
+            harness: `claude`, `codex` or `agy`
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
+
+        Raises:
+            RookClientError: if the folder is not one of the harness's accounts, or signing out failed
+        """
+        if harness == cls.ACCOUNTS_AGY:
+            raise RookClientError(cls.ACCOUNTS_AGY_SIGNOUT)
+        map_folder = cls.folder_env(harness, account)
+        binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
+        if not Path(binary).exists():
+            raise RookClientError(f"{harness} is not installed on this machine")
+        try:
+            completed = subprocess.run(
+                [binary, *cls.ACCOUNTS_SIGNOUT_COMMANDS[harness]],
+                env=dict(os.environ, **map_folder),
+                cwd=str(Path.home()),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RookClientError(f"cannot sign {harness} out: {err}") from err
+        if completed.returncode != 0:
+            list_lines = (completed.stderr or completed.stdout).strip().splitlines()
+            raise RookClientError(list_lines[-1] if list_lines else f"{harness} could not sign out")
+
+    @classmethod
+    def folder_env(cls, harness: str, account: str) -> dict[str, str]:
+        """The variable that starts a harness as an account, by its folder.
+
+        Args:
+            harness: `claude`, `codex` or `agy`
+            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
+
+        Returns:
+            the variable and the folder it names, or nothing for the harness's own
+
+        Raises:
+            RookClientError: if the folder is not one of the harness's accounts
+        """
+        if not account or account == cls.ACCOUNTS_OWN.get(harness):
+            return {}
+        pattern = cls.ACCOUNTS_FOLDER_PATTERN.get(harness)
+        if pattern is None or not pattern.fullmatch(account):
+            raise RookClientError(f"not an account of {harness}: {account!r}")
+        return {cls.ACCOUNTS_FOLDER_ENV[harness]: os.path.expanduser(account)}
+
+    @classmethod
+    def _agy_email(cls, home: Path) -> str:
+        """The account the latest sign-in in Antigravity's log names, empty when it names none.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            the email address, or empty
+        """
+        try:
+            text = (home / cls.ACCOUNTS_AGY_LOG).read_text(errors="replace")
+        except OSError:
+            return ""
+        list_found = cls.ACCOUNTS_AGY_SIGNED_IN.findall(text)
+        return list_found[-1] if list_found else ""
+
+    @classmethod
+    def _codex_account(cls, folder: Path, account: str, is_installed: bool) -> dict[str, object]:
+        """A Codex account from its folder: signed in when it holds its sign-in, as the email its id token
+        names."""
+        auth = folder / cls.ACCOUNTS_CODEX_AUTH
+        email = ""
+        try:
+            map_auth = json.loads(auth.read_text(encoding="utf-8")) if auth.exists() else {}
+        except (OSError, ValueError):
+            map_auth = {}
+        map_tokens = map_auth.get("tokens") if isinstance(map_auth, dict) else None
+        id_token = map_tokens.get("id_token") if isinstance(map_tokens, dict) else None
+        if isinstance(id_token, str) and id_token.count(".") == 2:
+            payload = id_token.split(".")[1]
+            try:
+                map_claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            except (ValueError, UnicodeDecodeError):
+                map_claims = {}
+            if isinstance(map_claims, dict) and isinstance(map_claims.get("email"), str):
+                email = map_claims["email"]
+        return {
+            "harness": cls.ACCOUNTS_CODEX,
+            "account": account,
+            "email": email,
+            "installed": is_installed,
+            "logged_in": auth.exists(),
+        }
+
+    @classmethod
+    def _claude_account(cls, state: Path, account: str, is_installed: bool) -> dict[str, object]:
+        email = ""
+        try:
+            map_state = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_state = {}
+        map_account = map_state.get("oauthAccount") if isinstance(map_state, dict) else None
+        if isinstance(map_account, dict) and isinstance(map_account.get("emailAddress"), str):
+            email = map_account["emailAddress"]
+        return {
+            "harness": cls.ACCOUNTS_CLAUDE,
+            "account": account,
+            "email": email,
+            "installed": is_installed,
+            "logged_in": bool(email),
+        }
+
+    @staticmethod
+    def is_installed(harness: str, home: Path) -> bool:
+        """Whether a harness's command is on PATH or in `~/.local/bin`, where its installers put it."""
+        return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
+
+    @classmethod
+    def _is_agy_signed_in(cls) -> bool:
+        """Whether Antigravity is signed in: on macOS, whether the keychain holds its sign-in, looked up
+        without reading it; elsewhere, where it may keep it in a keyring or a file of its own, taken as so."""
+        security = shutil.which("security")
+        if platform.system() != "Darwin" or security is None:
+            return True
+        service, account = cls.ACCOUNTS_AGY_KEYCHAIN
+        try:
+            completed = subprocess.run(
+                [security, "find-generic-password", "-s", service, "-a", account],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=cls.ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return completed.returncode == 0
+
+
 class Connection:
     """The roost server this machine reports to."""
 
@@ -719,6 +969,539 @@ class Connection:
         except (urllib.error.URLError, OSError) as err:
             raise RookClientError(f"cannot reach roost at {self.base_url}: {err}") from err
         return raw
+
+
+@dataclass(frozen=True)
+class GitAccessResult:
+    """Whether one git repository can be read from this machine, and why not, in words to show the user."""
+
+    repo: str
+    status: str
+    reason: str
+
+
+class GitAccess:
+    """Reads git repositories as rook does when it installs a cookbook's skills, with no one at the keyboard:
+    git never asks for a username, a password or a passphrase, ssh never asks to trust a host or for a key,
+    and each read is bounded in time. Says whether a repository can be read and, when it cannot, which one
+    and why, in words to show the user. A repository over https is read with the token the user's roost holds
+    for its host, as `rook-cookbook` reads it, else with this machine's own git credentials."""
+
+    ACCESS_OK = "ok"
+    ACCESS_NO_CREDENTIALS = "no-credentials"
+    ACCESS_DENIED = "denied"
+    ACCESS_NOT_FOUND = "not-found"
+    ACCESS_UNREACHABLE = "unreachable"
+    ACCESS_ERROR = "error"
+    ACCESS_TIMEOUT_SECONDS = 30
+    ACCESS_GH_TIMEOUT_SECONDS = 10
+    ACCESS_GITHUB_HOST = "github.com"
+    ACCESS_GIT_SUFFIX = ".git"
+    """The word git and its remote helpers put before what they say, which tells the user nothing."""
+    ACCESS_LEVEL_PATTERN = re.compile(r"^(fatal|error|remote|ERROR):\s*")
+    ACCESS_URL_PATTERN = re.compile(r"^[a-z+]+://(?:[^@/]+@)?(?P<host>[^/:]+)(?::\d+)?/(?P<path>.*)$")
+    ACCESS_SCP_PATTERN = re.compile(r"^[^@/\s]+@(?P<host>[^:/\s]+):(?P<path>.*)$")
+    ACCESS_SSH_OPTIONS = "-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new"
+    """The variables `rook-cookbook` hands git a roost-held token in, which a check run from it reads too."""
+    ACCESS_USERNAME_ENV = "ROOK_GIT_USERNAME"
+    ACCESS_PASSWORD_ENV = "ROOK_GIT_PASSWORD"
+    ACCESS_CREDENTIAL_HELPER = '!f() { echo "username=$ROOK_GIT_USERNAME"; echo "password=$ROOK_GIT_PASSWORD"; }; f'
+    """What git and ssh print for each way a read fails, looked for in this order in what they print."""
+    LIST_ACCESS_PATTERNS = [
+        (ACCESS_NO_CREDENTIALS, re.compile(
+            r"terminal prompts disabled|could not read (username|password)|permission denied \(publickey"
+            r"|no more authentication methods"
+        )),
+        (ACCESS_NOT_FOUND, re.compile(
+            r"repository not found|repository '.*' not found|does not appear to be a git repository"
+            r"|requested url returned error: 404|project you were looking for could not be found"
+        )),
+        (ACCESS_DENIED, re.compile(
+            r"authentication failed|invalid username or password|permission to .* denied|access denied"
+            r"|requested url returned error: 40[13]|host key verification failed"
+        )),
+        (ACCESS_UNREACHABLE, re.compile(
+            r"could not resolve host|could not resolve hostname|connection timed out|operation timed out"
+            r"|failed to connect|connection refused|network is unreachable|connection reset|timed out after"
+        )),
+    ]
+
+    @classmethod
+    def environment(cls, map_base: dict[str, str] | None = None) -> dict[str, str]:
+        """The environment git runs in so that nothing it starts asks anyone anything.
+
+        Args:
+            map_base: the environment to start from; this process's when None
+
+        Returns:
+            the environment, with git's prompts off, no askpass program, Git Credential Manager kept from
+            asking, and ssh in batch mode with a short connect timeout, trusting a host it never saw
+        """
+        map_environment = dict(os.environ if map_base is None else map_base)
+        ssh_command = map_environment.get("GIT_SSH_COMMAND") or "ssh"
+        map_environment.update({
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "",
+            "SSH_ASKPASS": "",
+            "GCM_INTERACTIVE": "never",
+            "GIT_SSH_COMMAND": f"{ssh_command} {cls.ACCESS_SSH_OPTIONS}",
+        })
+        return map_environment
+
+    @classmethod
+    def url_of(cls, repo: str) -> str:
+        """A repository's git URL: `owner/repo` and `github.com/owner/repo` are GitHub's over https, a URL
+        stays as it is."""
+        if "://" in repo or cls.ACCESS_SCP_PATTERN.match(repo):
+            return repo
+        path = repo.strip("/")
+        if path.startswith(cls.ACCESS_GITHUB_HOST + "/"):
+            path = path[len(cls.ACCESS_GITHUB_HOST) + 1:]
+        return f"https://{cls.ACCESS_GITHUB_HOST}/{path}" + ("" if path.endswith(cls.ACCESS_GIT_SUFFIX) else cls.ACCESS_GIT_SUFFIX)
+
+    @classmethod
+    def host_of(cls, url: str) -> str:
+        """The host a repository lives on, as the user knows it: `GitHub` for github.com; empty when the URL
+        names none."""
+        match = cls.ACCESS_URL_PATTERN.match(url) or cls.ACCESS_SCP_PATTERN.match(url)
+        if match is None:
+            return ""
+        return "GitHub" if match.group("host") == cls.ACCESS_GITHUB_HOST else match.group("host")
+
+    @classmethod
+    def path_of(cls, url: str) -> str:
+        """A repository's path on its host, as `owner/repo`."""
+        match = cls.ACCESS_URL_PATTERN.match(url) or cls.ACCESS_SCP_PATTERN.match(url)
+        path = (match.group("path") if match else url).strip("/")
+        return path[: -len(cls.ACCESS_GIT_SUFFIX)] if path.endswith(cls.ACCESS_GIT_SUFFIX) else path
+
+    @classmethod
+    def check(cls, repo: str) -> GitAccessResult:
+        """Read a repository's head, as an install would fetch it, and say whether that worked.
+
+        Args:
+            repo: `owner/repo` on GitHub, or a git URL
+
+        Returns:
+            the outcome: `ok`, `no-credentials`, `denied`, `not-found`, `unreachable` or `error`, with the
+            reason in words to show the user
+        """
+        url = cls.url_of(repo)
+        map_environment = cls.environment()
+        list_config: list[str] = []
+        has_token = bool(map_environment.get(cls.ACCESS_PASSWORD_ENV))
+        if not has_token and url.startswith(("https://", "http://")):
+            map_credential = cls._roost_credential(url)
+            if map_credential:
+                map_environment[cls.ACCESS_USERNAME_ENV] = map_credential["username"]
+                map_environment[cls.ACCESS_PASSWORD_ENV] = map_credential["token"]
+                has_token = True
+        if has_token:
+            list_config = ["-c", "credential.helper=", "-c", f"credential.helper={cls.ACCESS_CREDENTIAL_HELPER}"]
+        try:
+            completed = subprocess.run(
+                ["git", *list_config, "ls-remote", url, "HEAD"],
+                env=map_environment,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.ACCESS_TIMEOUT_SECONDS,
+                start_new_session=True,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return cls._result(repo, url, cls.ACCESS_UNREACHABLE, f"no answer in {cls.ACCESS_TIMEOUT_SECONDS}s")
+        except OSError as err:
+            return GitAccessResult(repo=repo, status=cls.ACCESS_ERROR, reason=f"git does not run here: {err.strerror or err}")
+        if completed.returncode == 0:
+            return GitAccessResult(repo=repo, status=cls.ACCESS_OK, reason="")
+        said = completed.stderr.strip()
+        status = cls.status_of(said)
+        if status == cls.ACCESS_DENIED and has_token:
+            return cls._result(repo, url, status, "the token your server holds for it was refused")
+        list_lines = [line.strip() for line in said.splitlines() if line.strip()]
+        last_line = cls.ACCESS_LEVEL_PATTERN.sub("", list_lines[-1]) if list_lines else ""
+        return cls._result(repo, url, status, last_line or f"git exited with status {completed.returncode}")
+
+    @classmethod
+    def status_of(cls, said: str) -> str:
+        """How a read failed, from what git and ssh printed."""
+        lowered = said.lower()
+        for status, pattern in cls.LIST_ACCESS_PATTERNS:
+            if pattern.search(lowered):
+                return status
+        return cls.ACCESS_ERROR
+
+    @classmethod
+    def _result(cls, repo: str, url: str, status: str, said: str) -> GitAccessResult:
+        host = cls.host_of(url)
+        path = cls.path_of(url)
+        on_host = f" on {host}" if host else ""
+        if status == cls.ACCESS_NO_CREDENTIALS:
+            reason = f"needs {host + ' ' if host else ''}access to {path}: no credentials on this machine"
+            if host == "GitHub":
+                reason += cls._gh_hint()
+        elif status == cls.ACCESS_DENIED:
+            reason = f"needs {host + ' ' if host else ''}access to {path}: {said}"
+        elif status == cls.ACCESS_NOT_FOUND:
+            reason = f"cannot read {path}{on_host}: not found, or the credentials here cannot see it"
+        elif status == cls.ACCESS_UNREACHABLE:
+            reason = f"cannot reach {host or path}: {said}"
+        else:
+            reason = f"cannot read {path}{on_host}: {said}"
+        return GitAccessResult(repo=repo, status=status, reason=reason)
+
+    @classmethod
+    def _gh_hint(cls) -> str:
+        """What GitHub's own command line says of the sign-in here, when it is installed."""
+        gh = shutil.which("gh")
+        if gh is None:
+            return ""
+        try:
+            completed = subprocess.run(
+                [gh, "auth", "status", "--hostname", cls.ACCESS_GITHUB_HOST],
+                env=cls.environment(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=cls.ACCESS_GH_TIMEOUT_SECONDS,
+                start_new_session=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if completed.returncode == 0:
+            return " (gh is signed in, but git does not use it: run gh auth setup-git)"
+        return " (gh is not signed in: run gh auth login, then gh auth setup-git)"
+
+    @classmethod
+    def _roost_credential(cls, url: str) -> dict[str, str]:
+        """The token the user's roost holds for an https repository's host, or nothing."""
+        connection = Connection.load()
+        if connection is None:
+            return {}
+        try:
+            map_credential = connection.request("GET", "/v1/credentials/match?" + urllib.parse.urlencode({"repo": url}))
+        except RookClientError:
+            return {}
+        username = map_credential.get("username")
+        token = map_credential.get("token")
+        if not isinstance(username, str) or not isinstance(token, str) or not token:
+            return {}
+        return {"username": username, "token": token}
+
+    @classmethod
+    def run(cls, args: argparse.Namespace) -> int:
+        """`rook-client github-access <repo>...`: print, as one JSON object, each repository's status by the
+        name it was given; with `--explain`, print the one repository's reason alone, or `ok`.
+
+        Returns:
+            0 when every repository can be read, 1 otherwise
+        """
+        list_results = [cls.check(repo) for repo in args.repos]
+        if args.explain:
+            print(list_results[0].reason or cls.ACCESS_OK)
+        else:
+            print(json.dumps({result.repo: result.status for result in list_results}))
+            for result in list_results:
+                if result.reason:
+                    sys.stderr.write(f"{result.repo}: {result.reason}\n")
+        return 0 if all(result.status == cls.ACCESS_OK for result in list_results) else 1
+
+
+class HarnessSetup:
+    """What rook sets up for each code agent on this machine, done again whenever one is installed, signed in
+    or given a new account after rook was: rook's hook files and Antigravity plugin (`rook-hooks install`,
+    which installs the plugin only where `agy` is), and the rook-team skill in each place a harness reads
+    skills from, Claude Code's for its own account and each `~/.claude-<name>`, the shared `~/.agents/skills`
+    Codex reads, and Antigravity's `~/.gemini/config/skills` where `agy` is installed. Which harnesses and
+    accounts it last set up for is kept, so a look that finds them as they were costs one account discovery."""
+
+    SETUP_STATE_FILE = "harnesses.json"
+    SETUP_HOOKS_TIMEOUT_SECONDS = 120
+    SETUP_SKILL = "rook-team"
+    SETUP_SKILL_FILE = "SKILL.md"
+    """Where setup keeps the rook-team skill as it came, from which each harness's copy is made."""
+    SETUP_SKILL_SOURCE = ".local/share/rook/skills"
+    SETUP_SHARED_SKILLS = ".agents/skills"
+    SETUP_AGY_SKILLS = ".gemini/config/skills"
+    SETUP_CLAUDE_HOME = ".claude"
+    SETUP_SKILLS = "skills"
+
+    @classmethod
+    def state_file(cls) -> Path:
+        """The harnesses and accounts rook last set up for."""
+        return RookPaths.state_dir() / cls.SETUP_STATE_FILE
+
+    @classmethod
+    def skill_source(cls, home: Path) -> Path:
+        """The rook-team skill as setup installed it."""
+        return home / cls.SETUP_SKILL_SOURCE / cls.SETUP_SKILL / cls.SETUP_SKILL_FILE
+
+    @staticmethod
+    def fingerprint(list_accounts: list[dict[str, object]]) -> list[str]:
+        """What a change of which calls for setting up again: each account by harness and folder, with
+        whether its harness is installed and it is signed in."""
+        return sorted(
+            f"{map_account['harness']} {map_account['account'] or '-'}"
+            f" {'installed' if map_account['installed'] else 'absent'}"
+            f" {'signed-in' if map_account['logged_in'] else 'signed-out'}"
+            for map_account in list_accounts
+        )
+
+    @classmethod
+    def ensure(cls, home: Path, is_forced: bool = False) -> list[str]:
+        """Set rook up for the code agents here again when they changed since it last did.
+
+        Args:
+            home: the home folder
+            is_forced: set up whether or not anything changed
+
+        Returns:
+            one line per thing done, as `rook-hooks install` prints them (`written <file>`, `installed <dir>`,
+            ...) and `skill <dir>` for each copy of the rook-team skill written; empty when nothing changed
+        """
+        list_accounts = CodeAgentAccounts.discover(home)
+        list_fingerprint = cls.fingerprint(list_accounts)
+        try:
+            list_previous = json.loads(cls.state_file().read_text(encoding="utf-8")).get("harnesses")
+        except (OSError, ValueError, AttributeError):
+            list_previous = None
+        if list_fingerprint == list_previous and not is_forced:
+            return []
+        list_lines = cls._install_hooks(home)
+        list_lines += [f"skill {folder}" for folder in cls._install_skill(home, list_accounts)]
+        path = cls.state_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"harnesses": list_fingerprint, "at": HookEventMapper.now()}) + "\n", encoding="utf-8")
+        set_before = set(list_previous) if isinstance(list_previous, list) else set()
+        list_changes = [line for line in list_fingerprint if line not in set_before]
+        EventQueue.log(
+            "set the code agents up again"
+            + (f" ({'; '.join(list_changes)})" if list_changes else "")
+            + (f": {', '.join(list_lines)}" if list_lines else "")
+        )
+        return list_lines
+
+    @classmethod
+    def skill_folders(cls, home: Path, list_accounts: list[dict[str, object]]) -> list[Path]:
+        """Each folder the rook-team skill goes in, by the harnesses and accounts here."""
+        claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or str(home / cls.SETUP_CLAUDE_HOME)
+        list_folders = [Path(claude_home) / cls.SETUP_SKILLS, home / cls.SETUP_SHARED_SKILLS]
+        for map_account in list_accounts:
+            if map_account["harness"] == CodeAgentAccounts.ACCOUNTS_CLAUDE and map_account["account"]:
+                list_folders.append(Path(os.path.expanduser(str(map_account["account"]))) / cls.SETUP_SKILLS)
+            if map_account["harness"] == CodeAgentAccounts.ACCOUNTS_AGY and map_account["installed"]:
+                list_folders.append(home / cls.SETUP_AGY_SKILLS)
+        return [folder / cls.SETUP_SKILL for folder in list_folders]
+
+    @classmethod
+    def _install_skill(cls, home: Path, list_accounts: list[dict[str, object]]) -> list[Path]:
+        """Copy the rook-team skill into each folder that lacks it as setup installed it."""
+        try:
+            text = cls.skill_source(home).read_text(encoding="utf-8")
+        except OSError:
+            return []
+        list_written: list[Path] = []
+        for folder in cls.skill_folders(home, list_accounts):
+            target = folder / cls.SETUP_SKILL_FILE
+            try:
+                if target.is_file() and target.read_text(encoding="utf-8") == text:
+                    continue
+                folder.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            except OSError as err:
+                EventQueue.log(f"could not put the rook-team skill in {folder}: {err.strerror or err}")
+                continue
+            list_written.append(folder)
+        return list_written
+
+    @classmethod
+    def _install_hooks(cls, home: Path) -> list[str]:
+        """Run `rook-hooks install`, which writes rook's hook files and installs its plugin where agy is."""
+        tool = home / RookHooks.HOOKS_TOOL
+        if not tool.is_file():
+            return []
+        try:
+            completed = subprocess.run(
+                [str(tool), "install"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.SETUP_HOOKS_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            EventQueue.log(f"rook-hooks install did not run: {err}")
+            return []
+        return [line for line in completed.stdout.splitlines() if line.strip()]
+
+    @classmethod
+    def run(cls, args: argparse.Namespace) -> int:
+        """`rook-client setup-agents [--force]`: set rook up for the code agents here when they changed, and
+        print what was done, one line each.
+
+        Returns:
+            0
+        """
+        for line in cls.ensure(Path.home(), is_forced=args.force):
+            print(line)
+        return 0
+
+
+class MachineDoctor:
+    """`rook-client doctor`: how ready this machine is to run rook's agents, for RollRook's setup to show
+    after it installs rook over ssh. Reads only, asks nothing, and returns within seconds: the tools rook
+    needs, each code agent installed and signed in, with rook's hooks for it, and the link to roost."""
+
+    DOCTOR_TOOLS = ("tmux", "git", "curl", "python3")
+    DOCTOR_VERSION_FLAGS = {"tmux": "-V", "git": "--version", "curl": "--version", "python3": "--version"}
+    DOCTOR_TOOL_TIMEOUT_SECONDS = 5
+    DOCTOR_HEALTH_TIMEOUT_SECONDS = 5
+    DOCTOR_RUNTIME = ".local/lib/runa-rt/runa-rt"
+
+    @classmethod
+    def report(cls, home: Path) -> dict[str, object]:
+        """The machine's readiness.
+
+        Args:
+            home: the home folder
+
+        Returns:
+            `ready` (every tool here, a code agent signed in with rook's hooks, and the link to roost up), the
+            `problems` found in words to show the user, among them those that keep it from ready, and the
+            facts: `rook` (version, name), `tools`, `harnesses` and `roost`, as docs/link.md lists them
+        """
+        map_tools = {tool: cls._tool(tool) for tool in cls.DOCTOR_TOOLS}
+        map_tools["runa-rt"] = {"present": (home / cls.DOCTOR_RUNTIME).is_file(), "version": ""}
+        list_accounts = CodeAgentAccounts.discover(home)
+        map_harnesses = {harness: cls._harness(harness, home, list_accounts) for harness in RookHooks.HOOKS_HARNESSES}
+        map_roost = cls._roost()
+        list_problems = [f"{tool} is not installed" for tool in cls.DOCTOR_TOOLS if not map_tools[tool]["present"]]
+        if not map_tools["runa-rt"]["present"]:
+            list_problems.append("the Runa runtime is not installed: cookbook programs will not run")
+        list_ready = [
+            harness
+            for harness, map_harness in map_harnesses.items()
+            if map_harness["installed"] and map_harness["signed_in"] and map_harness["hooks"]
+        ]
+        for harness, map_harness in map_harnesses.items():
+            if map_harness["installed"] and not map_harness["signed_in"]:
+                list_problems.append(f"{harness} is installed but not signed in")
+            elif map_harness["installed"] and not map_harness["hooks"]:
+                list_problems.append(f"{harness} has no rook hooks; run rook-client setup-agents")
+        if not any(map_harness["installed"] for map_harness in map_harnesses.values()):
+            list_problems.append("no code agent is installed: install Claude Code, Codex or Antigravity")
+        if not map_roost["connected"]:
+            list_problems.append("not connected to your server: run rook login")
+        elif not map_roost["link"]["up"]:
+            list_problems.append(f"the link to your server is down: {map_roost['link']['detail'] or 'rook-link is not running'}")
+        is_ready = (
+            all(map_tool["present"] for map_tool in map_tools.values())
+            and bool(list_ready)
+            and map_roost["link"]["up"]
+        )
+        return {
+            "ready": is_ready,
+            "problems": list_problems,
+            "rook": {"version": RookUpdater.installed_version(), "name": RookConfig.name()},
+            "tools": map_tools,
+            "harnesses": map_harnesses,
+            "roost": map_roost,
+        }
+
+    @classmethod
+    def _tool(cls, tool: str) -> dict[str, object]:
+        """Whether a tool is on PATH, and the first line it prints of its version."""
+        path = shutil.which(tool)
+        if path is None:
+            return {"present": False, "version": ""}
+        try:
+            completed = subprocess.run(
+                [path, cls.DOCTOR_VERSION_FLAGS[tool]],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cls.DOCTOR_TOOL_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"present": True, "version": ""}
+        list_lines = (completed.stdout or completed.stderr).strip().splitlines()
+        return {"present": True, "version": list_lines[0] if list_lines else ""}
+
+    @staticmethod
+    def _harness(harness: str, home: Path, list_accounts: list[dict[str, object]]) -> dict[str, object]:
+        """One code agent: installed, signed in on any of its accounts, with rook's hooks, and its accounts."""
+        list_own = [map_account for map_account in list_accounts if map_account["harness"] == harness]
+        if harness == AgyHook.AGY_HARNESS:
+            has_hooks = RookHooks.is_agy_plugin_on()
+        elif harness == "claude":
+            has_hooks = RookHooks.claude_file().is_file()
+        else:
+            has_hooks = RookHooks.codex_file().is_file()
+        return {
+            "installed": CodeAgentAccounts.is_installed(harness, home),
+            "signed_in": any(map_account["logged_in"] for map_account in list_own),
+            "hooks": has_hooks,
+            "accounts": [
+                {key: map_account[key] for key in ("account", "email", "logged_in", "default")}
+                for map_account in list_own
+            ],
+        }
+
+    @classmethod
+    def _roost(cls) -> dict[str, object]:
+        """The roost this machine reports to, whether it answers, and how rook-link's link to it stands."""
+        try:
+            map_status = json.loads(RookPaths.link_status_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_status = {}
+        is_running = RookLinkProcess.is_running()
+        map_link = {
+            "running": is_running,
+            "up": is_running and map_status.get("up") is True,
+            "detail": str(map_status.get("detail") or "") if is_running else "",
+        }
+        connection = Connection.load()
+        if connection is None:
+            return {"connected": False, "base_url": "", "reachable": False, "link": map_link}
+        try:
+            connection.request("GET", "/v1/healthz", timeout_seconds=cls.DOCTOR_HEALTH_TIMEOUT_SECONDS)
+            is_reachable = True
+        except (RookClientError, ValueError, OSError):
+            is_reachable = False
+        return {"connected": True, "base_url": connection.base_url, "reachable": is_reachable, "link": map_link}
+
+    @classmethod
+    def run(cls, args: argparse.Namespace) -> int:
+        """Print the report, as JSON with `--json`, else one line per fact and problem.
+
+        Returns:
+            0 when the machine is ready, 1 otherwise
+        """
+        map_report = cls.report(Path.home())
+        if args.json:
+            print(json.dumps(map_report, indent=2))
+            return 0 if map_report["ready"] else 1
+        print(f"rook {map_report['rook']['version'] or '(no version)'} as {map_report['rook']['name']}")
+        for tool, map_tool in map_report["tools"].items():
+            print(f"{tool}: {map_tool['version'] or 'present' if map_tool['present'] else 'missing'}")
+        for harness, map_harness in map_report["harnesses"].items():
+            if not map_harness["installed"]:
+                print(f"{harness}: not installed")
+                continue
+            state = "signed in" if map_harness["signed_in"] else "not signed in"
+            print(f"{harness}: {state}, {'with' if map_harness['hooks'] else 'without'} rook's hooks")
+        map_roost = map_report["roost"]
+        if map_roost["connected"]:
+            link = "up" if map_roost["link"]["up"] else "down"
+            print(f"server: {map_roost['base_url']}, {'answering' if map_roost['reachable'] else 'not answering'}, link {link}")
+        else:
+            print("server: not connected")
+        for problem in map_report["problems"]:
+            print(f"problem: {problem}")
+        print("ready" if map_report["ready"] else "not ready")
+        return 0 if map_report["ready"] else 1
 
 
 class AgyHook:
@@ -4846,6 +5629,19 @@ def main(list_argv: list[str] | None = None) -> int:
     GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's cookbook runs"))
     UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook when it is newer"))
     LoginCommands.build_parser(commands.add_parser("login", help="sign this machine in to roost"))
+    access_parser = commands.add_parser(
+        "github-access",
+        help="whether this machine can read git repositories, without asking anyone anything, as JSON",
+    )
+    access_parser.add_argument("repos", nargs="+", metavar="repo", help="owner/repo on GitHub, or a git URL")
+    access_parser.add_argument("--explain", action="store_true", help="print the first repository's reason alone, or ok")
+    doctor_parser = commands.add_parser("doctor", help="how ready this machine is to run rook's agents")
+    doctor_parser.add_argument("--json", action="store_true")
+    setup_parser = commands.add_parser(
+        "setup-agents",
+        help="set rook up for the code agents installed or signed in here since it last did",
+    )
+    setup_parser.add_argument("--force", action="store_true", help="set up whether or not anything changed")
     launch_parser = commands.add_parser("launch", help="start Claude Code, Codex or Antigravity here with rook's hooks")
     launch_parser.add_argument("harness", choices=RookHooks.HOOKS_HARNESSES)
     launch_parser.add_argument("harness_args", nargs=argparse.REMAINDER)
@@ -4871,6 +5667,12 @@ def main(list_argv: list[str] | None = None) -> int:
         return LoginCommands.run(args)
     if args.command == "launch":
         return RookHooks.launch(args.harness, args.harness_args)
+    if args.command == "github-access":
+        return GitAccess.run(args)
+    if args.command == "setup-agents":
+        return HarnessSetup.run(args)
+    if args.command == "doctor":
+        return MachineDoctor.run(args)
     if args.command == "host":
         try:
             return HostCommands.run(args)

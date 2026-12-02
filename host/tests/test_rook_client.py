@@ -1385,3 +1385,232 @@ class TeamCommandsTest(QueueAndSendTest):
         self.assertIn("b300 (zobin@b300): rook alibaba-b300-0, online", output)
         self.assertIn("workdir G-Watch: /home/zobin/G-Watch, claude, team api:kernels", output)
         self.assertIn("rook laptop (no ssh host here): offline", output)
+
+
+class FakeGitHost:
+    """A git host and a roost in one local HTTP server: `/v1/cookbooks/private/resolve` resolves a cookbook to
+    a skill in `/owner/secret.git`, which asks for credentials and refuses any it is given, as a private
+    repository does; `/owner/missing.git` is not there; `/v1/credentials/match` holds a token only once one
+    is set."""
+
+    def __init__(self) -> None:
+        import http.server
+        host = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                path = self.path.split("?")[0]
+                if path == "/v1/cookbooks/private/resolve":
+                    self._json(200, {"id": "private", "skills": [{
+                        "repo_url": f"{host.base_url}/owner/secret.git",
+                        "skill_path": "skills/a",
+                        "commit": "0" * 40,
+                        "ref": "main",
+                        "name": "a",
+                        "skill_id": "s-a",
+                    }]})
+                elif path == "/v1/healthz":
+                    self._json(200, {"ok": True})
+                elif path == "/v1/credentials/match":
+                    if host.token:
+                        self._json(200, {"host": "127.0.0.1", "username": "x-access-token", "token": host.token})
+                    else:
+                        self._json(404, {"error": "no credential"})
+                elif path.startswith("/owner/secret.git/"):
+                    if self.headers.get("Authorization"):
+                        self._json(403, {"error": "denied"})
+                    else:
+                        self.send_response(401)
+                        self.send_header("WWW-Authenticate", 'Basic realm="git"')
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                else:
+                    self._json(404, {"error": "not found"})
+
+            def _json(self, status: int, map_body: dict[str, object]) -> None:
+                body = json.dumps(map_body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        self.token = ""
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def connect(self, home: Path) -> None:
+        """Write the connection file a `rook login` to this host would."""
+        (home / "config" / "rook" / "connect.json").write_text(json.dumps({"base_url": self.base_url, "token": "t"}))
+
+
+class GitAccessTest(RookHomeTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.git_host = FakeGitHost()
+        self.addCleanup(self.git_host.close)
+        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_repository_is_named_as_the_user_knows_it(self) -> None:
+        access = rook_client.GitAccess
+        self.assertEqual(access.url_of("mars-compute-ai/MarsRover"), "https://github.com/mars-compute-ai/MarsRover.git")
+        self.assertEqual(access.url_of("github.com/o/r.git"), "https://github.com/o/r.git")
+        self.assertEqual(access.url_of("git@github.com:o/r.git"), "git@github.com:o/r.git")
+        for url in ("https://github.com/o/r.git", "git@github.com:o/r.git", "ssh://git@github.com/o/r"):
+            self.assertEqual((access.host_of(url), access.path_of(url)), ("GitHub", "o/r"))
+        self.assertEqual(access.host_of("https://git.example.com:8443/team/tools.git"), "git.example.com")
+
+    def test_what_git_says_is_read_as_why_it_failed(self) -> None:
+        access = rook_client.GitAccess
+        self.assertEqual(access.status_of("fatal: could not read Username for 'https://github.com': terminal prompts disabled"), "no-credentials")
+        self.assertEqual(access.status_of("git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository."), "no-credentials")
+        self.assertEqual(access.status_of("ERROR: Repository not found.\nfatal: Could not read from remote repository."), "not-found")
+        self.assertEqual(access.status_of("remote: Invalid username or password.\nfatal: Authentication failed for 'https://x/'"), "denied")
+        self.assertEqual(access.status_of("fatal: unable to access 'https://x/': Could not resolve host: x"), "unreachable")
+        self.assertEqual(access.status_of("fatal: something else"), "error")
+
+    def test_git_never_waits_on_anyone(self) -> None:
+        map_environment = rook_client.GitAccess.environment({"GIT_SSH_COMMAND": "ssh -i ~/.ssh/deploy"})
+        self.assertEqual(map_environment["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(map_environment["GIT_ASKPASS"], "")
+        self.assertEqual(map_environment["SSH_ASKPASS"], "")
+        self.assertEqual(map_environment["GCM_INTERACTIVE"], "never")
+        self.assertTrue(map_environment["GIT_SSH_COMMAND"].startswith("ssh -i ~/.ssh/deploy -o BatchMode=yes -o ConnectTimeout=15"))
+
+    def test_a_private_repository_without_credentials_says_so_at_once(self) -> None:
+        started_at = time.monotonic()
+        with mock.patch.object(rook_client.shutil, "which", return_value=None):
+            result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
+        self.assertLess(time.monotonic() - started_at, 10)
+        self.assertEqual(result.status, "no-credentials")
+        self.assertEqual(result.reason, "needs 127.0.0.1 access to owner/secret: no credentials on this machine")
+        missing = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/missing.git")
+        self.assertEqual(missing.status, "not-found")
+
+    def test_the_token_the_users_server_holds_is_tried_and_named_when_refused(self) -> None:
+        self.git_host.connect(self.home)
+        self.git_host.token = "ghp_refused"
+        result = rook_client.GitAccess.check(f"{self.git_host.base_url}/owner/secret.git")
+        self.assertEqual(result.status, "denied")
+        self.assertIn("the token your server holds for it was refused", result.reason)
+
+    def test_the_command_prints_each_repositorys_status_as_json(self) -> None:
+        url = f"{self.git_host.base_url}/owner/secret.git"
+        output = io.StringIO()
+        errors = io.StringIO()
+        with mock.patch.object(sys, "stdout", output), mock.patch.object(sys, "stderr", errors), \
+                mock.patch.object(rook_client.shutil, "which", return_value=None):
+            self.assertEqual(rook_client.main(["github-access", url]), 1)
+        self.assertEqual(json.loads(output.getvalue()), {url: "no-credentials"})
+        self.assertIn(f"{url}: needs 127.0.0.1 access to owner/secret", errors.getvalue())
+        output = io.StringIO()
+        with mock.patch.object(sys, "stdout", output), mock.patch.object(rook_client.shutil, "which", return_value=None):
+            rook_client.main(["github-access", "--explain", url])
+        self.assertEqual(output.getvalue().strip(), "needs 127.0.0.1 access to owner/secret: no credentials on this machine")
+
+
+class HarnessSetupTest(RookHomeTest):
+    """rook set up on a machine with no Antigravity, which is then installed: rook-link's look sets it up
+    without rook being installed again."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        bin_dir = self.home / ".local" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "rook-hooks").symlink_to(HOST_ROOT / "bin" / "rook-hooks")
+        source = rook_client.HarnessSetup.skill_source(self.home)
+        source.parent.mkdir(parents=True)
+        source.write_text((HOST_ROOT / "skills" / "rook-team" / "SKILL.md").read_text())
+        patcher = mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(rook_client.shutil, "which", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_an_agent_installed_after_rook_is_set_up_once_it_appears(self) -> None:
+        list_lines = rook_client.HarnessSetup.ensure(self.home)
+        self.assertIn(f"written {self.home / 'config' / 'rook' / 'claude-settings.json'}", list_lines)
+        self.assertIn(f"skill {self.home / 'claude' / 'skills' / 'rook-team'}", list_lines)
+        self.assertIn(f"skill {self.home / '.agents' / 'skills' / 'rook-team'}", list_lines)
+        self.assertFalse((self.home / ".gemini").exists())
+        self.assertEqual(rook_client.HarnessSetup.ensure(self.home), [])
+        agy = self.home / ".local" / "bin" / "agy"
+        agy.write_text(FAKE_AGY)
+        agy.chmod(0o755)
+        list_lines = rook_client.HarnessSetup.ensure(self.home)
+        self.assertIn(f"installed {self.home / '.gemini' / 'config' / 'plugins' / 'rook'}", list_lines)
+        self.assertIn(f"skill {self.home / '.gemini' / 'config' / 'skills' / 'rook-team'}", list_lines)
+        self.assertTrue((self.home / ".gemini" / "config" / "plugins" / "rook" / "hooks.json").is_file())
+        self.assertEqual(rook_client.HarnessSetup.ensure(self.home), [])
+        self.assertIn("agy - installed signed-in", rook_client.RookPaths.log_file().read_text())
+
+    def test_a_new_claude_account_gets_the_skill_and_a_forced_setup_rewrites_nothing_new(self) -> None:
+        rook_client.HarnessSetup.ensure(self.home)
+        account = self.home / ".claude-work"
+        account.mkdir()
+        (account / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "w@example.com"}}))
+        list_lines = rook_client.HarnessSetup.ensure(self.home)
+        self.assertEqual([line for line in list_lines if line.startswith("skill")], [f"skill {account / 'skills' / 'rook-team'}"])
+        self.assertEqual(
+            (account / "skills" / "rook-team" / "SKILL.md").read_text(),
+            (HOST_ROOT / "skills" / "rook-team" / "SKILL.md").read_text(),
+        )
+        list_forced = rook_client.HarnessSetup.ensure(self.home, is_forced=True)
+        self.assertFalse(any(line.startswith("skill") for line in list_forced))
+
+
+class MachineDoctorTest(RookHomeTest):
+    def test_a_machine_with_an_agent_signed_in_and_the_link_up_is_ready(self) -> None:
+        with mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=False):
+            map_report = rook_client.MachineDoctor.report(self.home)
+        self.assertFalse(map_report["ready"])
+        self.assertIn("agy is installed but not signed in", map_report["problems"])
+        self.assertIn("not connected to your server: run rook login", map_report["problems"])
+        self.assertEqual(set(map_report["harnesses"]), {"claude", "codex", "agy"})
+        self.assertEqual(set(map_report["tools"]), {"tmux", "git", "curl", "python3", "runa-rt"})
+        git_host = FakeGitHost()
+        self.addCleanup(git_host.close)
+        git_host.connect(self.home)
+        rook_client.RookPaths.link_pid_file().parent.mkdir(parents=True, exist_ok=True)
+        rook_client.RookPaths.link_pid_file().write_text(str(os.getppid()))
+        rook_client.RookPaths.link_status_file().write_text(json.dumps({"up": True, "detail": git_host.base_url}))
+        runtime = self.home / ".local" / "lib" / "runa-rt" / "runa-rt"
+        runtime.parent.mkdir(parents=True)
+        runtime.write_text("")
+        (self.home / ".local" / "bin").mkdir(parents=True)
+        (self.home / ".local" / "bin" / "claude").write_text("")
+        (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "me@example.com"}}))
+        rook_client.RookHooks.claude_file().write_text("{}")
+        with mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=True), \
+                mock.patch.object(rook_client.MachineDoctor, "_tool", return_value={"present": True, "version": "1"}):
+            map_report = rook_client.MachineDoctor.report(self.home)
+        self.assertEqual(map_report["roost"], {
+            "connected": True,
+            "base_url": git_host.base_url,
+            "reachable": True,
+            "link": {"running": True, "up": True, "detail": git_host.base_url},
+        })
+        self.assertTrue(map_report["harnesses"]["claude"]["signed_in"])
+        self.assertEqual(map_report["harnesses"]["claude"]["accounts"][0]["email"], "me@example.com")
+        self.assertTrue(map_report["ready"], map_report["problems"])
+
+    def test_the_command_prints_the_report_as_json(self) -> None:
+        output = io.StringIO()
+        with mock.patch.object(sys, "stdout", output), \
+                mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=True):
+            self.assertEqual(rook_client.main(["doctor", "--json"]), 1)
+        self.assertEqual(set(json.loads(output.getvalue())), {"ready", "problems", "rook", "tools", "harnesses", "roost"})

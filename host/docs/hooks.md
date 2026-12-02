@@ -25,7 +25,7 @@ Codex runs a hook only once it is trusted. A hook given with `-c` is trusted the
 
 ## Antigravity
 
-Antigravity CLI reads hooks only from a project's `.agents/hooks.json`, `~/.gemini/config/hooks.json` and the plugins installed in it; a `--settings` of its own does not take them. So `rook-hooks install` writes a plugin named `rook` to `~/.config/rook/agy-plugin/` (`plugin.json` and `hooks.json`, the same hooks as Claude Code's, as Antigravity names its events) and, where `agy` is installed, installs it with `agy plugin install`, which copies it to `~/.gemini/config/plugins/rook`. It installs it again only when what it wrote differs from the copy there; a plugin you turned off with `agy plugin disable rook` stays off. `rook-hooks remove` runs `agy plugin uninstall rook`.
+Antigravity CLI reads hooks only from a project's `.agents/hooks.json`, `~/.gemini/config/hooks.json` and the plugins installed in it; a `--settings` of its own does not take them. So `rook-hooks install` writes a plugin named `rook` to `~/.config/rook/agy-plugin/` (`plugin.json` and `hooks.json`, the same hooks as Claude Code's, as Antigravity names its events) and, where `agy` is installed, installs it with `agy plugin install`, which copies it to `~/.gemini/config/plugins/rook`; an `agy` installed after rook gets it from rook-link within a minute, or as the next spawn starts ([link.md](link.md#code-agents-installed-after-rook)). It installs it again only when what it wrote differs from the copy there; a plugin you turned off with `agy plugin disable rook` stays off. `rook-hooks remove` runs `agy plugin uninstall rook`.
 
 | Event | Hooks |
 |---|---|

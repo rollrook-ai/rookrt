@@ -32,6 +32,10 @@ ROOK_ARGS_OPT='@rook-cookbook-args'
 ROOK_AGENTS='claude codex agy'
 ROOK_HTTP_TIMEOUT=60
 ROOK_GIT_TIMEOUT=120
+ROOK_INSTALL_MAX_SECONDS=600
+ROOK_SSH_OPTIONS='-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new'
+ROOK_CLIENT="$HOME/.local/bin/rook-client"
+ROOK_RESULT_FILE=""
 ROOK_LOG_MAX_LINES=2000
 ROOK_PICK_WAIT_SECONDS=30
 ROOK_PICK_NONE='-'
@@ -52,7 +56,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   rook-cookbook list
-  rook-cookbook install <cookbook-id> [--agent <a>] [--project <dir>] [--pane <%n>] [--launch <id>]
+  rook-cookbook install <cookbook-id> [--agent <a>] [--project <dir>] [--pane <%n>] [--launch <id>] [--result <file>]
   rook-cookbook uninstall [--agent <a>] [--project <dir>] [--pane <%n>]
   rook-cookbook current [--pane <%n>]
   rook-cookbook resolve <cookbook-id>
@@ -86,7 +90,16 @@ log() {
 
 die() {
   printf 'rook-cookbook: %s\n' "$*" >&2
+  write_result failed "$*"
   exit 1
+}
+
+write_result() {
+  # write_result <installed|failed> <reason> — what an install came to, for rook-link to report
+  [ -n "$ROOK_RESULT_FILE" ] || return 0
+  printf '{"status": "%s", "reason": "%s"}\n' "$1" "$(json_escape "$2" | tr '\n\t\r' '   ')" \
+    > "$ROOK_RESULT_FILE.partial" 2>/dev/null &&
+    mv "$ROOK_RESULT_FILE.partial" "$ROOK_RESULT_FILE" 2>/dev/null || true
 }
 
 # ─── JSON ─────────────────────────────────────────────────────────────
@@ -229,6 +242,7 @@ checkout_skill() {
   export ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
 
   _co_got=0
+  ROOK_FETCH_REASON=""
   for _co_attempt in blobless plain ref; do
     case "$_co_attempt" in
       blobless) set -- fetch -q --depth 1 --filter=blob:none origin "$_co_commit" ;;
@@ -236,26 +250,40 @@ checkout_skill() {
       ref)      [ -n "$_co_ref" ] || continue
                 set -- fetch -q --depth 1 origin "$_co_ref" ;;
     esac
-    if GIT_TERMINAL_PROMPT=0 timeout_git "$_co_work" "$@"; then
+    if timeout_git "$_co_work" "$@"; then
       _co_got=1
       break
     fi
+    # A repository this machine cannot read at all fails every attempt alike: say why once, and stop.
+    if [ "$_co_attempt" = blobless ] && [ -x "$ROOK_CLIENT" ]; then
+      _co_why="$("$ROOK_CLIENT" github-access --explain "$_co_repo" </dev/null 2>>"$ROOK_LOG")" || true
+      if [ -n "$_co_why" ] && [ "$_co_why" != ok ]; then
+        ROOK_FETCH_REASON="$_co_why"
+        break
+      fi
+    fi
   done
   unset ROOK_GIT_USERNAME ROOK_GIT_PASSWORD
-  [ "$_co_got" -eq 1 ] || { rm -rf "$_co_work"; log "could not fetch $_co_repo"; return 1; }
+  if [ "$_co_got" -ne 1 ]; then
+    [ -n "$ROOK_FETCH_REASON" ] || ROOK_FETCH_REASON="could not fetch commit $_co_commit from $_co_repo"
+    rm -rf "$_co_work"
+    log "could not fetch $_co_repo: $ROOK_FETCH_REASON"
+    return 1
+  fi
 
   # A ref fetch can land on a different commit than the server resolved;
   # taking it anyway would install something nobody asked for.
   _co_head="$(git -C "$_co_work" rev-parse FETCH_HEAD 2>/dev/null)" || _co_head=""
   if [ "$_co_attempt" = ref ] && [ "$_co_head" != "$_co_commit" ]; then
     rm -rf "$_co_work"
-    log "$_co_repo ref $_co_ref is at $_co_head, not $_co_commit"
+    ROOK_FETCH_REASON="$_co_repo has no commit $_co_commit, and $_co_ref is at $_co_head"
+    log "$ROOK_FETCH_REASON"
     return 1
   fi
 
   if [ -n "$_co_path" ]; then
     git -C "$_co_work" checkout -q FETCH_HEAD -- "$_co_path" 2>>"$ROOK_LOG" || {
-      rm -rf "$_co_work"; log "no path $_co_path at $_co_commit"; return 1; }
+      rm -rf "$_co_work"; ROOK_FETCH_REASON="$_co_repo has no $_co_path at $_co_commit"; log "$ROOK_FETCH_REASON"; return 1; }
     _co_src="$_co_work/$_co_path"
   else
     git -C "$_co_work" checkout -q FETCH_HEAD 2>>"$ROOK_LOG" || {
@@ -284,9 +312,11 @@ checkout_skill() {
 }
 
 timeout_git() {
-  # timeout_git <repo-dir> <git-args>... — bounded, never prompting; with a
-  # token in ROOK_GIT_PASSWORD, git takes it from its environment through a
-  # helper, so it never shows on a command line
+  # timeout_git <repo-dir> <git-args>... — bounded, and never asking anyone
+  # anything: no git prompt, no askpass program, no Git Credential Manager
+  # dialog, ssh in batch mode, nothing on stdin. With a token in
+  # ROOK_GIT_PASSWORD, git takes it from its environment through a helper,
+  # so it never shows on a command line.
   _tg_dir="$1"; shift
   if [ -n "${ROOK_GIT_PASSWORD:-}" ]; then
     set -- -c credential.helper= \
@@ -296,10 +326,15 @@ timeout_git() {
     set -- -C "$_tg_dir" "$@"
   fi
   if command -v timeout >/dev/null 2>&1; then
-    GIT_TERMINAL_PROMPT=0 timeout "$ROOK_GIT_TIMEOUT" git "$@" 2>>"$ROOK_LOG"
+    set -- timeout "$ROOK_GIT_TIMEOUT" git "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    set -- perl -e 'alarm shift; exec @ARGV or exit 127' "$ROOK_GIT_TIMEOUT" git "$@"
   else
-    GIT_TERMINAL_PROMPT=0 git "$@" 2>>"$ROOK_LOG"
+    set -- git "$@"
   fi
+  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= GCM_INTERACTIVE=never \
+    GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} $ROOK_SSH_OPTIONS" \
+    "$@" </dev/null 2>>"$ROOK_LOG"
 }
 
 cache_path_of() {
@@ -369,9 +404,11 @@ cmd_install() {
       --project) _in_project="${2:-}"; shift 2 ;;
       --pane)    _in_pane="${2:-}"; shift 2 ;;
       --quiet)   _in_quiet=1; shift ;;
+      --result)  ROOK_RESULT_FILE="${2:-}"; shift 2 ;;
       *) die "unknown flag $1" ;;
     esac
   done
+  [ -z "$ROOK_RESULT_FILE" ] || rm -f "$ROOK_RESULT_FILE"
   json_tool >/dev/null || die "needs jq or python3 to read the server's reply"
   load_connection || die "not connected; run: rook login"
   [ -n "$_in_project" ] || _in_project="$PWD"
@@ -395,22 +432,36 @@ cmd_install() {
   cp "$_in_work/resolved.json" "$ROOK_RESOLVED_DIR/$_in_id.json"
   chmod 600 "$ROOK_RESOLVED_DIR/$_in_id.json" 2>/dev/null || true
 
+  # Every skill is fetched before anything in the project changes: one that cannot be fails the install,
+  # saying which repository could not be read and why, rather than load the cookbook short of it.
   _in_fetched=0
   _in_failed=0
+  _in_started_at="$(date +%s)"
   : > "$_in_work/ready.tsv"
+  : > "$_in_work/reasons.txt"
   while IFS='	' read -r _s_repo _s_path _s_commit _s_ref _s_name _s_id; do
     [ -n "${_s_commit:-}" ] || continue
     _s_cache="$(cache_path_of "$_s_commit" "$_s_id")"
     if [ ! -d "$_s_cache" ]; then
-      if ! checkout_skill "$_s_repo" "$_s_path" "$_s_commit" "$_s_ref" "$_s_cache"; then
+      if [ $(($(date +%s) - _in_started_at)) -ge "$ROOK_INSTALL_MAX_SECONDS" ]; then
         _in_failed=$((_in_failed + 1))
-        [ "$_in_quiet" -eq 1 ] || printf '  could not fetch %s from %s\n' "$_s_name" "$_s_repo" >&2
+        printf 'fetching its skills took longer than %s seconds\n' "$ROOK_INSTALL_MAX_SECONDS" >> "$_in_work/reasons.txt"
+        break
+      fi
+      if ! checkout_skill "$_s_repo" "$_s_path" "$_s_commit" "$_s_ref" "$_s_cache" </dev/null; then
+        _in_failed=$((_in_failed + 1))
+        printf '%s\n' "$ROOK_FETCH_REASON" >> "$_in_work/reasons.txt"
+        printf '  could not fetch %s: %s\n' "${_s_name:-$_s_id}" "$ROOK_FETCH_REASON" >&2
         continue
       fi
     fi
     _in_fetched=$((_in_fetched + 1))
     printf '%s\t%s\n' "$(sanitize_name "${_s_name:-$_s_id}")" "$_s_cache" >> "$_in_work/ready.tsv"
   done < "$_in_work/skills.tsv"
+  if [ "$_in_failed" -gt 0 ]; then
+    log "could not install $_in_id: $_in_failed skill(s) not fetched"
+    die "could not install cookbook $_in_id: $(awk '!seen[$0]++' "$_in_work/reasons.txt" | paste -sd ';' - | sed 's/;/; /g')"
+  fi
 
   _in_dirs=""
   for _in_agent in $_in_agents; do
@@ -441,12 +492,12 @@ cmd_install() {
   done
 
   bind_pane "$_in_pane" "$_in_id" || die "cannot record cookbook '$_in_id' on pane $_in_pane"
-  log "installed $_in_id into $_in_project ($_in_fetched skills, $_in_failed failed)"
+  log "installed $_in_id into $_in_project ($_in_fetched skills)"
   trim_log
+  write_result installed "loaded cookbook $_in_id: $_in_fetched skill(s) into $_in_project"
   if [ "$_in_quiet" -eq 0 ]; then
     printf 'Loaded cookbook %s: %s skill(s) into %s\n' \
       "$_in_id" "$_in_fetched" "$_in_project"
-    [ "$_in_failed" -eq 0 ] || printf '%s skill(s) could not be fetched.\n' "$_in_failed" >&2
   fi
   exit 0
 }

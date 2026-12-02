@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import argparse
-import base64
 import importlib.machinery
 import importlib.util
 import json
 import os
-import platform
 import pwd
 import re
 import shlex
@@ -387,254 +385,6 @@ class PaneTyper:
         return completed.stdout
 
 
-class CodeAgentAccounts:
-    """The code agent accounts on this machine, as roost shows them: Claude Code's own and each folder
-    `~/.claude-<name>` that holds a sign-in of its own, and Codex's own and each `~/.codex-<name>` likewise;
-    each with who it is signed in as, as the account's own files say, and whether its harness is installed.
-    An account's folder is the harness's configuration folder, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names
-    it. Antigravity has one account a machine, as nothing moves its configuration: signed in when the
-    system keyring holds its sign-in, which says nothing of whom; it signs in and out only inside `agy`."""
-
-    ACCOUNTS_CLAUDE = "claude"
-    ACCOUNTS_CODEX = "codex"
-    ACCOUNTS_AGY = "agy"
-    """Where macOS keeps Antigravity's sign-in: the keychain item's service and account."""
-    ACCOUNTS_AGY_KEYCHAIN = ("gemini", "antigravity")
-    ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS = 5
-    """The log Antigravity writes as it runs, whose latest sign-in line names the account it signed in as."""
-    ACCOUNTS_AGY_LOG = ".gemini/antigravity-cli/cli.log"
-    ACCOUNTS_AGY_SIGNED_IN = re.compile(r"authenticated successfully as (\S+@[^\s,]+)")
-    ACCOUNTS_AGY_SIGNIN = "sign in to Antigravity by running agy in a terminal on this machine"
-    ACCOUNTS_AGY_SIGNOUT = "Antigravity signs out only from inside agy, with /logout"
-    ACCOUNTS_CLAUDE_STATE = ".claude.json"
-    ACCOUNTS_CLAUDE_FOLDERS = ".claude-*"
-    ACCOUNTS_CODEX_HOME = ".codex"
-    ACCOUNTS_CODEX_FOLDERS = ".codex-*"
-    ACCOUNTS_CODEX_AUTH = "auth.json"
-    ACCOUNTS_CODEX_CONFIG = "config.toml"
-    """The variable naming an account's folder to its harness."""
-    ACCOUNTS_FOLDER_ENV = {ACCOUNTS_CLAUDE: "CLAUDE_CONFIG_DIR", ACCOUNTS_CODEX: "CODEX_HOME"}
-    """An account's folder as a delivery names it, for each harness."""
-    ACCOUNTS_FOLDER_PATTERN = {
-        ACCOUNTS_CLAUDE: re.compile(r"~/\.claude-[A-Za-z0-9._-]+"),
-        ACCOUNTS_CODEX: re.compile(r"~/\.codex-[A-Za-z0-9._-]+"),
-    }
-    """The harness's own account as a delivery names it explicitly, which is no folder of its own."""
-    ACCOUNTS_OWN = {ACCOUNTS_CLAUDE: "~/.claude", ACCOUNTS_CODEX: "~/.codex", ACCOUNTS_AGY: "~/.gemini"}
-    """What signs an account out, for each harness."""
-    ACCOUNTS_SIGNOUT_COMMANDS = {ACCOUNTS_CLAUDE: ["auth", "logout"], ACCOUNTS_CODEX: ["logout"]}
-    ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS = 60
-
-    @classmethod
-    def discover(cls, home: Path) -> list[dict[str, object]]:
-        """Every code agent account under a home folder.
-
-        Args:
-            home: the home folder
-
-        Returns:
-            each account's `harness`, its `account` folder (`~/...`, empty for the harness's own), the
-            `email` it is signed in as, whether its harness is `installed` and it is `logged_in`, whether
-            it is the account its harness starts as (`default`), and whether that harness is the one a
-            spawn naming none starts (`primary`)
-        """
-        is_claude_installed = cls._is_installed(cls.ACCOUNTS_CLAUDE, home)
-        list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed)]
-        for folder in sorted(home.glob(cls.ACCOUNTS_CLAUDE_FOLDERS)):
-            state = folder / cls.ACCOUNTS_CLAUDE_STATE
-            if folder.is_dir() and state.exists():
-                list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed))
-        is_codex_installed = cls._is_installed(cls.ACCOUNTS_CODEX, home)
-        codex_own = cls._codex_account(home / cls.ACCOUNTS_CODEX_HOME, "", is_codex_installed)
-        if is_codex_installed or codex_own["logged_in"]:
-            list_accounts.append(codex_own)
-        for folder in sorted(home.glob(cls.ACCOUNTS_CODEX_FOLDERS)):
-            if folder.is_dir() and ((folder / cls.ACCOUNTS_CODEX_AUTH).exists() or (folder / cls.ACCOUNTS_CODEX_CONFIG).exists()):
-                list_accounts.append(cls._codex_account(folder, f"~/{folder.name}", is_codex_installed))
-        if cls._is_installed(cls.ACCOUNTS_AGY, home):
-            list_accounts.append({
-                "harness": cls.ACCOUNTS_AGY,
-                "account": "",
-                "email": cls._agy_email(home),
-                "installed": True,
-                "logged_in": cls._is_agy_signed_in(),
-            })
-        primary = rook_client.RookConfig.default_harness()
-        for harness in (cls.ACCOUNTS_CLAUDE, cls.ACCOUNTS_CODEX, cls.ACCOUNTS_AGY):
-            list_own = [map_account for map_account in list_accounts if map_account["harness"] == harness]
-            default = cls.own_or_folder(harness, rook_client.RookConfig.default_account(harness))
-            if not any(map_account["account"] == default for map_account in list_own):
-                default = ""
-            for map_account in list_own:
-                map_account["default"] = map_account["account"] == default
-                map_account["primary"] = map_account["default"] and harness == primary
-        return list_accounts
-
-    @classmethod
-    def own_or_folder(cls, harness: str, account: str) -> str:
-        """An account as discovery names it: empty for the harness's own, however a delivery named it."""
-        return "" if account == cls.ACCOUNTS_OWN.get(harness) else account
-
-    @classmethod
-    def make_default(cls, harness: str, account: str) -> None:
-        """Make an account the one its harness starts as, and that harness the one a spawn naming none
-        starts.
-
-        Args:
-            harness: `claude`, `codex` or `agy`
-            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
-
-        Raises:
-            RookLinkError: if the folder is not one of the harness's accounts
-        """
-        cls.folder_env(harness, account)
-        map_defaults = rook_client.RookConfig._read().get("default_accounts")
-        map_defaults = dict(map_defaults) if isinstance(map_defaults, dict) else {}
-        map_defaults[harness] = cls.own_or_folder(harness, account)
-        rook_client.RookConfig.update({"default_harness": harness, "default_accounts": map_defaults})
-
-    @classmethod
-    def sign_out(cls, harness: str, account: str) -> None:
-        """Sign an account out with its harness's own command.
-
-        Args:
-            harness: `claude`, `codex` or `agy`
-            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
-
-        Raises:
-            RookLinkError: if the folder is not one of the harness's accounts, or signing out failed
-        """
-        if harness == cls.ACCOUNTS_AGY:
-            raise RookLinkError(cls.ACCOUNTS_AGY_SIGNOUT)
-        map_folder = cls.folder_env(harness, account)
-        binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
-        if not Path(binary).exists():
-            raise RookLinkError(f"{harness} is not installed on this machine")
-        try:
-            completed = subprocess.run(
-                [binary, *cls.ACCOUNTS_SIGNOUT_COMMANDS[harness]],
-                env=dict(os.environ, **map_folder),
-                cwd=str(Path.home()),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=cls.ACCOUNTS_SIGNOUT_TIMEOUT_SECONDS,
-            )
-        except (OSError, subprocess.SubprocessError) as err:
-            raise RookLinkError(f"cannot sign {harness} out: {err}") from err
-        if completed.returncode != 0:
-            list_lines = (completed.stderr or completed.stdout).strip().splitlines()
-            raise RookLinkError(list_lines[-1] if list_lines else f"{harness} could not sign out")
-
-    @classmethod
-    def folder_env(cls, harness: str, account: str) -> dict[str, str]:
-        """The variable that starts a harness as an account, by its folder.
-
-        Args:
-            harness: `claude`, `codex` or `agy`
-            account: the account's folder as a delivery names it; empty or the harness's own folder for its own
-
-        Returns:
-            the variable and the folder it names, or nothing for the harness's own
-
-        Raises:
-            RookLinkError: if the folder is not one of the harness's accounts
-        """
-        if not account or account == cls.ACCOUNTS_OWN.get(harness):
-            return {}
-        pattern = cls.ACCOUNTS_FOLDER_PATTERN.get(harness)
-        if pattern is None or not pattern.fullmatch(account):
-            raise RookLinkError(f"not an account of {harness}: {account!r}")
-        return {cls.ACCOUNTS_FOLDER_ENV[harness]: os.path.expanduser(account)}
-
-    @classmethod
-    def _agy_email(cls, home: Path) -> str:
-        """The account the latest sign-in in Antigravity's log names, empty when it names none.
-
-        Args:
-            home: the home folder
-
-        Returns:
-            the email address, or empty
-        """
-        try:
-            text = (home / cls.ACCOUNTS_AGY_LOG).read_text(errors="replace")
-        except OSError:
-            return ""
-        list_found = cls.ACCOUNTS_AGY_SIGNED_IN.findall(text)
-        return list_found[-1] if list_found else ""
-
-    @classmethod
-    def _codex_account(cls, folder: Path, account: str, is_installed: bool) -> dict[str, object]:
-        """A Codex account from its folder: signed in when it holds its sign-in, as the email its id token
-        names."""
-        auth = folder / cls.ACCOUNTS_CODEX_AUTH
-        email = ""
-        try:
-            map_auth = json.loads(auth.read_text(encoding="utf-8")) if auth.exists() else {}
-        except (OSError, ValueError):
-            map_auth = {}
-        map_tokens = map_auth.get("tokens") if isinstance(map_auth, dict) else None
-        id_token = map_tokens.get("id_token") if isinstance(map_tokens, dict) else None
-        if isinstance(id_token, str) and id_token.count(".") == 2:
-            payload = id_token.split(".")[1]
-            try:
-                map_claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-            except (ValueError, UnicodeDecodeError):
-                map_claims = {}
-            if isinstance(map_claims, dict) and isinstance(map_claims.get("email"), str):
-                email = map_claims["email"]
-        return {
-            "harness": cls.ACCOUNTS_CODEX,
-            "account": account,
-            "email": email,
-            "installed": is_installed,
-            "logged_in": auth.exists(),
-        }
-
-    @classmethod
-    def _claude_account(cls, state: Path, account: str, is_installed: bool) -> dict[str, object]:
-        email = ""
-        try:
-            map_state = json.loads(state.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            map_state = {}
-        map_account = map_state.get("oauthAccount") if isinstance(map_state, dict) else None
-        if isinstance(map_account, dict) and isinstance(map_account.get("emailAddress"), str):
-            email = map_account["emailAddress"]
-        return {
-            "harness": cls.ACCOUNTS_CLAUDE,
-            "account": account,
-            "email": email,
-            "installed": is_installed,
-            "logged_in": bool(email),
-        }
-
-    @staticmethod
-    def _is_installed(harness: str, home: Path) -> bool:
-        return shutil.which(harness) is not None or (home / ".local" / "bin" / harness).exists()
-
-    @classmethod
-    def _is_agy_signed_in(cls) -> bool:
-        """Whether Antigravity is signed in: on macOS, whether the keychain holds its sign-in, looked up
-        without reading it; elsewhere, where it may keep it in a keyring or a file of its own, taken as so."""
-        security = shutil.which("security")
-        if platform.system() != "Darwin" or security is None:
-            return True
-        service, account = cls.ACCOUNTS_AGY_KEYCHAIN
-        try:
-            completed = subprocess.run(
-                [security, "find-generic-password", "-s", service, "-a", account],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=cls.ACCOUNTS_AGY_KEYCHAIN_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return True
-        return completed.returncode == 0
-
-
 class ClaudePrompts:
     """Keeps Claude Code from stopping an unattended session on a panel of its own: each account on this
     machine is marked as having turned each such panel down for good, and a panel that shows anyway is
@@ -663,7 +413,7 @@ class ClaudePrompts:
             the state files changed
         """
         list_states = [home / cls.PROMPTS_STATE]
-        list_states += [folder / cls.PROMPTS_STATE for folder in sorted(home.glob(CodeAgentAccounts.ACCOUNTS_CLAUDE_FOLDERS))]
+        list_states += [folder / cls.PROMPTS_STATE for folder in sorted(home.glob(rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE_FOLDERS))]
         config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
         if config_dir:
             list_states.append(Path(config_dir) / cls.PROMPTS_STATE)
@@ -720,7 +470,7 @@ class ClaudePrompts:
             except (OSError, ValueError):
                 continue
             session_id = str(map_record.get("session_id") or "")
-            if map_record.get("harness") != CodeAgentAccounts.ACCOUNTS_CLAUDE or rook_client.AgentStateMemo.current(session_id) is None:
+            if map_record.get("harness") != rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE or rook_client.AgentStateMemo.current(session_id) is None:
                 continue
             agent_pane = rook_client.AgentPane.of(session_id)
             if agent_pane is None or not agent_pane.is_current():
@@ -911,7 +661,7 @@ class SessionResume:
     @staticmethod
     def _account_of(agent_pane: "rook_client.AgentPane") -> str:
         """The account folder a session started with, as a spawn names it, or empty for the harness's own."""
-        name = CodeAgentAccounts.ACCOUNTS_FOLDER_ENV.get(agent_pane.harness, "")
+        name = rook_client.CodeAgentAccounts.ACCOUNTS_FOLDER_ENV.get(agent_pane.harness, "")
         folder = agent_pane.map_account_env.get(name, "")
         if not folder:
             return ""
@@ -1032,12 +782,12 @@ class RookSignIn:
     SIGNIN_COMMANDS = {"claude": ["auth", "login"], "codex": ["login", "--device-auth"]}
 
     def __init__(self, harness: str, account: str) -> None:
-        if harness == CodeAgentAccounts.ACCOUNTS_AGY:
-            raise RookLinkError(CodeAgentAccounts.ACCOUNTS_AGY_SIGNIN)
+        if harness == rook_client.CodeAgentAccounts.ACCOUNTS_AGY:
+            raise RookLinkError(rook_client.CodeAgentAccounts.ACCOUNTS_AGY_SIGNIN)
         binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
         if not Path(binary).exists():
             raise RookLinkError(f"{harness} is not installed on this machine")
-        map_folder = CodeAgentAccounts.folder_env(harness, account)
+        map_folder = rook_client.CodeAgentAccounts.folder_env(harness, account)
         for folder in map_folder.values():
             os.makedirs(folder, mode=0o700, exist_ok=True)
         map_env = dict(os.environ, TERM="xterm-256color", **map_folder)
@@ -1223,7 +973,7 @@ class FolderTrust:
             cls._grant_claude(directory, account)
         elif harness == "codex":
             cls._grant_codex(directory, account)
-        elif harness == CodeAgentAccounts.ACCOUNTS_AGY:
+        elif harness == rook_client.CodeAgentAccounts.ACCOUNTS_AGY:
             cls._grant_agy(directory)
 
     @classmethod
@@ -1351,6 +1101,10 @@ class DeliveryDesk:
     DESK_FIRST_PROMPT_FLAGS = {"agy": "-i"}
     """How much of a failed cookbook load's error the server is told."""
     DESK_ERROR_TAIL_CHARS = 300
+    """How long a cookbook may take to install, into a running agent's project or before a new session's agent
+    starts, before it is given up; rook-cookbook gives up on its own well before."""
+    DESK_INSTALL_TIMEOUT_SECONDS = 900
+    DESK_INSTALLED = "installed"
     """How long whether a session has rook's hooks is taken as known before its pane is looked at again."""
     DESK_HOOKS_CHECK_SECONDS = 30.0
     """How long after one text typed into a session without rook's hooks the next is typed."""
@@ -1547,7 +1301,7 @@ class DeliveryDesk:
         if map_record["is_mailboxed"] and not rook_client.Mailbox.withdraw(session_id, delivery_id):
             self._finish(map_record, "delivered", "handed over when the agent stopped")
             return
-        if agent_pane.harness == CodeAgentAccounts.ACCOUNTS_CLAUDE and ClaudePrompts.close_panel_in(self._typer, agent_pane):
+        if agent_pane.harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE and ClaudePrompts.close_panel_in(self._typer, agent_pane):
             map_record["reason"] = "closed a Claude Code panel in the way first"
             map_record["is_reported"] = False
             self._save(map_record)
@@ -1673,10 +1427,17 @@ class DeliveryDesk:
                     env=map_environment,
                 )
                 map_record["reason"] = f"loading cookbook {cookbook_id}"
+                map_record["load_started_at"] = time.time()
                 map_record["is_reported"] = False
                 self._save(map_record)
                 return False
             if process.poll() is None:
+                if time.time() - float(map_record.get("load_started_at") or time.time()) < self.DESK_INSTALL_TIMEOUT_SECONDS:
+                    return False
+                process.kill()
+                process.wait()
+                del self._map_loads[delivery_id]
+                self._finish(map_record, "failed", f"could not load cookbook {cookbook_id}: it did not install within {self.DESK_INSTALL_TIMEOUT_SECONDS // 60} minutes")
                 return False
             del self._map_loads[delivery_id]
             _, error = process.communicate()
@@ -1835,7 +1596,20 @@ class DeliveryDesk:
             return
         self._finish(map_record, "delivered", f"started again in {agent_pane.cwd}, pane {pane}")
 
+    def refresh_harnesses(self) -> None:
+        """Set rook up for a code agent installed or signed in since it last did; the accounts are told again
+        when one was."""
+        try:
+            if rook_client.HarnessSetup.ensure(Path.home()):
+                self.is_accounts_stale = True
+        except (OSError, ValueError, rook_client.RookClientError) as err:
+            rook_client.EventQueue.log(f"could not set the code agents up: {err}")
+
     def _spawn(self, map_record: dict[str, object]) -> None:
+        if map_record.get("install_result"):
+            self._await_install(map_record)
+            return
+        self.refresh_harnesses()
         map_delivery = map_record["delivery"]
         map_options = map_delivery.get("options") or {}
         cwd = str(map_options.get("cwd") or "")
@@ -1853,8 +1627,8 @@ class DeliveryDesk:
         prompt = str(map_delivery.get("text") or "")
         account = str(map_options["account"]) if "account" in map_options else rook_client.RookConfig.default_account(harness)
         try:
-            map_folder = CodeAgentAccounts.folder_env(harness, account)
-        except RookLinkError as err:
+            map_folder = rook_client.CodeAgentAccounts.folder_env(harness, account)
+        except rook_client.RookClientError as err:
             self._finish(map_record, "failed", err.message)
             return
         folder_assignment = " ".join(f"{name}={shlex.quote(folder)}" for name, folder in map_folder.items())
@@ -1880,10 +1654,14 @@ class DeliveryDesk:
             command = f"{self.DESK_PROMPT_ENV}={shlex.quote(run_prompt)} {command}"
         if folder_assignment:
             command = f"{folder_assignment} {command}"
+        install_result = None
         if launch_id and (map_options.get("cookbook") or map_options.get("skills")):
-            command = f"{self._install_command(launch_id, harness, map_options)}; {command}"
-        FolderTrust.grant(harness, cwd, CodeAgentAccounts.own_or_folder(harness, account))
-        if harness == CodeAgentAccounts.ACCOUNTS_CLAUDE:
+            install_result = self.install_result_path(str(map_delivery["id"]))
+            install_result.parent.mkdir(parents=True, exist_ok=True)
+            install_result.unlink(missing_ok=True)
+            command = f"{self._install_command(launch_id, harness, map_options, install_result)} && {command}"
+        FolderTrust.grant(harness, cwd, rook_client.CodeAgentAccounts.own_or_folder(harness, account))
+        if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE:
             claude_home = Path(map_folder.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())
             ClaudePrompts.decline(claude_home / ClaudePrompts.PROMPTS_STATE)
         try:
@@ -1892,7 +1670,43 @@ class DeliveryDesk:
             self._finish(map_record, "failed", err.message)
             return
         where = f"{cwd}, created for it" if is_created else cwd
-        self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
+        if install_result is None:
+            self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
+            return
+        install_id = str(map_options.get("cookbook") or launch_id)
+        map_record["install_result"] = str(install_result)
+        map_record["install_started_at"] = time.time()
+        map_record["window"] = f"{where}, pane {pane}"
+        map_record["harness"] = harness
+        map_record["reason"] = f"installing cookbook {install_id} in pane {pane} before {harness} starts"
+        map_record["is_reported"] = False
+        self._save(map_record)
+
+    def _await_install(self, map_record: dict[str, object]) -> None:
+        """Finish a spawn once the cookbook it installs first has: delivered as its agent starts, or failed
+        with the reason the install gave, its agent never started."""
+        result_path = Path(str(map_record["install_result"]))
+        window = str(map_record.get("window") or "")
+        harness = str(map_record.get("harness") or "its agent")
+        try:
+            map_result = json.loads(result_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if time.time() - float(map_record.get("install_started_at") or 0) < self.DESK_INSTALL_TIMEOUT_SECONDS:
+                return
+            map_result = {"status": "failed", "reason": f"the cookbook did not install within {self.DESK_INSTALL_TIMEOUT_SECONDS // 60} minutes"}
+        except (OSError, ValueError) as err:
+            map_result = {"status": "failed", "reason": f"cannot read how the cookbook's install went: {err}"}
+        result_path.unlink(missing_ok=True)
+        reason = str(map_result.get("reason") or "") if isinstance(map_result, dict) else ""
+        if isinstance(map_result, dict) and map_result.get("status") == self.DESK_INSTALLED:
+            self._finish(map_record, "delivered", f"started {harness} in {window}" + (f", having {reason}" if reason else ""))
+            return
+        self._finish(map_record, "failed", f"{reason or 'the cookbook did not install'}; {harness} was not started in {window}")
+
+    @staticmethod
+    def install_result_path(delivery_id: str) -> Path:
+        """Where the install a spawn runs first says how it went, for rook-link to report."""
+        return rook_client.RookPaths.state_dir() / "installs" / f"{rook_client.RookPaths.key_of(delivery_id)}.json"
 
     @classmethod
     def first_prompt_flag(cls, harness: str) -> str:
@@ -1915,9 +1729,9 @@ class DeliveryDesk:
         return text if map_options.get("cookbook") else ""
 
     @classmethod
-    def _install_command(cls, launch_id: str, harness: str, map_options: dict[str, object]) -> str:
+    def _install_command(cls, launch_id: str, harness: str, map_options: dict[str, object], result: Path) -> str:
         """The shell command that installs a launch's cookbook and skills into the directory its session
-        starts in, bound to the session's pane, before the session starts."""
+        starts in, bound to the session's pane, before the session starts, writing how it went to a file."""
         install_id = str(map_options.get("cookbook") or launch_id)
         return " ".join([
             shlex.quote(str(Path.home() / cls.DESK_COOKBOOK_TOOL)),
@@ -1930,6 +1744,8 @@ class DeliveryDesk:
             "--project",
             ".",
             '--pane "$TMUX_PANE"',
+            "--result",
+            shlex.quote(str(result)),
             "--quiet",
         ])
 
@@ -1945,10 +1761,10 @@ class DeliveryDesk:
             account = str(map_options.get("account") or "")
             try:
                 if kind == "signout":
-                    CodeAgentAccounts.sign_out(harness, account)
+                    rook_client.CodeAgentAccounts.sign_out(harness, account)
                 else:
-                    CodeAgentAccounts.make_default(harness, account)
-            except RookLinkError as err:
+                    rook_client.CodeAgentAccounts.make_default(harness, account)
+            except rook_client.RookClientError as err:
                 self._finish(map_record, "failed", err.message)
                 return
             self.is_accounts_stale = True
@@ -1973,7 +1789,7 @@ class DeliveryDesk:
                 return
             try:
                 signin = RookSignIn(str(map_options.get("harness") or ""), str(map_options.get("account") or ""))
-            except RookLinkError as err:
+            except rook_client.RookClientError as err:
                 self._finish(map_record, "failed", err.message)
                 return
             self._map_signins[delivery_id] = signin
@@ -2462,6 +2278,8 @@ class RookLink:
     LINK_PRUNE_EVERY_SECONDS = 3600.0
     LINK_ACCOUNTS_EVERY_SECONDS = 120.0
     LINK_SESSIONS_EVERY_SECONDS = 30.0
+    """How often the code agents here are looked at for one installed or signed in since rook set them up."""
+    LINK_HARNESSES_EVERY_SECONDS = 60.0
 
     def __init__(self, desk: DeliveryDesk) -> None:
         self._desk = desk
@@ -2472,6 +2290,7 @@ class RookLink:
         self._pruned_at = 0.0
         self._accounts_checked_at = 0.0
         self._sessions_checked_at = 0.0
+        self._harnesses_checked_at = 0.0
         self._list_accounts: list[dict[str, object]] = []
         self._map_toolset: dict[str, object] = {}
         self.is_restarting = False
@@ -2491,6 +2310,7 @@ class RookLink:
         for line in SessionResume.restore_after_boot(self._desk.typer):
             rook_client.EventQueue.log(line)
         while not self._is_stopping:
+            self.check_harnesses()
             connection = rook_client.Connection.load()
             if connection is None:
                 self._write_status(False, "not connected; run rook login")
@@ -2585,10 +2405,19 @@ class RookLink:
             list_hooks = SessionWatch.hook_changes(self._desk)
             if list_hooks:
                 rook_client.EventQueue.append(list_hooks)
+        self.check_harnesses()
         if self._desk.is_accounts_stale or time.time() - self._accounts_checked_at > self.LINK_ACCOUNTS_EVERY_SECONDS:
             self._desk.is_accounts_stale = False
             ClaudePrompts.decline_for_all(Path.home())
             self.report_accounts_if_changed()
+
+    def check_harnesses(self) -> None:
+        """Set rook up for a code agent installed or signed in since it last did, about once a minute, and tell
+        roost the accounts again when one was."""
+        if time.time() - self._harnesses_checked_at < self.LINK_HARNESSES_EVERY_SECONDS:
+            return
+        self._harnesses_checked_at = time.time()
+        self._desk.refresh_harnesses()
 
     def _wake_due(self) -> None:
         """Wake the idle agents whose cookbook runs have come due, while this rook takes prompts."""
@@ -2601,7 +2430,7 @@ class RookLink:
         """Tell roost the code agent accounts on this machine, with the toolset's version and whether it
         updates itself, again if any of them changed since last told."""
         self._accounts_checked_at = time.time()
-        list_accounts = CodeAgentAccounts.discover(Path.home())
+        list_accounts = rook_client.CodeAgentAccounts.discover(Path.home())
         map_toolset = rook_client.RookUpdater.toolset_facts()
         if list_accounts == self._list_accounts and map_toolset == self._map_toolset:
             return
@@ -2620,7 +2449,7 @@ class RookLink:
 
     def _reported_accounts(self) -> list[dict[str, object]]:
         """The accounts told in the link's hello, remembered so a later change alone is told again."""
-        self._list_accounts = CodeAgentAccounts.discover(Path.home())
+        self._list_accounts = rook_client.CodeAgentAccounts.discover(Path.home())
         self._accounts_checked_at = time.time()
         return self._list_accounts
 
