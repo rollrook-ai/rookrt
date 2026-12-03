@@ -35,9 +35,16 @@ from typing import TextIO
 class RookClientError(Exception):
     """A failure talking to roost, or reading rook's own files."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, status: int | None = None) -> None:
+        """A failure.
+
+        Args:
+            message: what went wrong
+            status: the HTTP status roost answered with, when it answered with one
+        """
         super().__init__(message)
         self.message = message
+        self.status = status
 
 
 class RookPaths:
@@ -912,7 +919,7 @@ class Connection:
                 return response.headers.get(header)
         except urllib.error.HTTPError as err:
             detail = err.read().decode("utf-8", errors="replace")
-            raise RookClientError(f"roost answered {err.code}: {detail}") from err
+            raise RookClientError(f"roost answered {err.code}: {detail}", status=err.code) from err
         except (urllib.error.URLError, OSError) as err:
             raise RookClientError(f"cannot reach roost at {self.base_url}: {err}") from err
 
@@ -965,7 +972,7 @@ class Connection:
                 raw = response.read()
         except urllib.error.HTTPError as err:
             detail = err.read().decode("utf-8", errors="replace")
-            raise RookClientError(f"roost answered {err.code}: {detail}") from err
+            raise RookClientError(f"roost answered {err.code}: {detail}", status=err.code) from err
         except (urllib.error.URLError, OSError) as err:
             raise RookClientError(f"cannot reach roost at {self.base_url}: {err}") from err
         return raw
@@ -4280,11 +4287,15 @@ class ToolsetRelease:
 @dataclass(frozen=True)
 class UpdateCheck:
     """What a check for a newer rook found: the version installed here, the latest release when the site
-    was asked, and what to do about it, one of RookUpdater's `UPDATE_DECISION_*`."""
+    was asked, and what to do about it, one of RookUpdater's `UPDATE_DECISION_*`. When one release was
+    asked for, by `rook update --version` or by roost's toolchain pin, `target` names it and `release` is
+    None until it is fetched."""
 
     installed: str
     release: ToolsetRelease | None
     decision: str
+    target: str | None = None
+    is_pinned: bool = False
 
 
 class RookUpdater:
@@ -4292,11 +4303,20 @@ class RookUpdater:
     installed here with the latest release, and when that is newer downloads this platform's bundle,
     checks it against the release's sha256 and runs the setup inside it, with this machine's name and
     service as they are, so its roost connection and hooks carry on. One update runs at a time, under a
-    lock, and a release that was tried is not tried again on its own for a few hours."""
+    lock, and a release that was tried is not tried again on its own for a few hours.
+
+    One release may be asked for instead of the latest: `rook update --version`, or, for rook-link's own
+    updates, the version roost's toolchain pin names, which the organization's RollRook app keeps at the
+    toolchain it needs. Then rook goes to exactly that release, and never back to an older one."""
 
     UPDATE_SITE_ENV = "ROOK_SITE"
     UPDATE_SITE_DEFAULT = "https://rollrook.com"
     UPDATE_LATEST_PATH = "/api/v1/releases/latest"
+    UPDATE_VERSION_PATH = "/download/toolchain/{version}/{platform}"
+    UPDATE_CHECKSUM_SUFFIX = ".sha256"
+    UPDATE_PIN_PATH = "/v1/toolchain/pin"
+    UPDATE_PIN_ABSENT_STATUS = 404
+    UPDATE_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
     UPDATE_BUNDLE_KIND = "bundle"
     UPDATE_PLATFORMS = {
         ("Darwin", "arm64"): "macos-arm64",
@@ -4319,6 +4339,7 @@ class RookUpdater:
     UPDATE_DECISION_CHECKOUT = "checkout"
     UPDATE_DECISION_DISABLED = "disabled"
     UPDATE_DECISION_RETRY_LATER = "retry-later"
+    UPDATE_DECISION_OLDER = "older"
 
     def __init__(self, is_echoed: bool = False) -> None:
         """An updater.
@@ -4405,18 +4426,95 @@ class RookUpdater:
         raise RookClientError(f"rook {map_toolchain['version']} has no bundle for {target_platform}")
 
     @classmethod
-    def check(cls, is_automatic: bool) -> UpdateCheck:
-        """Compare the version installed here with the latest release.
+    def release_of(cls, version: str) -> ToolsetRelease:
+        """One release of the toolset for this platform, as the site keeps it by its version.
 
         Args:
-            is_automatic: whether rook-link asks on its own, which asks the site nothing when automatic
-                updates are off or this is a checkout's install
+            version: the release, such as `0.7.6`
+
+        Returns:
+            the release, its bundle's size unknown
+
+        Raises:
+            RookClientError: if the version is not one, the site cannot be reached, or it has no such
+                release for this platform
+        """
+        target_platform = cls.platform()
+        if target_platform is None:
+            raise RookClientError(f"rook is not built for {platform.system()} {platform.machine()}")
+        if RookVersion.parse(version) is None:
+            raise RookClientError(f"{version} is not a rook version, such as 0.7.6")
+        version = version.strip().removeprefix("v")
+        url = cls.site() + cls.UPDATE_VERSION_PATH.format(
+            version=urllib.parse.quote(version, safe=""),
+            platform=target_platform,
+        )
+        request = urllib.request.Request(url + cls.UPDATE_CHECKSUM_SUFFIX, headers={"User-Agent": cls.UPDATE_USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=cls.UPDATE_REQUEST_TIMEOUT_SECONDS) as response:
+                checksum_line = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as err:
+            if err.code == cls.UPDATE_PIN_ABSENT_STATUS:
+                raise RookClientError(f"{cls.site()} has no rook {version} for {target_platform}") from err
+            raise RookClientError(f"could not read rook {version}'s checksum from {url}: {err}") from err
+        except (urllib.error.URLError, OSError) as err:
+            raise RookClientError(f"could not read rook {version}'s checksum from {url}: {err}") from err
+        list_fields = checksum_line.split()
+        sha256 = list_fields[0].lower() if list_fields else ""
+        if not cls.UPDATE_SHA256_PATTERN.match(sha256):
+            raise RookClientError(f"{url}{cls.UPDATE_CHECKSUM_SUFFIX} holds no checksum")
+        return ToolsetRelease(
+            version=version,
+            platform=target_platform,
+            url=url,
+            sha256=sha256,
+            size=0,
+        )
+
+    @classmethod
+    def pinned_version(cls) -> str | None:
+        """The toolchain version roost pins for this machine's organization, read with its connection.
+
+        Returns:
+            the version, or None when this machine is not connected, nothing is pinned, or roost is from
+            before pins
+
+        Raises:
+            RookClientError: if roost cannot be reached, refuses, or pins something that is no version
+        """
+        connection = Connection.load()
+        if connection is None:
+            return None
+        try:
+            map_pin = connection.request("GET", cls.UPDATE_PIN_PATH, timeout_seconds=cls.UPDATE_REQUEST_TIMEOUT_SECONDS)
+        except RookClientError as err:
+            if err.status == cls.UPDATE_PIN_ABSENT_STATUS:
+                return None
+            raise RookClientError(f"could not read the toolchain pin: {err.message}", status=err.status) from err
+        except ValueError as err:
+            raise RookClientError(f"roost's toolchain pin is not JSON: {err}") from err
+        version = map_pin.get("version") if isinstance(map_pin, dict) else None
+        if version is None:
+            return None
+        if not isinstance(version, str) or RookVersion.parse(version) is None:
+            raise RookClientError(f"roost pins no rook version: {version!r}")
+        return version
+
+    @classmethod
+    def check(cls, is_automatic: bool, version: str | None = None) -> UpdateCheck:
+        """Compare the version installed here with the latest release, or with one release asked for.
+
+        Args:
+            is_automatic: whether rook-link asks on its own, which asks nothing when automatic updates are
+                off or this is a checkout's install, and otherwise asks roost for its toolchain pin first
+            version: the release to compare with instead of the latest; None for the latest, or for
+                rook-link the pin
 
         Returns:
             what was found
 
         Raises:
-            RookClientError: if the latest release cannot be read
+            RookClientError: if the latest release, or roost's pin, cannot be read
         """
         installed = cls.installed_version()
         installed_version = RookVersion.parse(installed)
@@ -4424,6 +4522,29 @@ class RookUpdater:
             return UpdateCheck(installed=installed, release=None, decision=cls.UPDATE_DECISION_DISABLED)
         if is_automatic and installed_version is None:
             return UpdateCheck(installed=installed, release=None, decision=cls.UPDATE_DECISION_CHECKOUT)
+        is_pinned = False
+        if is_automatic and version is None:
+            version = cls.pinned_version()
+            is_pinned = version is not None
+        if version is not None:
+            target_version = RookVersion.parse(version)
+            if target_version is None:
+                raise RookClientError(f"{version} is not a rook version, such as 0.7.6")
+            if installed_version is None:
+                decision = cls.UPDATE_DECISION_CHECKOUT
+            elif target_version.is_newer_than(installed_version):
+                decision = cls.UPDATE_DECISION_NEWER
+            elif installed_version.is_newer_than(target_version):
+                decision = cls.UPDATE_DECISION_OLDER
+            else:
+                decision = cls.UPDATE_DECISION_CURRENT
+            return UpdateCheck(
+                installed=installed,
+                release=None,
+                decision=decision,
+                target=version.strip().removeprefix("v"),
+                is_pinned=is_pinned,
+            )
         release = cls.latest()
         latest_version = RookVersion.parse(release.version)
         if installed_version is None or latest_version is None:
@@ -4439,36 +4560,53 @@ class RookUpdater:
         is_automatic: bool,
         is_forced: bool = False,
         list_setup_args: list[str] | None = None,
+        version: str | None = None,
     ) -> "subprocess.Popen[bytes] | None":
-        """Install the latest release when it is newer than what is installed here. rook-link's own
+        """Install the latest release when it is newer than what is installed here, or exactly one release
+        asked for, or pinned by roost for rook-link's own updates, when that is newer. rook-link's own
         updates run setup in a process of its own, detached from rook-link, which setup restarts; `rook
         update` runs it in the foreground.
 
         Args:
-            is_automatic: whether rook-link updates on its own: then setup is detached, and a release that
-                was tried in the last few hours, or a checkout's install, is left alone
-            is_forced: install the latest release even when it is not newer, or over a checkout's install
+            is_automatic: whether rook-link updates on its own: then setup is detached, a release that was
+                tried in the last few hours, or a checkout's install, is left alone, and roost's toolchain
+                pin, when it names one, is the release to go to
+            is_forced: install the release even when it is not newer, or over a checkout's install; never
+                one older than what is installed
             list_setup_args: setup's options; this machine's own when None
+            version: the release to install instead of the latest
 
         Returns:
             the detached setup, for rook-link to wait for; None when nothing was started or setup ran in
             the foreground
 
         Raises:
-            RookClientError: if the release cannot be read, downloaded or checked, or setup failed
+            RookClientError: if the release cannot be read, downloaded or checked, is older than what is
+                installed, or setup failed
         """
-        found = self.check(is_automatic)
-        release = found.release
+        found = self.check(is_automatic, version)
         installed = found.installed or "no version"
         if found.decision == self.UPDATE_DECISION_DISABLED:
             self.log("automatic updates are off (auto_update is false in rook's config.json)")
             return None
-        if release is None or (found.decision == self.UPDATE_DECISION_CHECKOUT and not is_forced):
+        if found.decision == self.UPDATE_DECISION_OLDER:
+            if found.is_pinned:
+                self.log(f"rook {installed} is newer than the {found.target} roost pins; leaving it")
+                return None
+            raise RookClientError(f"rook {installed} is installed, newer than {found.target}; rook does not go back to an older release")
+        is_checkout = found.decision == self.UPDATE_DECISION_CHECKOUT
+        if (is_checkout and not is_forced) or (found.release is None and found.target is None):
             self.log(f"rook here is a checkout's install ({installed}); not updating it")
             return None
         if found.decision == self.UPDATE_DECISION_CURRENT and not is_forced:
-            self.log(f"rook {installed} is up to date (latest {release.version})")
+            if found.is_pinned:
+                self.log(f"rook {installed} is the version roost pins")
+            elif found.target is not None:
+                self.log(f"rook {installed} is already installed")
+            elif found.release is not None:
+                self.log(f"rook {installed} is up to date (latest {found.release.version})")
             return None
+        release = found.release if found.release is not None else self.release_of(str(found.target))
         map_state = self._read_state()
         if (
             is_automatic
@@ -4703,14 +4841,18 @@ class RookUpdater:
 
 
 class UpdateCommands:
-    """`rook update`: install the latest rook now when it is newer, or with `--check` only say whether it
-    is."""
+    """`rook update`: install the latest rook now when it is newer, or exactly the release `--version`
+    names, and with `--check` only say whether it is needed."""
 
     @staticmethod
     def build_parser(parser: argparse.ArgumentParser) -> None:
         """Add the update options to a parser."""
         parser.add_argument("--check", action="store_true", help="only say what is installed and what is latest")
-        parser.add_argument("--force", action="store_true", help="install the latest release even when it is not newer")
+        parser.add_argument("--force", action="store_true", help="install the release even when it is not newer, never an older one")
+        parser.add_argument(
+            "--version",
+            help="install exactly this release, such as 0.7.6, instead of the latest; never one older than what is installed",
+        )
         parser.add_argument("--name", help="the name this machine's agents go by; the one set up before otherwise")
         parser.add_argument("--no-service", action="store_true", help="do not start rook-link as a user service")
         parser.add_argument("--apply", help=argparse.SUPPRESS)
@@ -4735,12 +4877,13 @@ class UpdateCommands:
                 lock_fd=int(args.lock_fd),
             )
         if args.check:
-            return cls._report()
+            return cls._report(args.version)
         try:
             RookUpdater(is_echoed=True).update(
                 is_automatic=False,
                 is_forced=args.force,
                 list_setup_args=list_setup_args,
+                version=args.version,
             )
         except RookClientError as err:
             sys.stderr.write(f"rook: {err.message}\n")
@@ -4756,13 +4899,27 @@ class UpdateCommands:
         return list_args
 
     @staticmethod
-    def _report() -> int:
+    def _report(version: str | None) -> int:
         try:
-            found = RookUpdater.check(is_automatic=False)
+            found = RookUpdater.check(is_automatic=False, version=version)
+            if found.target is not None and found.decision == RookUpdater.UPDATE_DECISION_NEWER:
+                RookUpdater.release_of(found.target)
         except RookClientError as err:
             sys.stderr.write(f"rook: {err.message}\n")
             return 1
         print(f"installed: {found.installed or 'no version recorded'}")
+        if found.target is not None:
+            print(f"asked:     {found.target} (from {RookUpdater.site()})")
+            print(f"automatic updates: {'on' if RookConfig.auto_updates() else 'off'}")
+            if found.decision == RookUpdater.UPDATE_DECISION_NEWER:
+                print(f"an update to {found.target} is needed; rook update --version {found.target} installs it")
+            elif found.decision == RookUpdater.UPDATE_DECISION_OLDER:
+                print(f"{found.target} is older than what is installed; rook does not go back to it")
+            elif found.decision == RookUpdater.UPDATE_DECISION_CHECKOUT:
+                print(f"rook here was installed from a checkout, which is not updated; rook update --version {found.target} --force installs the release over it")
+            else:
+                print(f"rook {found.target} is installed; no update is needed")
+            return 0
         if found.release is not None:
             print(f"latest:    {found.release.version} ({found.release.platform}, from {RookUpdater.site()})")
         print(f"automatic updates: {'on' if RookConfig.auto_updates() else 'off'}")
@@ -5396,7 +5553,7 @@ def main(list_argv: list[str] | None = None) -> int:
     InboxCommands.build_parser(commands.add_parser("inbox"))
     HostCommands.build_parser(commands.add_parser("host"))
     GdbCommands.build_parser(commands.add_parser("gdb", help="debug the program a session's cookbook runs"))
-    UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook when it is newer"))
+    UpdateCommands.build_parser(commands.add_parser("update", help="install the latest rook, or one release, when it is newer"))
     LoginCommands.build_parser(commands.add_parser("login", help="sign this machine in to roost"))
     doctor_parser = commands.add_parser("doctor", help="how ready this machine is to run rook's agents")
     doctor_parser.add_argument("--json", action="store_true")

@@ -18,9 +18,10 @@ curl -fsSL https://rollrook.com/install.sh | bash -s -- --name studio
 This installs the latest rook for macOS on Apple silicon or Linux (x86_64, aarch64): the `runa-rt` command and
 its host scripts, the Runa runtime, runa-gdb and runa-cc, and on a machine not yet connected offers to sign it
 in to roost with `runa-rt login` ([signing in](docs/link.md#signing-in)). From then on it keeps itself up to date: rook-link
-checks rollrook.com every hour and installs a newer release, keeping the machine's name and its roost
-connection ([updates](docs/link.md#updates); `"auto_update": false` in `~/.config/rook/config.json` turns
-this off). `runa-rt update` installs a newer one now, `runa-rt update --check` only says whether there is
+checks rollrook.com every hour and installs a newer release, or the one roost pins for its organization,
+keeping the machine's name and its roost connection ([updates](docs/link.md#updates);
+`"auto_update": false` in `~/.config/rook/config.json` turns this off). `runa-rt update` installs a newer one
+now, `runa-rt update --version 0.7.6` exactly that one, `runa-rt update --check` only says whether there is
 one, and `runa-rt version` says which one is here.
 
 From a checkout, `bash host/setup.sh` builds the binaries with cargo instead, and is not updated on its own (runa-gdb and runa-cc from their

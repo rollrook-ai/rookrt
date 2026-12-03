@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import tarfile
 import threading
 import unittest
@@ -34,13 +35,16 @@ sys.exit(int(os.environ.get("FAKE_SETUP_EXIT", "0")))
 
 
 class FakeSite(ThreadingHTTPServer):
-    """rollrook.com as the updater sees it: the latest release's JSON and the bundles it names, each request
-    it was asked kept."""
+    """rollrook.com as the updater sees it: the latest release's JSON, the bundles it names and each
+    release's by its version; and roost's toolchain pin, for a rook connected to it. Each request it was
+    asked is kept, with the token it carried."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), FakeSiteHandler)
         self.map_files: dict[str, bytes] = {}
+        self.map_statuses: dict[str, int] = {}
         self.list_requests: list[str] = []
+        self.map_authorizations: dict[str, str] = {}
 
     @property
     def url(self) -> str:
@@ -52,6 +56,12 @@ class FakeSiteHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self.server.list_requests.append(self.path)
+        self.server.map_authorizations[self.path] = self.headers.get("Authorization") or ""
+        status = self.server.map_statuses.get(self.path)
+        if status is not None:
+            self.send_response(status)
+            self.end_headers()
+            return
         body = self.server.map_files.get(self.path)
         if body is None:
             self.send_response(404)
@@ -144,6 +154,10 @@ class RookUpdaterTest(RookHomeTest):
                 tar.addfile(info, io.BytesIO(data))
         body = archive.getvalue()
         self.site.map_files[f"/download/{name}"] = body
+        checksum_line = f"{sha256 or hashlib.sha256(body).hexdigest()}  {name}\n".encode("utf-8")
+        for prefix in (f"/download/toolchain/{version}/{self.platform}", f"/download/toolchain/{self.platform}"):
+            self.site.map_files[prefix] = body
+            self.site.map_files[f"{prefix}.sha256"] = checksum_line
         self.site.map_files["/api/v1/releases/latest"] = json.dumps({
             "toolchain": {
                 "version": version,
@@ -282,6 +296,152 @@ class RookUpdaterTest(RookHomeTest):
             self.assertEqual(rook_client.main(["update", "--check"]), 0)
         self.assertIn("automatic updates: off", output.getvalue())
         self.assertIn("installed from a checkout", output.getvalue())
+
+    def connect_to_roost(self, map_pin: dict[str, object] | None) -> None:
+        connect_file = self.home / "config" / "rook" / "connect.json"
+        connect_file.write_text(json.dumps({"base_url": self.site.url, "token": "rrk_m_studio"}))
+        if map_pin is not None:
+            self.site.map_files["/v1/toolchain/pin"] = json.dumps(map_pin).encode("utf-8")
+
+    def run_update(self, list_argv: list[str]) -> tuple[int, str, str]:
+        output = io.StringIO()
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = rook_client.main(["update", *list_argv])
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_rook_update_version_installs_exactly_that_release_not_the_latest(self) -> None:
+        self.publish("0.4.0")
+        status, output, _ = self.run_update(["--version", "0.3.0"])
+        self.assertEqual(status, 0)
+        self.assertEqual(rook_client.RookUpdater.installed_version(), "0.3.0")
+        self.assertIn("installed rook 0.3.0", output)
+        self.assertNotIn("/api/v1/releases/latest", self.site.list_requests)
+        self.assertIn(f"/download/toolchain/0.3.0/{self.platform}", self.site.list_requests)
+
+    def test_rook_update_version_already_installed_is_a_quiet_success(self) -> None:
+        status, output, _ = self.run_update(["--version", self.INSTALLED])
+        self.assertEqual(status, 0)
+        self.assertIn(f"rook {self.INSTALLED} is already installed", output)
+        self.assertEqual(self.site.list_requests, [])
+        self.assertIsNone(self.setup_record())
+
+    def test_rook_update_version_never_goes_back_even_forced(self) -> None:
+        for list_argv in (["--version", "0.1.0"], ["--version", "0.1.0", "--force"]):
+            with self.subTest(argv=list_argv):
+                status, _, errors = self.run_update(list_argv)
+                self.assertEqual(status, 1)
+                self.assertIn("does not go back to an older release", errors)
+        self.assertEqual(self.site.list_requests, [])
+        self.assertEqual(rook_client.RookUpdater.installed_version(), self.INSTALLED)
+
+    def test_rook_update_version_the_site_does_not_have_fails(self) -> None:
+        status, _, errors = self.run_update(["--version", "0.9.9"])
+        self.assertEqual(status, 1)
+        self.assertIn(f"has no rook 0.9.9 for {self.platform}", errors)
+        status, _, errors = self.run_update(["--version", "latest"])
+        self.assertEqual(status, 1)
+        self.assertIn("is not a rook version", errors)
+        self.assertIsNone(self.setup_record())
+
+    def test_a_version_whose_checksum_does_not_match_is_refused(self) -> None:
+        self.publish("0.3.0", sha256="f" * 64)
+        status, _, errors = self.run_update(["--version", "0.3.0"])
+        self.assertEqual(status, 1)
+        self.assertIn("does not match its checksum", errors)
+        self.assertIsNone(self.setup_record())
+
+    def test_rook_update_check_version_says_whether_an_update_is_needed(self) -> None:
+        status, output, _ = self.run_update(["--check", "--version", "0.3.0"])
+        self.assertEqual(status, 0)
+        self.assertEqual(output.splitlines(), [
+            f"installed: {self.INSTALLED}",
+            f"asked:     0.3.0 (from {self.site.url})",
+            "automatic updates: on",
+            "an update to 0.3.0 is needed; rook update --version 0.3.0 installs it",
+        ])
+        self.assertIn(f"rook {self.INSTALLED} is installed; no update is needed", self.run_update(["--check", "--version", self.INSTALLED])[1])
+        self.assertIn("0.1.0 is older than what is installed", self.run_update(["--check", "--version", "0.1.0"])[1])
+        self.assertEqual(self.run_update(["--check", "--version", "0.9.9"])[0], 1)
+        self.assertEqual(self.bundle_requests(), [f"/download/toolchain/0.3.0/{self.platform}.sha256", f"/download/toolchain/0.9.9/{self.platform}.sha256"])
+        self.assertIsNone(self.setup_record())
+
+    def test_rook_link_updates_to_exactly_the_pin_never_past_it(self) -> None:
+        self.publish("0.4.0")
+        self.connect_to_roost({"version": "0.3.0"})
+        self.update_automatically()
+        self.assertEqual(rook_client.RookUpdater.installed_version(), "0.3.0")
+        self.assertEqual(self.site.map_authorizations["/v1/toolchain/pin"], "Bearer rrk_m_studio")
+        self.assertNotIn("/api/v1/releases/latest", self.site.list_requests)
+        self.update_automatically()
+        self.assertEqual(rook_client.RookUpdater.installed_version(), "0.3.0")
+        self.assertIn("rook 0.3.0 is the version roost pins", self.update_log())
+
+    def test_rook_link_leaves_a_rook_newer_than_the_pin_alone(self) -> None:
+        self.install_version("0.3.0")
+        self.connect_to_roost({"version": "0.2.0"})
+        self.update_automatically()
+        self.assertIsNone(self.setup_record())
+        self.assertEqual(self.bundle_requests(), [])
+        self.assertIn("rook 0.3.0 is newer than the 0.2.0 roost pins; leaving it", self.update_log())
+
+    def test_rook_link_without_a_pin_or_before_pins_updates_to_the_latest(self) -> None:
+        for map_pin in ({"version": None}, None):
+            with self.subTest(pin=map_pin):
+                self.install_version(self.INSTALLED)
+                (self.home / "state" / "rook" / "update.json").unlink(missing_ok=True)
+                self.site.map_files.pop("/v1/toolchain/pin", None)
+                self.connect_to_roost(map_pin)
+                self.update_automatically()
+                self.assertEqual(rook_client.RookUpdater.installed_version(), self.LATEST)
+                self.assertIn("/v1/toolchain/pin", self.site.list_requests)
+
+    def test_rook_link_does_not_update_while_the_pin_cannot_be_read(self) -> None:
+        self.connect_to_roost(None)
+        self.site.map_statuses["/v1/toolchain/pin"] = 500
+        with self.assertRaises(rook_client.RookClientError) as caught:
+            self.update_automatically()
+        self.assertIn("could not read the toolchain pin", caught.exception.message)
+        self.assertIsNone(self.setup_record())
+        self.assertEqual(self.bundle_requests(), [])
+
+    def test_the_installer_installs_exactly_the_version_asked_for(self) -> None:
+        self.publish("0.4.0")
+        installer = Path(__file__).resolve().parents[1] / "install.sh"
+        map_env = {**os.environ, "ROOK_SITE": self.site.url}
+        result = subprocess.run(
+            ["bash", str(installer), "--version", "0.3.0", "--name", "desk"],
+            env=map_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.setup_record()["args"], ["--name", "desk"])
+        self.assertEqual(rook_client.RookUpdater.installed_version(), "0.3.0")
+        result = subprocess.run(
+            ["bash", str(installer), "--name", "desk"],
+            env=map_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(rook_client.RookUpdater.installed_version(), "0.4.0")
+        for list_args in (["--version", "0.9.9"], ["--version", "latest"], ["--version"]):
+            with self.subTest(args=list_args):
+                result = subprocess.run(
+                    ["bash", str(installer), *list_args],
+                    env=map_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(rook_client.RookUpdater.installed_version(), "0.4.0")
 
     def test_the_toolset_tells_its_version_and_whether_it_updates_itself(self) -> None:
         self.assertEqual(rook_client.RookUpdater.toolset_facts(), {"version": self.INSTALLED, "auto_update": True})

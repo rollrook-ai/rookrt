@@ -2235,7 +2235,8 @@ class TimerWake:
 
 class AutoUpdate:
     """rook-link's automatic updates: beside the link's loop, checks for a newer rook as rook-link starts
-    and then about every hour, and installs it (`RookUpdater`). Once a newer rook is installed here, by
+    and then about every hour, and installs it (`RookUpdater`): the release roost's toolchain pin names
+    when there is one, never past it, and the latest otherwise. Once a newer rook is installed here, by
     this or by `rook update`, and no update is still under way, it asks rook-link to start again as the
     new one, which a service's setup has usually done already."""
 

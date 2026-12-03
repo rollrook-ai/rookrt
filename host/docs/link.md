@@ -115,6 +115,8 @@ A session's hook notes, as it starts, what it takes to start it again: its direc
 
 rook-link keeps rook current from rollrook.com, as a code agent keeps itself (`AutoUpdate`, `RookUpdater` in rook-client). As it starts, and then every hour and up to five minutes more, so that many machines do not ask at once, a thread beside the link's loop reads the latest release (`GET /api/v1/releases/latest`, its `toolchain`) and compares its version with the one setup recorded in `~/.local/lib/runa-rt/VERSION` by semantic versioning, pre-releases before their release. Only a strictly newer release is installed. An install from a checkout records its commit there (`commit 8f355c8`) and is never updated on its own; nor is one with no version recorded.
 
+Before that, a connected machine asks roost for its organization's toolchain pin (`GET /v1/toolchain/pin`, with the machine's own token), the version the organization's RollRook app needs. When roost names one, rook-link goes to exactly that release instead of the latest, and only while the one installed is older: a rook newer than the pin is left alone (RollRook updates itself to match it), and one at the pin stays. The release is read by its version (`/download/toolchain/<version>/<platform>`, and its `.sha256`). With no pin (`{"version": null}`), no connection, or a roost from before pins (`404`), rook-link updates to the latest as above; when roost cannot be reached or refuses, it does not update that hour, so it never goes past a pin it could not read.
+
 For a newer release it downloads this platform's bundle (`kind` `bundle`) into a temporary directory and checks its sha256 against the release's, refusing a bundle that does not match. It then runs the bundle's `setup.sh` in a process of its own: a new session, so neither launchd taking down rook-link's job nor anything else aimed at rook-link's process group stops it, with stdin from `/dev/null`, its output in `~/.local/state/rook/update.log`, and the options that set the machine up as it is: `--name` from `~/.config/rook/config.json`, and `--no-service` when setup last ran with it (`service: false`). The roost connection, `connect.json`, is not touched, and setup writes rook's hook files and rewrites its blocks of the dotfiles as it always does, so running it again changes nothing else. Setup restarts the service, whose systemd unit stops only rook-link itself (`KillMode=process`), so a tmux server rook-link started, and the update, carry on. Where no service manager restarts it, as with `--no-service` or the crontab keeper, rook-link starts itself again as the new rook once the update is done.
 
 One update runs at a time, under `~/.local/state/rook/update.lock`. A release that was tried, whether its download, its checksum or its setup failed, is not tried again on its own for four hours (`update.json`). Each check and its outcome go to `update.log`.
@@ -123,7 +125,11 @@ One update runs at a time, under `~/.local/state/rook/update.lock`. A release th
 rook update --check    # the version installed here, the latest, and whether updates are automatic
 rook update            # install the latest now when it is newer, in the foreground
 rook update --force    # install it even when it is not newer, or over a checkout's install
+rook update --version 0.7.6          # install exactly 0.7.6; nothing to do when it is installed, refused when older
+rook update --check --version 0.7.6  # whether an update to 0.7.6 is needed, and whether the site has it
 ```
+
+`--version` never goes back: asking for a release older than the one installed fails, even with `--force`. The installer takes it too, `curl -fsSL https://rollrook.com/install.sh | bash -s -- --version 0.7.6`, and checks the bundle against that release's own checksum.
 
 | Setting | |
 |---|---|
