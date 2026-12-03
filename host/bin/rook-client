@@ -3169,6 +3169,11 @@ class ProposeCommands:
         cookbook_parser.add_argument("text", nargs="*", help="what to tell the agent once it is loaded")
         interrupt_parser = commands.add_parser("interrupt", help="propose stopping what an agent is doing")
         interrupt_parser.add_argument("agent")
+        retire_parser = commands.add_parser(
+            "retire",
+            help="propose retiring an agent: ended if it still works, taken off the user's board and sidebar",
+        )
+        retire_parser.add_argument("agent")
         approve_parser = commands.add_parser("approve", help="propose answering an agent's approval prompt")
         approve_parser.add_argument("agent")
         approve_parser.add_argument("--choice", choices=ProposeCommands.PROPOSE_APPROVAL_CHOICES, required=True)
@@ -3359,7 +3364,7 @@ class ProposeCommands:
             agent = connection.request("GET", f"/v1/resources/agent/{urllib.parse.quote(args.agent, safe='')}")
             map_attributes = agent.get("attributes") or {}
             state = str(map_attributes.get("state") or "")
-            if state == "ended":
+            if state == "ended" and args.action != "retire":
                 raise RookClientError(f"agent {args.agent} has ended")
             if args.action == "approve" and state != cls.PROPOSE_APPROVAL_STATE:
                 raise RookClientError(f"agent {args.agent} is not waiting for an approval ({state})")

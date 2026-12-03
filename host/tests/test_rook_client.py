@@ -780,6 +780,18 @@ class AgentCommandsTest(QueueAndSendTest):
         self.assertTrue(proposal["id"].startswith("p-"))
         self.assertEqual(self.server.default_space().deliveries.list_recent(agent_id="busy", limit=10), [])
 
+    def test_retiring_is_proposed_for_a_live_or_ended_agent(self) -> None:
+        self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
+        self.start_agent("gone", "ended", "2026-11-16T11:00:00.000+00:00")
+        proposal = json.loads(self.run_client(["propose", "retire", "busy"]).splitlines()[0])["proposal"]
+        self.assertEqual((proposal["action"], proposal["agent"], proposal["agent_title"]), ("retire", "busy", "Payments"))
+        ended = json.loads(self.run_client(["propose", "retire", "gone"]).splitlines()[0])["proposal"]
+        self.assertEqual(ended["agent"], "gone")
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            self.assertEqual(rook_client.main(["propose", "interrupt", "gone"]), 1)
+        self.assertIn("has ended", stderr.getvalue())
+
     def test_an_approval_is_proposed_only_while_the_agent_waits_on_one(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00")
         stderr = io.StringIO()
