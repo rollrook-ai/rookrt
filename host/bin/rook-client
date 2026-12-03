@@ -18,12 +18,14 @@ import socket
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import types
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -61,6 +63,11 @@ class RookPaths:
     def state_dir(cls) -> Path:
         """The directory of rook's state: the event queue, the lock and the log."""
         return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / cls.PATHS_APP_NAME
+
+    @classmethod
+    def data_dir(cls) -> Path:
+        """The directory of what rook installs for itself, beside the venv and the skills setup keeps there."""
+        return Path.home() / ".local" / "share" / cls.PATHS_APP_NAME
 
     @classmethod
     def connect_file(cls) -> Path:
@@ -824,6 +831,330 @@ class CodeAgentAccounts:
         except (OSError, subprocess.SubprocessError):
             return True
         return completed.returncode == 0
+
+
+class GitHubCli:
+    """The GitHub accounts signed in on this machine with the GitHub command line (`gh`), as roost shows them
+    beside the code agent accounts: one a login gh knows for github.com, the active one in front, which git
+    uses through gh. Where gh is missing, the sign-in installs a pinned release of it for this user alone,
+    verified against the release's checksums, under rook's own data folder and linked into `~/.local/bin`.
+    gh keeps its configuration where it always does, or where `GH_CONFIG_DIR` names."""
+
+    GITHUB_HARNESS = "github"
+    GITHUB_HOST = "github.com"
+    GITHUB_COMMAND = "gh"
+    """The release of gh installed where none is."""
+    GITHUB_VERSION = "2.106.0"
+    GITHUB_RELEASES_URL = "https://github.com/cli/cli/releases/download"
+    GITHUB_USER_AGENT = "rook"
+    """The archive of each platform's release, by `platform.system()` and a normalised `platform.machine()`."""
+    GITHUB_ASSETS = {
+        ("Linux", "amd64"): "gh_{version}_linux_amd64.tar.gz",
+        ("Linux", "arm64"): "gh_{version}_linux_arm64.tar.gz",
+        ("Darwin", "amd64"): "gh_{version}_macOS_amd64.zip",
+        ("Darwin", "arm64"): "gh_{version}_macOS_arm64.zip",
+    }
+    GITHUB_MACHINES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+    GITHUB_CHECKSUMS = "gh_{version}_checksums.txt"
+    GITHUB_ARCHIVE_SUFFIX_TAR = ".tar.gz"
+    GITHUB_ARCHIVE_SUFFIX_ZIP = ".zip"
+    GITHUB_INSTALL_DIR = "gh"
+    GITHUB_DOWNLOAD_TIMEOUT_SECONDS = 60
+    GITHUB_DOWNLOAD_CHUNK_BYTES = 1 << 20
+    GITHUB_STATUS_TIMEOUT_SECONDS = 10
+    GITHUB_COMMAND_TIMEOUT_SECONDS = 60
+    GITHUB_EXECUTABLE_MODE = 0o755
+    """What gh is told in every command rook runs: no notice of a newer gh."""
+    GITHUB_QUIET_ENV = {"GH_NO_UPDATE_NOTIFIER": "1"}
+    GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+    """An account in `gh auth status`'s text: `✓ Logged in to github.com account X (keyring)`, `as X` before gh
+    took several accounts, and `X Failed to log in to github.com account X` for one whose token no longer works."""
+    GITHUB_STATUS_ACCOUNT = re.compile(r"(?:Logged in|log in) to github\.com (?:account|as) ([A-Za-z0-9-]+)")
+    GITHUB_STATUS_ACTIVE = re.compile(r"-\s*Active account:\s*(true|false)")
+    GITHUB_LOGIN_ARGS = ["auth", "login", "--hostname", GITHUB_HOST, "--web", "--git-protocol", "https", "--skip-ssh-key"]
+
+    @classmethod
+    def find(cls) -> str | None:
+        """Where gh is: on PATH, else in `~/.local/bin`, where rook installs it.
+
+        Returns:
+            the path of gh, or None if it is not installed
+        """
+        found = shutil.which(cls.GITHUB_COMMAND)
+        if found is not None:
+            return found
+        linked = cls.link_path()
+        return str(linked) if linked.exists() else None
+
+    @classmethod
+    def link_path(cls) -> Path:
+        """Where rook links the gh it installs."""
+        return Path.home() / ".local" / "bin" / cls.GITHUB_COMMAND
+
+    @classmethod
+    def accounts(cls) -> list[dict[str, object]]:
+        """The GitHub accounts gh knows for github.com, as the code agent accounts are told to roost.
+
+        Returns:
+            each login as its `account` and `email`, `installed` and `logged_in`, whether it is the active one
+            (`default`), never `primary`; nothing where gh is missing, knows no account, or does not answer
+        """
+        binary = cls.find()
+        if binary is None:
+            return []
+        deadline = time.monotonic() + cls.GITHUB_STATUS_TIMEOUT_SECONDS
+        list_status = [binary, "auth", "status", "--hostname", cls.GITHUB_HOST]
+        try:
+            completed = cls._run(list_status + ["--json", "hosts"], cls.GITHUB_STATUS_TIMEOUT_SECONDS)
+            list_accounts = cls.parse_status_json(completed.stdout) if completed.returncode == 0 else None
+            if list_accounts is None:
+                completed = cls._run(list_status, max(0.1, deadline - time.monotonic()))
+                list_accounts = cls.parse_status_text(completed.stdout + "\n" + completed.stderr)
+        except RookClientError:
+            return []
+        return list_accounts
+
+    @classmethod
+    def account(cls, login: str, is_active: bool) -> dict[str, object]:
+        """A GitHub account as roost is told it, in the code agent accounts' fields.
+
+        Args:
+            login: the account's login, its `account` and `email` alike
+            is_active: whether it is gh's active account, told as `default`
+
+        Returns:
+            the account
+        """
+        return {
+            "harness": cls.GITHUB_HARNESS,
+            "account": login,
+            "email": login,
+            "installed": True,
+            "logged_in": True,
+            "default": is_active,
+            "primary": False,
+        }
+
+    @classmethod
+    def parse_status_json(cls, text: str) -> list[dict[str, object]] | None:
+        """The accounts in `gh auth status --json hosts`.
+
+        Args:
+            text: what gh printed
+
+        Returns:
+            each account, or None if the text is not that JSON
+        """
+        try:
+            map_status = json.loads(text)
+        except ValueError:
+            return None
+        map_hosts = map_status.get("hosts") if isinstance(map_status, dict) else None
+        if not isinstance(map_hosts, dict):
+            return None
+        list_entries = map_hosts.get(cls.GITHUB_HOST)
+        list_accounts: list[dict[str, object]] = []
+        for map_entry in list_entries if isinstance(list_entries, list) else []:
+            login = map_entry.get("login") if isinstance(map_entry, dict) else None
+            if isinstance(login, str) and cls.GITHUB_LOGIN.fullmatch(login):
+                list_accounts.append(cls.account(login, map_entry.get("active") is True))
+        return list_accounts
+
+    @classmethod
+    def parse_status_text(cls, text: str) -> list[dict[str, object]]:
+        """The accounts in `gh auth status`'s text, from a gh without `--json`: the one account of a gh from
+        before several is the active one.
+
+        Args:
+            text: what gh printed, both streams
+
+        Returns:
+            each account
+        """
+        list_logins: list[str] = []
+        set_active: set[int] = set()
+        is_active_told = False
+        for line in text.splitlines():
+            account = cls.GITHUB_STATUS_ACCOUNT.search(line)
+            if account is not None:
+                list_logins.append(account.group(1))
+                continue
+            active = cls.GITHUB_STATUS_ACTIVE.search(line)
+            if active is not None and list_logins:
+                is_active_told = True
+                if active.group(1) == "true":
+                    set_active.add(len(list_logins) - 1)
+        if not is_active_told and len(list_logins) == 1:
+            set_active.add(0)
+        return [cls.account(login, index in set_active) for index, login in enumerate(list_logins)]
+
+    @classmethod
+    def sign_out(cls, login: str) -> None:
+        """Sign a GitHub account out of gh.
+
+        Args:
+            login: the account's login
+
+        Raises:
+            RookClientError: if gh is missing, the login is not one, or gh could not sign it out
+        """
+        cls._command(["auth", "logout", "--hostname", cls.GITHUB_HOST, "--user", cls._checked(login)])
+
+    @classmethod
+    def make_default(cls, login: str) -> None:
+        """Put a GitHub account in front: the one gh, and git through it, use.
+
+        Args:
+            login: the account's login
+
+        Raises:
+            RookClientError: if gh is missing, the login is not one, or gh could not switch to it
+        """
+        cls._command(["auth", "switch", "--hostname", cls.GITHUB_HOST, "--user", cls._checked(login)])
+        cls.setup_git()
+
+    @classmethod
+    def setup_git(cls) -> None:
+        """Have git sign in to github.com as gh's active account.
+
+        Raises:
+            RookClientError: if gh is missing or could not set git up
+        """
+        cls._command(["auth", "setup-git", "--hostname", cls.GITHUB_HOST])
+
+    @classmethod
+    def install(cls) -> str:
+        """Install the pinned gh release for this user: download it and its checksums from GitHub, check its
+        sha256, unpack gh under rook's data folder and link it into `~/.local/bin`.
+
+        Returns:
+            the path of the linked gh
+
+        Raises:
+            RookClientError: if there is no release for this platform, the download fails or does not match
+                its checksum, or something other than rook's gh is already in its place
+        """
+        machine = cls.GITHUB_MACHINES.get(platform.machine().lower(), "")
+        asset_pattern = cls.GITHUB_ASSETS.get((platform.system(), machine))
+        if asset_pattern is None:
+            raise RookClientError(f"the GitHub command line has no release for {platform.system()} {platform.machine()}")
+        asset = asset_pattern.format(version=cls.GITHUB_VERSION)
+        link = cls.link_path()
+        install_root = RookPaths.data_dir() / cls.GITHUB_INSTALL_DIR
+        if link.is_symlink() or link.exists():
+            if not cls._is_own(link, install_root):
+                raise RookClientError(f"{link} is not rook's GitHub command line; leaving it alone")
+        base_url = f"{cls.GITHUB_RELEASES_URL}/v{cls.GITHUB_VERSION}"
+        expected = cls._checksum_of(base_url, asset)
+        target = install_root / cls.GITHUB_VERSION / "bin" / cls.GITHUB_COMMAND
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(install_root)) as staging_dir:
+            archive = Path(staging_dir) / asset
+            cls._download(f"{base_url}/{asset}", archive)
+            digest = hashlib.sha256()
+            with archive.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(cls.GITHUB_DOWNLOAD_CHUNK_BYTES), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected:
+                raise RookClientError(f"{asset} does not match its checksum; not installing it")
+            top = asset.removesuffix(cls.GITHUB_ARCHIVE_SUFFIX_ZIP).removesuffix(cls.GITHUB_ARCHIVE_SUFFIX_TAR)
+            member = f"{top}/bin/{cls.GITHUB_COMMAND}"
+            staged = Path(staging_dir) / cls.GITHUB_COMMAND
+            staged.write_bytes(cls._member_of(archive, member))
+            staged.chmod(cls.GITHUB_EXECUTABLE_MODE)
+            os.replace(staged, target)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        staged_link = link.with_name(f".{link.name}.rook-{os.getpid()}")
+        if staged_link.is_symlink() or staged_link.exists():
+            staged_link.unlink()
+        staged_link.symlink_to(target)
+        os.replace(staged_link, link)
+        return str(link)
+
+    @classmethod
+    def _is_own(cls, link: Path, install_root: Path) -> bool:
+        """Whether a file in gh's place is rook's link into its own installs."""
+        if not link.is_symlink():
+            return False
+        target = link.parent / os.readlink(link)
+        return install_root in target.parents
+
+    @classmethod
+    def _checksum_of(cls, base_url: str, asset: str) -> str:
+        """The sha256 a release's checksums file gives an archive."""
+        checksums = cls.GITHUB_CHECKSUMS.format(version=cls.GITHUB_VERSION)
+        url = f"{base_url}/{checksums}"
+        request = urllib.request.Request(url, headers={"User-Agent": cls.GITHUB_USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=cls.GITHUB_DOWNLOAD_TIMEOUT_SECONDS) as response:
+                text = response.read().decode("utf-8", errors="replace")
+        except (urllib.error.URLError, OSError) as err:
+            raise RookClientError(f"could not download {checksums}: {err}") from err
+        for line in text.splitlines():
+            list_fields = line.split()
+            if len(list_fields) == 2 and list_fields[1] == asset and re.fullmatch(r"[0-9a-f]{64}", list_fields[0]):
+                return list_fields[0]
+        raise RookClientError(f"{checksums} gives no checksum for {asset}")
+
+    @classmethod
+    def _download(cls, url: str, path: Path) -> None:
+        """Save what a URL holds to a file."""
+        request = urllib.request.Request(url, headers={"User-Agent": cls.GITHUB_USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=cls.GITHUB_DOWNLOAD_TIMEOUT_SECONDS) as response, path.open("wb") as handle:
+                shutil.copyfileobj(response, handle, cls.GITHUB_DOWNLOAD_CHUNK_BYTES)
+        except (urllib.error.URLError, OSError) as err:
+            raise RookClientError(f"could not download {url}: {err}") from err
+
+    @classmethod
+    def _member_of(cls, archive: Path, member: str) -> bytes:
+        """One file of a release archive, read without unpacking the rest."""
+        try:
+            if archive.name.endswith(cls.GITHUB_ARCHIVE_SUFFIX_ZIP):
+                with zipfile.ZipFile(archive) as zipped:
+                    return zipped.read(member)
+            with tarfile.open(archive, "r:gz") as tarred:
+                handle = tarred.extractfile(member)
+                if handle is None:
+                    raise RookClientError(f"{archive.name} holds no file {member}")
+                with handle:
+                    return handle.read()
+        except (KeyError, OSError, tarfile.TarError, zipfile.BadZipFile) as err:
+            raise RookClientError(f"{archive.name} holds no usable {member}: {err}") from err
+
+    @classmethod
+    def _checked(cls, login: str) -> str:
+        """A login as gh takes it, refusing anything that is not one."""
+        if not cls.GITHUB_LOGIN.fullmatch(login):
+            raise RookClientError(f"not a GitHub account: {login!r}")
+        return login
+
+    @classmethod
+    def _command(cls, list_args: list[str]) -> None:
+        """Run a gh command that changes its accounts, failing with the last line it printed."""
+        binary = cls.find()
+        if binary is None:
+            raise RookClientError("the GitHub command line is not installed on this machine")
+        completed = cls._run([binary, *list_args], cls.GITHUB_COMMAND_TIMEOUT_SECONDS)
+        if completed.returncode != 0:
+            list_lines = (completed.stderr or completed.stdout).strip().splitlines()
+            raise RookClientError(list_lines[-1] if list_lines else f"gh {' '.join(list_args[:2])} failed")
+
+    @classmethod
+    def _run(cls, list_argv: list[str], timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+        """Run gh without a terminal, its own environment kept, within a time limit."""
+        try:
+            return subprocess.run(
+                list_argv,
+                env=dict(os.environ, **cls.GITHUB_QUIET_ENV),
+                cwd=str(Path.home()),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RookClientError(f"cannot run gh: {err}") from err
 
 
 class Connection:

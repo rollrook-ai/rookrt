@@ -780,8 +780,17 @@ class RookSignIn:
     SIGNIN_DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
     SIGNIN_CODE_PROMPTS = ("paste code", "paste the code", "enter the code", "authentication code")
     SIGNIN_COMMANDS = {"claude": ["auth", "login"], "codex": ["login", "--device-auth"]}
+    SIGNIN_REASON = "signing in"
 
     def __init__(self, harness: str, account: str) -> None:
+        self._output = ""
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._master_fd = -1
+        self._start(harness, account)
+
+    def _start(self, harness: str, account: str) -> None:
+        """Start the harness's own sign-in as the account."""
         if harness == rook_client.CodeAgentAccounts.ACCOUNTS_AGY:
             raise RookLinkError(rook_client.CodeAgentAccounts.ACCOUNTS_AGY_SIGNIN)
         binary = shutil.which(harness) or str(Path.home() / ".local" / "bin" / harness)
@@ -790,14 +799,19 @@ class RookSignIn:
         map_folder = rook_client.CodeAgentAccounts.folder_env(harness, account)
         for folder in map_folder.values():
             os.makedirs(folder, mode=0o700, exist_ok=True)
-        map_env = dict(os.environ, TERM="xterm-256color", **map_folder)
-        self._output = ""
-        self._lock = threading.Lock()
+        self._launch([binary, *self.SIGNIN_COMMANDS[harness]], dict(os.environ, TERM="xterm-256color", **map_folder))
+
+    def _launch(self, list_argv: list[str], map_env: dict[str, str]) -> None:
+        """Run a sign-in command in a terminal of its own, keeping what it prints.
+
+        Raises:
+            RookLinkError: if the command cannot start
+        """
         master_fd, slave_fd = os.openpty()
         self._master_fd = master_fd
         try:
             self._process = subprocess.Popen(
-                [binary, *self.SIGNIN_COMMANDS[harness]],
+                list_argv,
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
@@ -808,7 +822,7 @@ class RookSignIn:
             )
         except OSError as err:
             os.close(master_fd)
-            raise RookLinkError(f"cannot start {harness}: {err.strerror or err}") from err
+            raise RookLinkError(f"cannot start {Path(list_argv[0]).name}: {err.strerror or err}") from err
         finally:
             os.close(slave_fd)
         threading.Thread(target=self._read, daemon=True).start()
@@ -816,7 +830,12 @@ class RookSignIn:
     @property
     def exit_code(self) -> int | None:
         """How the sign-in exited, or None while it runs."""
-        return self._process.poll()
+        return self._process.poll() if self._process is not None else None
+
+    @property
+    def reason(self) -> str:
+        """What the sign-in is doing, in a few words."""
+        return self.SIGNIN_REASON
 
     def progress(self) -> dict[str, object]:
         """How the sign-in stands: the page's `url`, the `device_code` to enter there, and whether it
@@ -843,16 +862,23 @@ class RookSignIn:
 
     def submit(self, code: str) -> None:
         """Paste the code the sign-in page gave."""
-        if self.exit_code is None:
-            os.write(self._master_fd, (code.strip() + "\r").encode("utf-8"))
+        self._type(code.strip() + "\r")
 
     def cancel(self) -> None:
         """Stop the sign-in, if it still runs."""
-        if self.exit_code is None:
+        if self._process is not None and self._process.poll() is None:
             try:
                 os.killpg(self._process.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
                 return
+
+    def _type(self, text: str) -> None:
+        if self._process is None or self._process.poll() is not None:
+            return
+        try:
+            os.write(self._master_fd, text.encode("utf-8"))
+        except OSError:
+            return
 
     @classmethod
     def plain(cls, raw: str) -> str:
@@ -872,6 +898,116 @@ class RookSignIn:
                     self._output = (self._output + chunk.decode("utf-8", errors="replace"))[-self.SIGNIN_OUTPUT_MAX_CHARS:]
         finally:
             os.close(self._master_fd)
+
+
+class GitHubSignIn(RookSignIn):
+    """A GitHub account signing in to the GitHub command line on this machine, with the device flow, beside
+    the link's loop: gh installed first where it is missing, then `gh auth login` in a terminal of its own,
+    nothing opening a browser, Enter pressed at each question gh asks so it goes on with its default, the
+    page and the one-time code reported as a code agent's are, and git set up to use the new account, which
+    gh puts in front."""
+
+    GITHUB_INSTALLING_REASON = "installing the GitHub command line"
+    """What runs in place of a browser: nothing, so gh only prints the page."""
+    GITHUB_NO_BROWSER = "true"
+    """gh's questions, each answered with Enter: whether git signs in through gh, and opening the page."""
+    GITHUB_PROMPTS = re.compile(r"Authenticate Git with your GitHub credentials\? \(Y/n\)|Press Enter to open")
+    GITHUB_POLL_SECONDS = 0.1
+    """How long gh's output stays still after a question before Enter is pressed, so gh is reading by then."""
+    GITHUB_SETTLE_SECONDS = 0.5
+    """gh's prompts ask the terminal where its cursor is before they read a key; the terminal's answer."""
+    GITHUB_CURSOR_QUERY = "\x1b[6n"
+    GITHUB_CURSOR_REPORT = "\x1b[24;80R"
+    GITHUB_STOPPED = "stopped the sign-in"
+    GITHUB_FAILED_EXIT_CODE = 1
+
+    def _start(self, harness: str, account: str) -> None:
+        """Start installing gh if need be and signing in, in a thread of their own."""
+        is_installed = rook_client.GitHubCli.find() is not None
+        self._reason = self.SIGNIN_REASON if is_installed else self.GITHUB_INSTALLING_REASON
+        self._failure = ""
+        self._exit_code: int | None = None
+        self._is_cancelled = False
+        self._answered = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def exit_code(self) -> int | None:
+        """How the sign-in ended, or None while gh installs, signs in, or sets git up."""
+        return self._exit_code
+
+    @property
+    def reason(self) -> str:
+        """Installing gh, or signing in."""
+        return self._reason
+
+    def progress(self) -> dict[str, object]:
+        """The device page and code gh prints; it never waits for a code pasted back."""
+        return {**super().progress(), "wants_code": False}
+
+    def last_line(self) -> str:
+        """Why the sign-in failed: the step that failed, else the last line gh printed."""
+        return self._failure or super().last_line()
+
+    def cancel(self) -> None:
+        """Stop the sign-in, before gh starts or while it runs."""
+        self._is_cancelled = True
+        super().cancel()
+
+    def _run(self) -> None:
+        try:
+            binary = rook_client.GitHubCli.find() or rook_client.GitHubCli.install()
+            if self._is_cancelled:
+                self._end(self.GITHUB_FAILED_EXIT_CODE, self.GITHUB_STOPPED)
+                return
+            self._reason = self.SIGNIN_REASON
+            self._launch(
+                [binary, *rook_client.GitHubCli.GITHUB_LOGIN_ARGS],
+                dict(
+                    os.environ,
+                    TERM="xterm-256color",
+                    BROWSER=self.GITHUB_NO_BROWSER,
+                    GH_BROWSER=self.GITHUB_NO_BROWSER,
+                    **rook_client.GitHubCli.GITHUB_QUIET_ENV,
+                ),
+            )
+            exit_code = self._wait()
+            if exit_code != 0:
+                self._end(exit_code, "")
+                return
+            rook_client.GitHubCli.setup_git()
+        except rook_client.RookClientError as err:
+            self._end(self.GITHUB_FAILED_EXIT_CODE, err.message)
+            return
+        self._end(0, "")
+
+    def _wait(self) -> int:
+        """Answer gh's questions, and its terminal's, until it exits, and how it exited."""
+        seen = ""
+        changed_at = time.monotonic()
+        reported = 0
+        while True:
+            exit_code = self._process.poll() if self._process is not None else self.GITHUB_FAILED_EXIT_CODE
+            if exit_code is not None:
+                return exit_code
+            with self._lock:
+                output = self._output
+            if output != seen:
+                seen = output
+                changed_at = time.monotonic()
+            queried = output.count(self.GITHUB_CURSOR_QUERY)
+            if queried > reported:
+                self._type(self.GITHUB_CURSOR_REPORT * (queried - reported))
+                reported = queried
+            asked = len(self.GITHUB_PROMPTS.findall(self.plain(output)))
+            if asked > self._answered and time.monotonic() - changed_at >= self.GITHUB_SETTLE_SECONDS:
+                self._answered = asked
+                self._type("\r")
+            time.sleep(self.GITHUB_POLL_SECONDS)
+
+    def _end(self, exit_code: int, failure: str) -> None:
+        self._failure = failure
+        self._exit_code = exit_code
 
 
 class AgentAsking:
@@ -1791,7 +1927,11 @@ class DeliveryDesk:
             harness = str(map_options.get("harness") or "")
             account = str(map_options.get("account") or "")
             try:
-                if kind == "signout":
+                if harness == rook_client.GitHubCli.GITHUB_HARNESS and kind == "signout":
+                    rook_client.GitHubCli.sign_out(account)
+                elif harness == rook_client.GitHubCli.GITHUB_HARNESS:
+                    rook_client.GitHubCli.make_default(account)
+                elif kind == "signout":
                     rook_client.CodeAgentAccounts.sign_out(harness, account)
                 else:
                     rook_client.CodeAgentAccounts.make_default(harness, account)
@@ -1818,8 +1958,13 @@ class DeliveryDesk:
             if map_record.get("is_started"):
                 self._finish(map_record, "failed", "rook-link restarted while it signed in")
                 return
+            harness = str(map_options.get("harness") or "")
+            account = str(map_options.get("account") or "")
             try:
-                signin = RookSignIn(str(map_options.get("harness") or ""), str(map_options.get("account") or ""))
+                if harness == rook_client.GitHubCli.GITHUB_HARNESS:
+                    signin = GitHubSignIn(harness, account)
+                else:
+                    signin = RookSignIn(harness, account)
             except rook_client.RookClientError as err:
                 self._finish(map_record, "failed", err.message)
                 return
@@ -1828,9 +1973,9 @@ class DeliveryDesk:
         exit_code = signin.exit_code
         if exit_code is None:
             progress = signin.progress()
-            if progress != map_record.get("progress"):
+            if progress != map_record.get("progress") or signin.reason != map_record.get("reason"):
                 map_record["progress"] = progress
-                map_record["reason"] = "signing in"
+                map_record["reason"] = signin.reason
                 map_record["is_reported"] = False
                 self._save(map_record)
             return
@@ -2459,10 +2604,10 @@ class RookLink:
             rook_client.EventQueue.log(line)
 
     def report_accounts_if_changed(self) -> None:
-        """Tell roost the code agent accounts on this machine, with the toolset's version and whether it
+        """Tell roost the code agent and GitHub accounts on this machine, with the toolset's version and whether it
         updates itself, again if any of them changed since last told."""
         self._accounts_checked_at = time.time()
-        list_accounts = rook_client.CodeAgentAccounts.discover(Path.home())
+        list_accounts = self.discover_accounts()
         map_toolset = rook_client.RookUpdater.toolset_facts()
         if list_accounts == self._list_accounts and map_toolset == self._map_toolset:
             return
@@ -2481,9 +2626,15 @@ class RookLink:
 
     def _reported_accounts(self) -> list[dict[str, object]]:
         """The accounts told in the link's hello, remembered so a later change alone is told again."""
-        self._list_accounts = rook_client.CodeAgentAccounts.discover(Path.home())
+        self._list_accounts = self.discover_accounts()
         self._accounts_checked_at = time.time()
         return self._list_accounts
+
+    @staticmethod
+    def discover_accounts() -> list[dict[str, object]]:
+        """The accounts roost is told: the code agent accounts on this machine, then the GitHub accounts gh
+        knows for github.com, as `github`."""
+        return rook_client.CodeAgentAccounts.discover(Path.home()) + rook_client.GitHubCli.accounts()
 
     def _send_events(self, websocket: ClientConnection, list_batch: list[object]) -> None:
         self._ref_count += 1

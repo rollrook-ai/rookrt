@@ -1,5 +1,6 @@
 from __future__ import annotations
 import base64
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -9,10 +10,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 from host.tests.test_rook_client import HAS_ROOST, HOST_ROOT, SESSION, FakeRunaRtTest, QueueAndSendTest, RookHomeTest, rook_client
@@ -1694,3 +1697,285 @@ class AutoUpdateTest(RookHomeTest):
         with mock.patch.object(rook_link.rook_client.RookUpdater, "update", side_effect=rook_link.rook_client.RookClientError("site down")):
             updates.check_now()
         self.assertIn("update check failed: site down", (self.home / "state" / "rook" / "update.log").read_text())
+
+
+GH_STATUS_JSON = json.dumps({"hosts": {"github.com": [
+    {"state": "success", "active": True, "host": "github.com", "login": "octocat", "tokenSource": "keyring"},
+    {"state": "error", "active": False, "host": "github.com", "login": "hubot", "tokenSource": "keyring"},
+]}})
+
+GH_STATUS_TEXT = """github.com
+  ✓ Logged in to github.com account octocat (keyring)
+  - Active account: false
+  - Git operations protocol: https
+  - Token: gho_************************************
+
+  ✓ Logged in to github.com account hubot (keyring)
+  - Active account: true
+  - Git operations protocol: https
+"""
+
+FAKE_GH = """#!/bin/sh
+echo "$*" >> "$HOME/gh-calls"
+case "$*" in
+"auth status --hostname github.com --json hosts")
+  if [ -n "$GH_FAKE_NO_JSON" ]; then echo "unknown flag: --json" >&2; exit 1; fi
+  cat "$HOME/gh-status.json"; exit 0;;
+"auth status --hostname github.com")
+  cat "$HOME/gh-status.txt"; exit 0;;
+"auth logout --hostname github.com --user octocat"|"auth switch --hostname github.com --user octocat"|"auth setup-git --hostname github.com")
+  exit 0;;
+"auth login --hostname github.com --web --git-protocol https --skip-ssh-key")
+  [ "$BROWSER" = true ] && [ "$GH_BROWSER" = true ] || { echo "a browser would open"; exit 3; }
+  printf '? Authenticate Git with your GitHub credentials? (Y/n) \033[6n'
+  read answer
+  case "$answer" in *"[24;80R"*) ;; *) echo "the terminal never said where its cursor is"; exit 4;; esac
+  printf '\\n! First copy your one-time code: ABCD-1234\\n'
+  printf 'Press Enter to open https://github.com/login/device in your browser... '
+  read enter
+  echo "pressed" > "$HOME/gh-pressed"
+  while [ ! -e "$HOME/gh-approved" ]; do sleep 0.05; done
+  if [ "$(cat "$HOME/gh-approved")" = "deny" ]; then echo "error: access denied"; exit 1; fi
+  printf '\\342\\234\\223 Authentication complete.\\n\\342\\234\\223 Logged in as octocat\\n'
+  exit 0;;
+esac
+echo "no account matched: $*" >&2
+exit 1
+"""
+
+
+class GitHubTest(AgentInPaneTest):
+    """A fake gh on PATH that records what it is asked and answers from canned files."""
+
+    TEST_TIMEOUT_SECONDS = 10
+
+    def setUp(self) -> None:
+        super().setUp()
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(FAKE_GH)
+        gh.chmod(0o755)
+        (self.home / "gh-status.json").write_text(GH_STATUS_JSON)
+        (self.home / "gh-status.txt").write_text(GH_STATUS_TEXT)
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:/usr/bin:/bin"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def calls(self) -> list[str]:
+        path = self.home / "gh-calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def process_until(self, delivery_id: str, is_done: object) -> dict[str, object]:
+        deadline = time.time() + self.TEST_TIMEOUT_SECONDS
+        while time.time() < deadline:
+            self.desk.process(accepts_prompts=False)
+            map_reports = {report["id"]: report for report in self.desk.unreported()}
+            if delivery_id in map_reports and is_done(map_reports[delivery_id]):
+                return map_reports[delivery_id]
+            time.sleep(0.05)
+        self.fail(f"{delivery_id} never got there")
+
+
+class GitHubAccountsTest(GitHubTest):
+    """The GitHub accounts gh knows, told to roost beside the code agent accounts."""
+
+    def test_each_account_gh_knows_is_told_with_the_active_one_in_front(self) -> None:
+        self.assertEqual(rook_link.rook_client.GitHubCli.accounts(), [
+            {"harness": "github", "account": "octocat", "email": "octocat", "installed": True, "logged_in": True, "default": True, "primary": False},
+            {"harness": "github", "account": "hubot", "email": "hubot", "installed": True, "logged_in": True, "default": False, "primary": False},
+        ])
+
+    def test_a_gh_without_json_is_read_from_its_text(self) -> None:
+        with mock.patch.dict(os.environ, {"GH_FAKE_NO_JSON": "1"}):
+            list_accounts = rook_link.rook_client.GitHubCli.accounts()
+        self.assertEqual([(account["account"], account["default"]) for account in list_accounts], [("octocat", False), ("hubot", True)])
+        self.assertEqual(self.calls()[-1], "auth status --hostname github.com")
+
+    def test_an_old_gh_with_one_account_has_it_active(self) -> None:
+        list_accounts = rook_link.rook_client.GitHubCli.parse_status_text(
+            "github.com\n  ✓ Logged in to github.com as octocat (oauth_token)\n  ✓ Git operations for github.com configured to use https protocol.\n"
+        )
+        self.assertEqual([(account["account"], account["default"]) for account in list_accounts], [("octocat", True)])
+        self.assertEqual(rook_link.rook_client.GitHubCli.parse_status_text("You are not logged into any GitHub hosts."), [])
+
+    def test_no_gh_no_accounts_and_no_answer_mean_no_github_entries(self) -> None:
+        (self.home / "gh-status.json").write_text('{"hosts":{}}')
+        self.assertEqual(rook_link.rook_client.GitHubCli.accounts(), [])
+        (self.home / "gh-status.json").write_text("not json")
+        (self.home / "gh-status.txt").write_text("You are not logged into any GitHub hosts.\n")
+        self.assertEqual(rook_link.rook_client.GitHubCli.accounts(), [])
+        with mock.patch.object(rook_link.rook_client.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 10)):
+            self.assertEqual(rook_link.rook_client.GitHubCli.accounts(), [])
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertIsNone(rook_link.rook_client.GitHubCli.find())
+            self.assertEqual(rook_link.rook_client.GitHubCli.accounts(), [])
+
+    def test_the_report_carries_the_github_accounts_and_is_told_again_when_the_active_one_changes(self) -> None:
+        link = rook_link.RookLink(rook_link.DeliveryDesk(RecordingTyper()))
+        link.report_accounts_if_changed()
+        link.report_accounts_if_changed()
+        (self.home / "gh-status.json").write_text(GH_STATUS_JSON.replace("true", "TRUE").replace("false", "true").replace("TRUE", "false"))
+        link.report_accounts_if_changed()
+        queue = self.home / "state" / "rook" / "events.jsonl"
+        list_details = [json.loads(line)["detail"] for line in queue.read_text().splitlines()]
+        self.assertEqual(len(list_details), 2)
+        self.assertEqual(
+            [[(account["account"], account["default"]) for account in detail["accounts"] if account["harness"] == "github"] for detail in list_details],
+            [[("octocat", True), ("hubot", False)], [("octocat", False), ("hubot", True)]],
+        )
+
+    def test_an_account_signs_out_and_another_goes_in_front_through_roost(self) -> None:
+        self.desk.accept(self.delivery("d-1", "", kind="signout", options={"harness": "github", "account": "octocat"}))
+        self.desk.accept(self.delivery("d-22", "", kind="account_default", options={"harness": "github", "account": "octocat"}))
+        self.desk.accept(self.delivery("d-333", "", kind="signout", options={"harness": "github", "account": "nobody"}))
+        self.desk.accept(self.delivery("d-4444", "", kind="signout", options={"harness": "github", "account": "--all"}))
+        self.desk.process(accepts_prompts=False)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertEqual(self.outcome("d-22")["status"], "delivered")
+        self.assertEqual((self.outcome("d-333")["status"], self.outcome("d-333")["reason"]), ("failed", "no account matched: auth logout --hostname github.com --user nobody"))
+        self.assertEqual(self.outcome("d-4444")["status"], "failed")
+        self.assertEqual(self.calls(), [
+            "auth logout --hostname github.com --user octocat",
+            "auth switch --hostname github.com --user octocat",
+            "auth setup-git --hostname github.com",
+            "auth logout --hostname github.com --user nobody",
+        ])
+        self.assertTrue(self.desk.is_accounts_stale)
+        self.assertNotIn("default_accounts", json.loads((self.home / "config" / "rook" / "config.json").read_text()))
+
+
+class GitHubSignInTest(GitHubTest):
+    """Signing a GitHub account in with gh's device flow, as roost carries the steps."""
+
+    def test_the_page_and_code_are_reported_and_git_is_set_up_once_approved(self) -> None:
+        self.desk.accept(self.delivery("d-1", "", kind="signin", options={"harness": "github", "account": ""}))
+        waiting = self.process_until("d-1", lambda report: (report.get("progress") or {}).get("device_code"))
+        self.assertEqual((waiting["status"], waiting["reason"]), ("waiting", "signing in"))
+        self.assertEqual(waiting["progress"], {"url": "https://github.com/login/device", "device_code": "ABCD-1234", "wants_code": False})
+        deadline = time.time() + self.TEST_TIMEOUT_SECONDS
+        while not (self.home / "gh-pressed").exists() and time.time() < deadline:
+            self.desk.process(accepts_prompts=False)
+            time.sleep(0.05)
+        self.assertTrue((self.home / "gh-pressed").exists())
+        (self.home / "gh-approved").write_text("ok")
+        done = self.process_until("d-1", lambda report: report["status"] != "waiting")
+        self.assertEqual((done["status"], done["reason"]), ("delivered", "signed in"))
+        self.assertEqual(self.calls()[-1], "auth setup-git --hostname github.com")
+        self.assertTrue(self.desk.is_accounts_stale)
+
+    def test_a_denied_sign_in_fails_with_ghs_last_line(self) -> None:
+        self.desk.accept(self.delivery("d-1", "", kind="signin", options={"harness": "github", "account": ""}))
+        self.process_until("d-1", lambda report: (report.get("progress") or {}).get("device_code"))
+        (self.home / "gh-approved").write_text("deny")
+        done = self.process_until("d-1", lambda report: report["status"] != "waiting")
+        self.assertEqual((done["status"], done["reason"]), ("failed", "error: access denied"))
+        self.assertNotIn("auth setup-git --hostname github.com", self.calls())
+
+    def test_the_progress_is_read_from_ghs_real_output(self) -> None:
+        signin = rook_link.GitHubSignIn.__new__(rook_link.GitHubSignIn)
+        signin._lock = threading.Lock()
+        signin._failure = ""
+        signin._output = (
+            "\x1b[0;33m!\x1b[0m First copy your one-time code: \x1b[1mF1E2-D3C4\x1b[0m\r\n"
+            "Press Enter to open https://github.com/login/device in your browser... "
+        )
+        self.assertEqual(signin.progress(), {"url": "https://github.com/login/device", "device_code": "F1E2-D3C4", "wants_code": False})
+
+    def test_a_missing_gh_is_installed_first_and_a_failed_install_fails_the_sign_in(self) -> None:
+        os.environ["PATH"] = "/usr/bin:/bin"
+        started = threading.Event()
+        release = threading.Event()
+
+        def install() -> str:
+            started.set()
+            release.wait(self.TEST_TIMEOUT_SECONDS)
+            raise rook_link.rook_client.RookClientError("could not download gh: offline")
+
+        with mock.patch.object(rook_link.rook_client.GitHubCli, "install", side_effect=install):
+            self.desk.accept(self.delivery("d-1", "", kind="signin", options={"harness": "github", "account": ""}))
+            installing = self.process_until("d-1", lambda report: report.get("reason") == "installing the GitHub command line")
+            self.assertEqual(installing["status"], "waiting")
+            release.set()
+            done = self.process_until("d-1", lambda report: report["status"] != "waiting")
+        self.assertTrue(started.is_set())
+        self.assertEqual((done["status"], done["reason"]), ("failed", "could not download gh: offline"))
+
+
+class GitHubInstallTest(RookHomeTest):
+    """Installing the pinned gh release for this user from a fake release on disk."""
+
+    VERSION = "9.9.9"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.release = self.home / "release"
+        (self.release / f"v{self.VERSION}").mkdir(parents=True)
+        for name, value in (
+            ("GITHUB_VERSION", self.VERSION),
+            ("GITHUB_RELEASES_URL", self.release.as_uri()),
+        ):
+            patcher = mock.patch.object(rook_link.rook_client.GitHubCli, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def publish(self, system: str, machine: str, checksum: str | None = None) -> str:
+        """Put a release archive for a platform and its checksums file in the fake release."""
+        asset = rook_link.rook_client.GitHubCli.GITHUB_ASSETS[(system, machine)].format(version=self.VERSION)
+        top = asset.removesuffix(".zip").removesuffix(".tar.gz")
+        script = b"#!/bin/sh\necho gh version 9.9.9\n"
+        archive = self.release / f"v{self.VERSION}" / asset
+        if asset.endswith(".zip"):
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr(f"{top}/LICENSE", "MIT")
+                zipped.writestr(f"{top}/bin/gh", script)
+        else:
+            with tarfile.open(archive, "w:gz") as tarred:
+                info = tarfile.TarInfo(f"{top}/bin/gh")
+                info.size = len(script)
+                info.mode = 0o755
+                tarred.addfile(info, io.BytesIO(script))
+        digest = checksum or hashlib.sha256(archive.read_bytes()).hexdigest()
+        (self.release / f"v{self.VERSION}" / f"gh_{self.VERSION}_checksums.txt").write_text(
+            f"{'0' * 64}  gh_{self.VERSION}_linux_armv6.tar.gz\n{digest}  {asset}\n"
+        )
+        return asset
+
+    def install_on(self, system: str, machine: str) -> str:
+        with mock.patch.object(rook_link.rook_client.platform, "system", return_value=system), \
+                mock.patch.object(rook_link.rook_client.platform, "machine", return_value=machine):
+            return rook_link.rook_client.GitHubCli.install()
+
+    def test_a_verified_release_is_unpacked_under_rooks_data_and_linked_into_local_bin(self) -> None:
+        self.publish("Linux", "amd64")
+        linked = self.install_on("Linux", "x86_64")
+        link = self.home / ".local" / "bin" / "gh"
+        self.assertEqual(linked, str(link))
+        self.assertEqual(Path(os.readlink(link)), self.home / ".local" / "share" / "rook" / "gh" / self.VERSION / "bin" / "gh")
+        self.assertEqual(subprocess.run([str(link)], capture_output=True, text=True).stdout, "gh version 9.9.9\n")
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertEqual(rook_link.rook_client.GitHubCli.find(), str(link))
+        self.assertEqual(self.install_on("Linux", "x86_64"), str(link))
+
+    def test_macos_takes_its_architectures_zip(self) -> None:
+        self.publish("Darwin", "arm64")
+        link = Path(self.install_on("Darwin", "arm64"))
+        self.assertEqual(subprocess.run([str(link)], capture_output=True, text=True).stdout, "gh version 9.9.9\n")
+
+    def test_a_release_that_does_not_match_its_checksum_is_not_installed(self) -> None:
+        self.publish("Linux", "arm64", checksum="f" * 64)
+        with self.assertRaisesRegex(rook_link.rook_client.RookClientError, "does not match its checksum"):
+            self.install_on("Linux", "aarch64")
+        self.assertFalse((self.home / ".local" / "bin" / "gh").exists())
+        self.assertFalse((self.home / ".local" / "share" / "rook" / "gh" / self.VERSION / "bin" / "gh").exists())
+
+    def test_a_gh_rook_did_not_install_is_left_alone_and_an_unknown_platform_refused(self) -> None:
+        self.publish("Linux", "amd64")
+        link = self.home / ".local" / "bin" / "gh"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.home / "elsewhere" / "gh")
+        with self.assertRaisesRegex(rook_link.rook_client.RookClientError, "leaving it alone"):
+            self.install_on("Linux", "x86_64")
+        self.assertEqual(Path(os.readlink(link)), self.home / "elsewhere" / "gh")
+        with self.assertRaisesRegex(rook_link.rook_client.RookClientError, "no release for FreeBSD"):
+            self.install_on("FreeBSD", "x86_64")

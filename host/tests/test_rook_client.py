@@ -61,11 +61,13 @@ class RookHomeTest(unittest.TestCase):
             "XDG_STATE_HOME": str(self.home / "state"),
             "CLAUDE_CONFIG_DIR": str(self.home / "claude"),
             "CODEX_HOME": str(self.home / "codex"),
+            "GH_CONFIG_DIR": str(self.home / "gh"),
             "ROOK_SESSION": "1",
         })
         patcher.start()
         self.addCleanup(patcher.stop)
-        os.environ.pop("TMUX_PANE", None)
+        for name in ("TMUX_PANE", "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"):
+            os.environ.pop(name, None)
         stubs = self.home / "stubs"
         stubs.mkdir()
         (stubs / "agy").write_text(FAKE_AGY)
