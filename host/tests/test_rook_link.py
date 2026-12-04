@@ -717,7 +717,7 @@ class SessionResumeTest(AgentInPaneTest):
             pane="%1" if session_id == SESSION else "%2",
             cwd=cwd,
             map_account_env={"CLAUDE_CONFIG_DIR": str(self.home / ".claude-work")},
-            tmux_session="zhuobin-dev",
+            tmux_session="main-dev",
             window_name="xplain",
         ).save()
         if state is not None:
@@ -738,7 +738,7 @@ class SessionResumeTest(AgentInPaneTest):
         self.assertEqual(cwd, directory)
         self.assertTrue(command.startswith(f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'} claude --resume {SESSION} -- "))
         self.assertIn("restarted", command)
-        self.assertEqual(self.typer.list_window_places, [("zhuobin-dev", "xplain")])
+        self.assertEqual(self.typer.list_window_places, [("main-dev", "xplain")])
         self.assertEqual(rook_client.AgentPane.of(SESSION).pane, "%9")
 
     def test_a_session_started_since_the_boot_or_still_running_is_left_alone(self) -> None:
